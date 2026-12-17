@@ -30,7 +30,7 @@ weights = "/home/user/models/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw"
 # context = 1048576                 # tokens a request at most (prompt + output; the model's limit)
 # max_tokens = 393216               # reply tokens of a request that sends no max_tokens (0 = all the room left)
 # memory_free_gib = 5               # memory left free on each machine after the KV pool
-# kv_pool_gib = 1.30                # cap on the KV pool, GiB a node (≈ 1.57M tokens; 0 = all the room)
+# kv_pool_gib = 1.74                # cap on the KV pool, GiB a node (≈ 2.10M tokens; 0 = all the room)
 # chunk = 8192                      # prompt rows a prefill step
 # prefill_8bit = "off"              # "fp8": prompt chunks on FP8 activations (README "FP8 prompt chunks")
 

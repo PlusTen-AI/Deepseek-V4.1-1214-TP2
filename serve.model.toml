@@ -33,9 +33,9 @@ context = 1048576
 # 393,216 = 384K)
 max_tokens = 393216
 chunk = 8192
-# KV pool 1.5M tokens: 1,572,864 × 890 B = 1.30 GiB a node; memory_free_gib 5 keeps it clear of the floor (after the
-# warm-up's graphs and buffers the pool had room for ~1.66M)
-kv_pool_gib = 1.30
+# KV pool 2M tokens: 2,097,152 × 890 B = 1.74 GiB a node; memory_free_gib 5 keeps it clear of the floor (after the
+# warm-up's graphs and buffers the pool has room for ~4.5 GiB, ~5.4M tokens)
+kv_pool_gib = 1.74
 memory_free_gib = 5
 # concurrency: long prompts arriving together are read
 # fewest-rows-left first, one that waited 8 chunks of others' rows first (serve.toml server.prefill_shortest); while

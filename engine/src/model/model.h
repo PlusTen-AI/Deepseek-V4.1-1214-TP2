@@ -261,8 +261,8 @@ class Engine {
   // it ended: ev_eng_), the done flags (host-mapped)
   engram::HashMap emap_;
   std::unique_ptr<engram::Store> store_;
-  uint32_t* eids_[kEngHostSets] = {};       // [R][2][24] row ids
-  uint8_t* eseg_[kEngHostSets][2] = {};     // [set][layer] pinned this rank's segments [R][12][264]
+  uint32_t* eids_[kEngHostSets] = {};       // [R][2][24] row ids (set 0: [dec_rows_] — its steps' rows)
+  uint8_t* eseg_[kEngHostSets][2] = {};     // [set][layer] pinned this rank's segments [R][12][264] (set 0: dec_rows_)
   std::atomic<uint64_t>* edone_ = nullptr;   // host-mapped [2] (layer)
   uint64_t* edone_dev_ = nullptr;            // its device view
   uint64_t eseq_[2] = {};

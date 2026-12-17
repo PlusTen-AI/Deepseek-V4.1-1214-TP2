@@ -167,14 +167,17 @@ PREFILL_ATTN_FP8 = False
 
 # memory: the start check reads MemAvailable (GB10's CUDA reclaims the page cache), kvguard / /health / mem_free too
 MEM_FIELD = "MemAvailable"
-# memory per rank — ESTIMATE until mem_report measures it: weights 96.23 GiB (tools/tensor_table.py --synth on
-# plan-2.8-pe.json, experts tp; ep 95.95 / 96.07: experts 88.17 / 88.28, drafter 3.31, embed 1.23, attention 1.29, vision
-# 0.90, shared 0.33, head 0.23, router 0.15, mHC 0.15, compressor / indexer 0.07) + CUDA context, driver, host heap ~1.7
-# + model.cc's activations at the 8192-row chunk ~2.0 (the residual 0.33, q / o 0.54, partials 0.34, main_hidden 0.25,
-# candidate blocks 0.13 …) + MoE scratch 0.78 + EXL3 / indexer / attention workspaces ~0.7 + the Engram (row cache 1.0
-# GiB, this rank's scales in RAM 3.07 GB, wkv 0.32, its chunk buffers ~0.2) ~4.4 → 105.8 (M 12-16: model.cc's buffers;
-# mem_report replaces it)
-ENGINE_GIB = 105.8
+# memory per rank — what the start check leaves for a rank before its KV pool, measured 12-18 (A–B dev server, served
+# defaults, chunk 8192, 4 slots): MemAvailable at the check (an idle node) 118.4 – 118.5 GiB → 9.3 / 9.6 after the
+# warm-up (rank 0 / 1), the pool's first chunks held → 109.0. Of it (the [mem] line's stages, both ranks alike): the
+# pack's 96.21 GiB a rank (tools/tensor_table.py: experts 88.42, drafter 3.44, embed 1.23, attention 1.29, vision 0.90,
+# shared 0.33, head 0.23, router 0.15, mHC 0.15, compressor / indexer 0.07) + the driver's ~1.3 % on device memory →
+# ~97.5 over the weight stages; the Engram 3.8 – 4.1 (this rank's scales in RAM 2.86 GiB, wkv, buffers — its row cache
+# fills later, up to engram.cache_gib, out of memory_free_gib); comm 1.0 – 1.1 (RDMA staging 4 × 160 MiB, NCCL); caches
+# 1.1 (the indexer's 512 MiB workspace, attention, the pool's start); MoE scratch + EXL3 workspaces 0.87; activations
+# 2.09; the process (Python, torch, CUDA context) ~1; the warm-up 0.4 (24 graphs). The earlier estimate 105.8 left out
+# the warm-up, the process and the driver's share: a start passed the check ~4 GiB short of what the pool then needed.
+ENGINE_GIB = 109.0
 CHUNK_GIB = 1.0     # per 4096 chunk rows above 8192 (the 4-copy stream, the MoE rows, the indexer scores) — estimate
 # a token on one rank (replicated caches): compressed KV 3 × ½ + 1 rows × 288 B, index keys 3 × ½ + 1 × 68 B
 TOKEN_BYTES = 890

@@ -245,9 +245,10 @@ void Engine::engram_init() {
                                  reinterpret_cast<const uint16_t*>(kw.data()), true, c_.rank);
   }
   const size_t R = c_.max_rows;
-  for (int k = 0; k < kEngSets; k++) {
-    CUDA_CHECK(cudaHostAlloc(&eids_[k], R * engram::kLayers * engram::kCols * 4, cudaHostAllocDefault));
-    for (int e = 0; e < engram::kLayers; e++) CUDA_CHECK(cudaHostAlloc(&eseg_[k][e], R * kSeg, cudaHostAllocDefault));
+  for (int k = 0; k < kEngSets; k++) {  // set 0 serves only decode-kind steps (engram_submit; M ≤ dec_rows_): their rows
+    const size_t Rk = k ? R : size_t(dec_rows_);
+    CUDA_CHECK(cudaHostAlloc(&eids_[k], Rk * engram::kLayers * engram::kCols * 4, cudaHostAllocDefault));
+    for (int e = 0; e < engram::kLayers; e++) CUDA_CHECK(cudaHostAlloc(&eseg_[k][e], Rk * kSeg, cudaHostAllocDefault));
     CUDA_CHECK(cudaEventCreateWithFlags(&ev_eng_[k], cudaEventDisableTiming));
   }
   void* d = nullptr;
@@ -351,21 +352,26 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
   if (dr_) dr_->views(*cache_);
   mark("caches");
   moe_sc_ = moe_scratch(MoeCfg{kExperts, kTopK, split_, c_.rank}, c_.max_rows);
-  {  // EXL3 workspaces: one a stream (main + sides) at the largest call on it
-    const int R = c_.max_rows;
-    size_t b = exl3_ws_bytes(head_, std::max(c_.logit_rows, dr_ ? kDrBlock * c_.slots : 0));  // (+ the drafts' head rows)
-    for (const Layer& l : L_) {
-      for (const Exl3Lin* x : {&l.wq_a, &l.wq_b, &l.wkv, &l.wo_a[0], &l.wo_b, &l.sh_w1, &l.sh_w2})
-        b = std::max(b, exl3_ws_bytes(*x, R));
-      if (l.isrc) b = std::max(b, exl3_ws_bytes(l.iq_b, R));
-      // P1320: the wo_a group slices, the shared w1 + w3, wq_a + wkv as one exl3_linear_n call each (decode kinds)
-      const Exl3Lin* oa[kOGroupsR];
-      for (int j = 0; j < kOGroupsR; j++) oa[j] = &l.wo_a[j];
-      const Exl3Lin* sh[2] = {&l.sh_w1, &l.sh_w3}, *qk[2] = {&l.wq_a, &l.wkv};
-      b = std::max({b, exl3_ws_bytes_n(oa, kOGroupsR, R), exl3_ws_bytes_n(sh, 2, R), exl3_ws_bytes_n(qk, 2, R)});
-    }
-    exl3_ws_bytes_ = b;
-    for (int k = 0; k <= kSides; k++) exl3_ws_.push_back(dev_alloc(b));
+  {  // EXL3 workspaces: one a stream (main + sides) at the largest call on it. The sides run only the decode plans'
+     // side ops (core/program: a graphed decode-kind step, M ≤ dec_rows_) — sized at dec_rows_, not at the chunk
+     // (−3 × ~79 MiB a rank; a workspace is scratch: its size changes no call)
+    auto ws_at = [&](int R) {
+      size_t b = exl3_ws_bytes(head_, std::max(c_.logit_rows, dr_ ? kDrBlock * c_.slots : 0));  // (+ the drafts' head rows)
+      for (const Layer& l : L_) {
+        for (const Exl3Lin* x : {&l.wq_a, &l.wq_b, &l.wkv, &l.wo_a[0], &l.wo_b, &l.sh_w1, &l.sh_w2})
+          b = std::max(b, exl3_ws_bytes(*x, R));
+        if (l.isrc) b = std::max(b, exl3_ws_bytes(l.iq_b, R));
+        // P1320: the wo_a group slices, the shared w1 + w3, wq_a + wkv as one exl3_linear_n call each (decode kinds)
+        const Exl3Lin* oa[kOGroupsR];
+        for (int j = 0; j < kOGroupsR; j++) oa[j] = &l.wo_a[j];
+        const Exl3Lin* sh[2] = {&l.sh_w1, &l.sh_w3}, *qk[2] = {&l.wq_a, &l.wkv};
+        b = std::max({b, exl3_ws_bytes_n(oa, kOGroupsR, R), exl3_ws_bytes_n(sh, 2, R), exl3_ws_bytes_n(qk, 2, R)});
+      }
+      return b;
+    };
+    exl3_ws_bytes_ = ws_at(c_.max_rows);
+    const size_t side = ws_at(dec_rows_);
+    for (int k = 0; k <= kSides; k++) exl3_ws_.push_back(dev_alloc(k ? side : exl3_ws_bytes_));
     exl3_init();
   }
   hist_.assign(c_.slots, 0);
@@ -1278,6 +1284,7 @@ void Engine::warm() {
   const double m0 = mem_available_gib();
   if (!lp_) lp_ = std::make_unique<Lp>(*comm_, kVocab, kVocabR, c_.rank * kVocabR);
   int steps = 0;
+  double took[2] = {0, 0};  // MemAvailable the eager runs / the graph captures took (the line's split)
   for (int B = 1; B <= c_.slots; B++)
     for (int n = 0; n <= kDrBlock + 1; n++) {  // n 0: a plain decode step (one row a sequence), else a verify of n rows
       const int rows = n ? n : 1;
@@ -1288,14 +1295,18 @@ void Engine::warm() {
           for (int j = 0; j < rows; j++) ids.push_back(1000 + 7 * b + j), pos.push_back(j);
           slot.push_back(b), ss.push_back(ss.back() + rows);
         }
+        const double a = mem_available_gib();
         step(n ? kVerify : kDecode, ids, pos, slot, ss, n != 0);
         for (int b = 0; b < B; b++) reset(b);
+        took[rep] += a - mem_available_gib();
         steps++;
       }
     }
   CUDA_CHECK(cudaDeviceSynchronize());
-  qlog::ok("engine", "rank%d · warm-up · %d decode / verify steps · %.1f s · MemAvailable %.1f → %.1f GiB", c_.rank, steps,
-           std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), m0, mem_available_gib());
+  qlog::ok("engine", "rank%d · warm-up · %d decode / verify steps · %.1f s · MemAvailable %.1f → %.1f GiB (eager runs "
+           "%.2f · %zu graphs, %zu nodes %.2f)", c_.rank, steps,
+           std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), m0, mem_available_gib(), took[0],
+           graphs_.held(), graphs_.nodes(), took[1]);
 }
 
 size_t Engine::kv_pool_init(double reserve_gib, double max_gib) {
