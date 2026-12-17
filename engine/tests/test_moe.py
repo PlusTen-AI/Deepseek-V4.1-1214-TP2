@@ -1,0 +1,823 @@
+#!/usr/bin/env python3
+"""test_moe.py — kernels/moe (moe.h) on synthetic layers of the 2.8 pack's shapes, one GPU (no checkpoint needed):
+384 experts × (w1, w3 [5120 → 2304], w2 [2304 → 5120]) with random trellis words at a width an expert (w1 = w3 K 2.5 /
+3 / 3.5 / 4, w2 K 3 / 3.5 / 4 — plan-2.8-pe.json's mix, or --plan's layer), random fp16 suh / svh (some svh3 large: the
+up clamp runs), a random bf16 router with bias / bias_vl, image rows; the drafter's MoE (128 experts top-3, K 4) too.
+Layers in slots: 0 / 1 EP rank 0 / 1, 2 / 3 TP rank 0 / 1, 4 / 5 the drafter EP rank 0 / 1 (the ranks on one GPU; the
+all-reduce as an fp32 add, rank order).
+1. W': the kernel's decode of every (side, width) present == the CPU reference (tests/cpu/moe_ref.h), bitwise — EP whole
+   matrices and TP slices
+2. routing: logits dec == prefill kind == T 1 == the CPU's fixed chain (bitwise); ids / w vs the CPU rule on the
+   kernel's logits (ids exact; w bitwise, libm vs CUDA expf / log1pf ulps counted); both ranks the same
+3. plan: members = this rank's pairs grouped by local expert ascending, pairs ascending; items of ≤ 16 / 64
+4. the experts through the raw probe (dec 24 rows and prefill 8192, EP rank 0): the up / down MMA sums vs fp64 GEMMs on
+   the exact operands; xd vs the CPU epilogue on the raw sums (expf ulps counted), dq and out bitwise vs the CPU
+5. the MoE output vs an fp64 reference of the official formula (the weight W_eff in the original basis, bf16 at the
+   official rounding places): EP (ranks summed), TP (ranks summed), the drafter — 8 rows
+6. bits: dec rows alone == batched (24), dec == prefill kind (24), prefill 8192 rows == dec, prefill 2 × 4096 == 8192,
+   poisoned scratch, a repeat — EP and TP; the drafter dec 20 / prefill 20
+7. ms (CUDA graph replay, L2 flushed before each; EP rank 0, TP rank 0): dec M 1 / 6 / 24 and prefill 8192 — route,
+   experts (up + down), combine, all; vs the byte floor of the distinct local experts (237 GB/s) and a plain read of the
+   same bytes; prefill vs the FLOP floor (103 TFLOPS); the drafter dec M 5 / 20. --routes FILE: dec M 6 / 24 also on
+   real 1214 routing windows (int16 [N][6 rows][6 slots], layer 10 of the KL run)
+  tools/agent.sh k1 python3 engine/tests/test_moe.py --build      (compile, no GPU lock)
+  tools/agent.sh k1 --gpu python3 engine/tests/test_moe.py [--routes /work/k1-routes-L10.i16] [--plan /work/plan-2.8-pe.json]
+  --no-time: checks only
+  --q8: only the official precision's prompt-chunk experts (moe.h q8 = kMoeQ8Fp8U, kernels/moe/q8_pf.cuh; TP and EP
+  rank 0): the w1 / w3 e4m3 operands + scale words (a UE8M0 byte a 32-block, act_quant's block) == torch's act_quant
+  rule on the fp32 rotation (bitwise), the up / down F vs
+  fp64 on the kernels' own operands × the e4m3 weights, the up epilogue's xd8 (bytes + s) vs torch on the raw F (expf
+  ulps counted), dq == the CPU down epilogue on the raw F (bitwise); rows 0 / 4095 / 8191 alone, 2 × 4096 and a
+  poisoned repeat == 8192 (bitwise); out vs A16 (rel, information); then ms prefill 8192 A16 vs q8 (experts, all)"""
+import argparse
+import json
+import os
+import statistics
+import sys
+import time
+
+import torch
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import ext  # noqa: E402
+
+ap = argparse.ArgumentParser()
+ap.add_argument("--log", default="/tmp/build-moe.log")
+ap.add_argument("--build", action="store_true", help="build the extension only (no GPU work)")
+ap.add_argument("--no-time", action="store_true")
+ap.add_argument("--seed", type=int, default=1214)
+ap.add_argument("--plan", default="", help="plan-2.8-pe.json: the widths of --layer's experts (else the pack's mix)")
+ap.add_argument("--layer", type=int, default=10)
+ap.add_argument("--routes", default="", help="real routing windows (int16 [N][6][6]) for dec M 6 / 24 ms")
+ap.add_argument("--small", action="store_true", help="with --routes: also TP dec M 1 … 5 on the windows' first M rows "
+                "(experts, floor, plain read; the verify widths of one sequence)")
+ap.add_argument("--q", action="store_true", help="P2711 moe_dec_q only: off vs on bitwise (random routing T 7 … 49 on TP / "
+                "EP / drafter slots, the raw probe, graph replays; with --routes real routing T 1 … 6, 12, 24) and experts µs "
+                "off vs on on the real windows (TP rank 0)")
+ap.add_argument("--qm", default="1,2,3,4,6,12,24", help="--q: the real-routing widths (rows: the first M of ⌈M / 6⌉ windows)")
+ap.add_argument("--q8", action="store_true", help="the official precision (q8 Q8FU) only: its checks and prefill 8192 "
+                "ms A16 vs q8")
+a = ap.parse_args()
+
+t0 = time.time()
+m = ext.load("moe", ["src/kernels/moe/moe.cu", "src/model/patches.cc"], log=a.log)
+if a.build:
+    print(f"[moe] built ({time.time() - t0:.0f} s)")
+    sys.exit(0)
+
+dev = "cuda"
+H, I = 5120, 2304
+GBS, TFS = 237e9, 103e12  # GB10 read bandwidth, f16 MMA peak (gb10 bounds)
+EMPTY = torch.empty(0, device=dev)
+EMPTY_C = torch.empty(0)
+fails = []
+
+
+def ok(cond, what):
+    print(f"[moe] {'ok  ' if cond else 'FAIL'} {what}", flush=True)
+    if not cond:
+        fails.append(what)
+
+
+def bits_eq(x, y):
+    return x.shape == y.shape and bool(torch.equal(x.contiguous().view(torch.int16 if x.element_size() == 2 else torch.int32),
+                                                   y.contiguous().view(torch.int16 if y.element_size() == 2 else torch.int32)))
+
+
+gen = torch.Generator(device=dev).manual_seed(a.seed)
+
+
+def rnd_i16(*shape):
+    return torch.randint(0, 65536, shape, dtype=torch.int32, device=dev, generator=gen).to(torch.int16)
+
+
+def rnd_sv(n_rows, n, lo, hi):  # ±U(lo, hi) as fp16
+    s = torch.randint(0, 2, (n_rows, n), device=dev, generator=gen).float() * 2 - 1
+    return (s * (lo + (hi - lo) * torch.rand(n_rows, n, device=dev, generator=gen))).half()
+
+
+# ---- the layers --------------------------------------------------------------------------------------------------
+def widths(E, main):
+    if not main:
+        return [8] * E, [8] * E  # the drafter: K 4
+    if a.plan:
+        L = json.load(open(a.plan))["layers"][a.layer]
+        return [int(round(2 * w)) for w in L["up"]], [int(round(2 * w)) for w in L["down"]]
+    # the pack's mix (plan-2.8-pe.json widths_hist_matrices), every width present on both EP ranks
+    pu, pd = torch.tensor([0.864, 0.087, 0.034, 0.015]), torch.tensor([0.805, 0.119, 0.076])
+    ku = (torch.multinomial(pu, E, True, generator=torch.Generator().manual_seed(a.seed)) + 5).tolist()
+    kd = (torch.multinomial(pd, E, True, generator=torch.Generator().manual_seed(a.seed + 1)) + 6).tolist()
+    for r in range(2):
+        for i, k in enumerate((5, 6, 7, 8)):
+            ku[r * E // 2 + i] = k
+        for i, k in enumerate((6, 7, 8)):
+            kd[r * E // 2 + 4 + i] = k
+    return ku, kd
+
+
+class Layer:
+    def __init__(self, E, K, main):
+        self.E, self.K, self.main = E, K, main
+        self.ku, self.kd = widths(E, main)
+        self.T1 = [rnd_i16(H // 16, I // 16, 8 * self.ku[e]) for e in range(E)]
+        self.T3 = [rnd_i16(H // 16, I // 16, 8 * self.ku[e]) for e in range(E)]
+        self.T2 = [rnd_i16(I // 16, H // 16, 8 * self.kd[e]) for e in range(E)]
+        self.suh1, self.suh3 = rnd_sv(E, H, 0.01, 0.03), rnd_sv(E, H, 0.01, 0.03)
+        self.svh1, self.svh3 = rnd_sv(E, I, 0.5, 1.5), rnd_sv(E, I, 0.5, 9.0)
+        self.suh2, self.svh2 = rnd_sv(E, I, 0.01, 0.03), rnd_sv(E, H, 0.5, 1.5)
+        self.router = (torch.randn(E, H, device=dev, generator=gen) * 0.02).bfloat16()
+        self.bias = (torch.rand(E, device=dev, generator=gen) * 0.2 - 0.1).contiguous()
+        self.bias_vl = (torch.rand(E, device=dev, generator=gen) * 0.2 - 0.1).contiguous() if main else EMPTY
+        self.slots = {}
+
+    def put(self, slot, split, rank):
+        """pack this rank's experts (EP: [E/2 r, +E/2) whole; TP: every expert's half) into a slot"""
+        E, ne = self.E, self.E // 2 if split == 0 else self.E
+        e0, ni, c0 = (rank * E // 2, I, 0) if split == 0 else (0, I // 2, rank * I // 2)
+        t0_, tn = c0 // 16, ni // 16
+        wu = sum(2 * m.q_words(ni, self.ku[e0 + le]) for le in range(ne))
+        wd = sum(m.q_words(ni, self.kd[e0 + le]) for le in range(ne))
+        gu = torch.empty(wu, dtype=torch.int32, device=dev)
+        dd = torch.empty(wd, dtype=torch.int32, device=dev)
+        eu, ed, ou, od = [], [], 0, 0
+        for le in range(ne):
+            e = e0 + le
+            w1 = self.T1[e][:, t0_:t0_ + tn].contiguous()
+            w3 = self.T3[e][:, t0_:t0_ + tn].contiguous()
+            w2 = self.T2[e][t0_:t0_ + tn].contiguous()
+            pg, pd_ = m.pack(ni, w1, w3, w2)
+            gu[ou:ou + pg.numel()].copy_(pg)
+            dd[od:od + pd_.numel()].copy_(pd_)
+            eu.append([ou, self.ku[e]]), ed.append([od, self.kd[e]])
+            ou += pg.numel()
+            od += pd_.numel()
+        sl = slice(e0, e0 + ne)
+        keep = dict(gu=gu, d=dd, eu=torch.tensor(eu, dtype=torch.int32, device=dev),
+                    ed=torch.tensor(ed, dtype=torch.int32, device=dev),
+                    suh1=self.suh1[sl].contiguous(), suh3=self.suh3[sl].contiguous(),
+                    svh1=self.svh1[sl, c0:c0 + ni].contiguous(), svh3=self.svh3[sl, c0:c0 + ni].contiguous(),
+                    suh2=self.suh2[sl, c0:c0 + ni].contiguous(), svh2=self.svh2[sl].contiguous())
+        m.set_layer(slot, E, self.K, split, rank, self.router, self.bias, self.bias_vl, keep["gu"], keep["d"],
+                    keep["eu"], keep["ed"], keep["suh1"], keep["suh3"], keep["svh1"], keep["svh3"], keep["suh2"],
+                    keep["svh2"])
+        self.slots[slot] = dict(split=split, rank=rank, e0=e0, ne=ne, ni=ni, c0=c0, **keep)
+
+    def packed(self, slot, le, mat):  # a local expert's packed matrix (0 w1, 1 w3, 2 w2), its width
+        S = self.slots[slot]
+        if mat < 2:
+            off, k2 = S["eu"][le].tolist()
+            q = m.q_words(S["ni"], k2)
+            return S["gu"][off + mat * q:off + (mat + 1) * q], k2
+        off, k2 = S["ed"][le].tolist()
+        return S["d"][off:off + m.q_words(S["ni"], k2)], k2
+
+
+t1 = time.time()
+MAIN = Layer(384, 6, True)
+for slot, split, rank in ((0, 0, 0), (1, 0, 1), (2, 1, 0), (3, 1, 1)):
+    MAIN.put(slot, split, rank)
+DRAFT = Layer(128, 3, False)
+for slot, rank in ((4, 0), (5, 1)):
+    DRAFT.put(slot, 0, rank)
+LAY = {0: MAIN, 1: MAIN, 2: MAIN, 3: MAIN, 4: DRAFT, 5: DRAFT}
+for s, r in ((0, 8192), (1, 128), (2, 8192), (3, 128), (4, 128), (5, 128)):
+    m.scratch(s, r)
+print(f"[moe] layers packed: main up {sorted(set(MAIN.ku))} down {sorted(set(MAIN.kd))} (k2), drafter K 4 · scratch EP "
+      f"8192 rows {m.scratch_bytes(0, 8192) / 2**30:.2f} GiB, TP {m.scratch_bytes(2, 8192) / 2**30:.2f} GiB, 128 rows "
+      f"{m.scratch_bytes(0, 128) / 2**20:.1f} MiB ({time.time() - t1:.0f} s)", flush=True)
+
+Y = torch.randn(8192, H, device=dev, generator=gen).bfloat16()
+IMG = (torch.arange(8192, device=dev) % 5 == 2).to(torch.uint8)
+
+
+def img_of(slot, T, r0=0):  # the image flags of rows r0 … r0 + T − 1 of Y (a row keeps its flag wherever it is called)
+    return IMG[r0:r0 + T].contiguous() if LAY[slot].main else EMPTY
+
+
+def route(slot, y, dec, r0=0):
+    T, K = y.shape[0], LAY[slot].K
+    ids = torch.empty(T, K, dtype=torch.int32, device=dev)
+    wts = torch.empty(T, K, device=dev)
+    m.route_into(slot, y, img_of(slot, T, r0), dec, ids, wts)
+    return ids, wts
+
+
+def forward(slot, y, dec, r0=0):
+    ids, wts = route(slot, y, dec, r0)
+    m.experts(slot, y, ids, wts, dec)
+    out = torch.empty(y.shape[0], H, device=dev)
+    m.combine_into(slot, ids, EMPTY, out)
+    return ids, wts, out
+
+
+# ---- ms helpers (graph replay, L2 flushed: section 7 and --q8) ----------------------------------------------------
+flush = torch.ones(64 << 20, dtype=torch.int32, device=dev)  # 256 MiB, read-only flush
+fsink = torch.empty((), dtype=torch.int32, device=dev)
+
+
+def timed(fn, n=15):
+    torch.cuda.synchronize()
+    s = torch.cuda.Stream()
+    s.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(s):
+        fn()  # warm
+    torch.cuda.current_stream().wait_stream(s)
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        fn()
+    ts = []
+    for _ in range(n):
+        torch.amax(flush, dim=0, out=fsink)
+        e0, e1 = torch.cuda.Event(True), torch.cuda.Event(True)
+        e0.record()
+        g.replay()
+        e1.record()
+        torch.cuda.synchronize()
+        ts.append(e0.elapsed_time(e1))
+    return statistics.median(ts) * 1e3  # µs
+
+
+def local_bytes(slot, les):
+    L, S = LAY[slot], LAY[slot].slots[slot]
+    ni, b = S["ni"], 0
+    for le in les:
+        e = S["e0"] + le
+        b += (2 * m.q_words(ni, L.ku[e]) + m.q_words(ni, L.kd[e])) * 4 + (3 * H + 3 * ni) * 2
+    return b
+
+
+def case(slot, T, dec, y=None, ids_in=None):
+    L, S = LAY[slot], LAY[slot].slots[slot]
+    K = L.K
+    y = Y[:T].contiguous() if y is None else y
+    ids = torch.empty(T, K, dtype=torch.int32, device=dev)
+    wts = torch.empty(T, K, device=dev)
+    out = torch.empty(T, H, dtype=torch.bfloat16, device=dev)
+    img = img_of(slot, T)
+    m.route_into(slot, y, img, dec, ids, wts)
+    if ids_in is not None:
+        ids.copy_(ids_in)
+        m.plan_ids(slot, ids, wts, dec)
+    torch.cuda.synchronize()
+    info = m.info(slot)
+    les = torch.unique(m.lid(slot, T * K)[m.members(slot, info[2]).long()]).to(torch.int32).contiguous()
+    nrep = 5 if T > 128 else 15
+    ids2, wts2 = torch.empty_like(ids), torch.empty_like(wts)
+    us_rt = timed(lambda: m.route_into(slot, y, img, dec, ids2, wts2), nrep) if ids_in is None else float("nan")
+    if ids_in is not None:
+        m.plan_ids(slot, ids, wts, dec)
+    us_ex = timed(lambda: m.experts(slot, y, ids, wts, dec), nrep)
+    us_cb = timed(lambda: m.combine_into(slot, ids, EMPTY, out), nrep)
+    if ids_in is None:
+        def all_():
+            m.route_into(slot, y, img, dec, ids, wts)
+            m.experts(slot, y, ids, wts, dec)
+            m.combine_into(slot, ids, EMPTY, out)
+        us_all = timed(all_, nrep)
+    else:
+        us_all = float("nan")
+    us_rd = timed(lambda: m.read_experts(slot, les), nrep)
+    fl = local_bytes(slot, les.tolist()) / GBS * 1e6
+    return dict(nm=info[2], ne=len(les), items=info[0], rt=us_rt, ex=us_ex, cb=us_cb, all=us_all, rd=us_rd, fl=fl,
+                tf=info[2] * 3 * 2 * H * S["ni"] / 1e12)
+
+
+# ---- the official precision (q8): checks -----------------------------------------------------------------------------
+KHAD = torch.tensor(0.088388347648, dtype=torch.float32)
+I448 = torch.tensor(1.0 / 448.0, dtype=torch.float32)  # fl(1/448) (the kernels' 1.0f / 448.0f)
+E4 = torch.float8_e4m3fn
+_kk = torch.arange(128, device=dev)
+SLOT = (_kk & ~15) | (((_kk & 7) >> 1) << 2) | (_kk & 1) | (((_kk & 15) >> 3) << 1)  # q8_slot: storage place of k
+RX8 = 2 * H + 512
+
+
+def fwht32(x):  # fp32 H128 along the last dim, ascending strides (fwht128's operations)
+    sh = x.shape
+    x = x.float().reshape(-1, sh[-1] // 128, 128)
+    s_ = 1
+    while s_ < 128:
+        x = x.view(*x.shape[:-1], 128 // (2 * s_), 2, s_)
+        lo, hi = x[..., 0, :], x[..., 1, :]
+        x = torch.stack((lo + hi, lo - hi), dim=-2).reshape(*x.shape[:-3], 128)
+        s_ *= 2
+    return x.reshape(sh)
+
+
+def quant_u(x):  # fp32 [n, k] → (bytes in q8_slot order uint8 [n, k], scale words int32 [n, k / 128]): act_quant (Q8FU)
+    # block 32 (model.py:27 fp8_block_size): a UE8M0 e a 32-block, a 128-block's 4 as one word (byte i = block i)
+    n_, k_ = x.shape
+    xb = x.view(n_, k_ // 128, 4, 32)
+    am = xb.abs().amax(-1)
+    b_ = (torch.maximum(am, torch.tensor(1e-4, dtype=torch.float32, device=dev)) * I448.to(dev)).view(torch.int32)
+    e_ = ((b_ >> 23) & 0xFF) + ((b_ & 0x7FFFFF) != 0).to(torch.int32)
+    inv = ((254 - e_) << 23).view(torch.float32)
+    q = torch.clamp(xb * inv.unsqueeze(-1), -448.0, 448.0).to(E4).view(n_, k_ // 128, 128)
+    by = torch.empty(n_, k_ // 128, 128, dtype=torch.uint8, device=dev)
+    by[:, :, SLOT] = q.view(torch.uint8)
+    sw = e_[..., 0] | (e_[..., 1] << 8) | (e_[..., 2] << 16) | (e_[..., 3] << 24)
+    return by.reshape(n_, k_), sw
+
+
+def deq(by, sw):  # bytes in slot order [n, k] + scale words [n, k / 128] → (q fp64 in k order, s fp64 [n, k / 32])
+    n_, k_ = by.shape
+    v = by.view(n_, k_ // 128, 128)[:, :, SLOT].contiguous().view(E4).float().double().reshape(n_, k_)
+    w = sw.view(torch.int32).long() & 0xFFFFFFFF
+    e = torch.stack([(w >> (8 * i)) & 0xFF for i in range(4)], -1).reshape(n_, k_ // 32)
+    return v, torch.pow(2.0, (e - 127).double())
+
+
+def ref8(v, sc, w8):  # Σ_b s_b · (q_b @ W8_b), fp64: v [k], sc [k / 32], w8 [k, n]
+    k_ = v.shape[0]
+    acc = (v.view(k_ // 32, 32).unsqueeze(-1) * w8.view(k_ // 32, 32, -1)).sum(1)
+    return (sc.view(-1, 1) * acc).sum(0)
+
+
+def forward8(slot, y, r0=0):
+    ids, wts = route(slot, y, False, r0)
+    m.experts8(slot, y, ids, wts)
+    out = torch.empty(y.shape[0], H, device=dev)
+    m.combine_into(slot, ids, EMPTY, out)
+    return ids, wts, out
+
+
+def q8_checks(slot, tag):
+    t1 = time.time()
+    L, S = LAY[slot], LAY[slot].slots[slot]
+    K, ni, c0 = L.K, S["ni"], S["c0"]
+    T0 = 256
+    P = T0 * K
+    y = Y[:T0].contiguous()
+    ru = torch.zeros(P, 2, ni, device=dev)
+    rd = torch.zeros(P, H, device=dev)
+    m.raw(ru, rd)
+    ids, wts = route(slot, y, False)
+    m.experts8(slot, y, ids, wts)
+    torch.cuda.synchronize()
+    m.raw(EMPTY, EMPTY)
+    nm = m.info(slot)[2]
+    mem = m.members(slot, nm).long()
+    e = m.lid(slot, P).long()[mem] + S["e0"]
+    tok = mem // K
+    xh8 = m.xh_bytes(slot, nm * RX8).view(nm, RX8)
+    RD = ni + 128
+    xd8 = m.xd_bytes(slot, nm * RD).view(nm, RD)
+    # 1. the w1 / w3 operands: torch's act_quant on the fp32 rotation == the kernel's bytes and s (every member)
+    bad_op = 0
+    for mat, suh in ((0, L.suh1), (1, L.suh3)):
+        x = fwht32(y[tok].float() * suh[e].float()) * KHAD.to(dev)
+        by, sc = quant_u(x)
+        bad_op += int((xh8[:, mat * H:(mat + 1) * H] != by).sum())
+        got_s = xh8[:, 2 * H + 160 * mat:2 * H + 160 * (mat + 1)].contiguous().view(torch.int32)
+        bad_op += int((got_s != sc).sum())
+    # 2. F vs fp64 on the kernels' own operands × the e4m3 weights (16 members)
+    wu = wd = 0.0
+    for i in range(0, nm, max(1, nm // 16))[:16]:
+        ee = int(e[i])
+        le = ee - S["e0"]
+        for mat in (0, 1):
+            v, sc = deq(xh8[i:i + 1, mat * H:(mat + 1) * H], xh8[i:i + 1, 2 * H + 160 * mat:2 * H + 160 * (mat + 1)]
+                        .contiguous().view(torch.int32))
+            pk, k2 = L.packed(slot, le, mat)
+            w8 = m.wprime(pk, ni, k2, False).float().to(E4).float().double()
+            r = ref8(v[0], sc[0], w8)
+            wu = max(wu, float((ru[i, mat].double() - r).abs().max() / r.pow(2).mean().sqrt()))
+        v, sc = deq(xd8[i:i + 1, :ni], xd8[i:i + 1, ni:ni + 4 * (ni // 128)].contiguous().view(torch.int32))
+        pk, k2 = L.packed(slot, le, 2)
+        w8 = m.wprime(pk, ni, k2, True).float().to(E4).float().double()
+        r = ref8(v[0], sc[0], w8)
+        wd = max(wd, float((rd[i].double() - r).abs().max() / r.pow(2).mean().sqrt()))
+    # 3. the up epilogue on the raw F (torch fp32) → xd8 bytes + s; 4. dq == the CPU down epilogue on the raw F
+    sv1, sv3 = L.svh1[e, c0:c0 + ni].float(), L.svh3[e, c0:c0 + ni].float()
+    su2 = L.suh2[e, c0:c0 + ni].float()
+    w = wts.flatten()[mem].float().unsqueeze(1)
+    g = (fwht32(ru[:nm, 0]) * KHAD.to(dev) * sv1).bfloat16().float().clamp(max=10.0)
+    u = (fwht32(ru[:nm, 1]) * KHAD.to(dev) * sv3).bfloat16().float().clamp(-10.0, 10.0)
+    sg = g / (1.0 + torch.exp(-g))
+    av = (w * (sg * u)).bfloat16().float()
+    xa = fwht32(av * su2) * KHAD.to(dev)
+    by, sc = quant_u(xa)
+    gs = xd8[:, ni:ni + 4 * (ni // 128)].contiguous().view(torch.int32)
+    dblk = ((xd8[:, :ni].view(nm, ni // 128, 128) != by.view(nm, ni // 128, 128)).any(-1) | (gs != sc))
+    nblk = dblk.numel()
+    dq = m.dq(slot, P)
+    rq = m.ref_dn_epi(rd[:nm].cpu(), L.svh2[e].float().cpu())
+    dq_bad = int((rq != dq[mem].float().cpu()).sum())
+    ok(bad_op == 0 and wu < 1e-4 and wd < 1e-4 and int(dblk.sum()) <= max(2, nblk // 200) and dq_bad == 0,
+       f"q8 {tag} ({T0} rows, {nm} members): w1 / w3 operands == act_quant on the fp32 rotation ({bad_op} bytes / s "
+       f"differ) · F vs fp64 on the own operands, max |Δ|/rms up {wu:.1e} down {wd:.1e} · xd8 vs torch on the raw F: "
+       f"{int(dblk.sum())}/{nblk} 128-blocks differ (expf ulps) · dq == the CPU down epilogue ({dq_bad} differ)")
+    # 5. bits: rows alone == inside 8192, 2 × 4096 == 8192, poisoned repeat
+    _, _, o8 = forward8(slot, Y)
+    alone = all(bits_eq(forward8(slot, Y[i:i + 1].contiguous(), i)[2], o8[i:i + 1]) for i in (0, 4095, 8191))
+    _, _, oa = forward8(slot, Y[:4096].contiguous())
+    _, _, ob = forward8(slot, Y[4096:].contiguous(), 4096)
+    m.poison(slot)
+    _, _, op_ = forward8(slot, Y)
+    res = [alone, bits_eq(torch.cat([oa, ob]), o8), bits_eq(op_, o8)]
+    _, _, o16 = forward(slot, Y, False)
+    ok(all(res), f"q8 {tag}: rows 0 / 4095 / 8191 alone == inside 8192, 2 × 4096 == 8192, poisoned repeat — bitwise "
+       f"{res}; out vs A16 rel {float((o8.double() - o16.double()).norm() / o16.double().norm()):.2e} ({time.time() - t1:.0f} s)")
+
+
+# ---- P2711 moe_dec_q (--q): off vs on -------------------------------------------------------------------------------
+def q_out(slot, T, on, y=None, ids_in=None, graph=False):
+    """route (or the given ids), poison, experts (patch on / off), combine fp32 → out, xd of the members, dq of the
+    local pairs; graph: the experts call captured once and replayed twice (the counters back at 0 each time)"""
+    L = LAY[slot]
+    y = Y[:T].contiguous() if y is None else y
+    ids = torch.empty(T, L.K, dtype=torch.int32, device=dev)
+    wts = torch.empty(T, L.K, device=dev)
+    m.route_into(slot, y, img_of(slot, T), True, ids, wts)
+    if ids_in is not None:
+        ids.copy_(ids_in)
+        m.plan_ids(slot, ids, wts, True)
+    m.patch("moe_dec_q", on)
+    m.poison(slot)
+    if graph:
+        torch.cuda.synchronize()
+        s = torch.cuda.Stream()
+        s.wait_stream(torch.cuda.current_stream())
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.stream(s):
+            with torch.cuda.graph(g, stream=s):
+                m.experts(slot, y, ids, wts, True)
+        torch.cuda.current_stream().wait_stream(s)
+        g.replay()
+        m.poison(slot)
+        g.replay()
+    else:
+        m.experts(slot, y, ids, wts, True)
+    out = torch.empty(T, H, device=dev)
+    m.combine_into(slot, ids, EMPTY, out)
+    info = m.info(slot)
+    mem = m.members(slot, info[2]).long()
+    m.patch("moe_dec_q", False)
+    return out, m.xd(slot, info[2]), m.dq(slot, T * L.K)[mem]
+
+
+def q_same(slot, T, **kw):
+    b = q_out(slot, T, False, **kw)
+    q = q_out(slot, T, True, **kw)
+    q2 = q_out(slot, T, True, **kw)  # again: the counters were reset by the first call
+    return all(bits_eq(x, z) for x, z in zip(b, q)) and all(bits_eq(x, z) for x, z in zip(b, q2))
+
+
+if a.q:
+    t1 = time.time()
+    res = {}
+    # the queue runs at 8 ≤ T ≤ 48 (p2711 kTMin / kTMax; outside: the base in both arms — the edges 7 / 49 shown)
+    for slot, tag, Ts in ((2, "TP r0", (1, 7, 8, 9, 12, 16, 24, 32, 47, 48, 49, 128)), (3, "TP r1", (8, 24, 48)),
+                          (0, "EP r0", (8, 12, 24, 48)), (4, "drafter r0", (8, 20, 40))):
+        res[tag] = {T: q_same(slot, T) for T in Ts}
+        ok(all(res[tag].values()), f"P2711 {tag} random routing: out, xd, dq off == on (twice), poisoned — {res[tag]}")
+    gq = all(bits_eq(x, z) for x, z in zip(q_out(2, 24, False), q_out(2, 24, True, graph=True)))
+    ok(gq, "P2711 TP r0 T 24: graph captured once, replayed twice == off")
+    for on in (False, True):  # raw probe (dec 24, EP rank 0)
+        P24 = 24 * 6
+        ru, rd = torch.full((P24, 2, I), float("nan"), device=dev), torch.full((P24, H), float("nan"), device=dev)
+        m.raw(ru, rd)
+        q_out(0, 24, on)
+        m.raw(EMPTY, EMPTY)
+        if not on:
+            ru0, rd0 = ru, rd
+    ok(bits_eq(ru, ru0) and bits_eq(rd, rd0), "P2711 raw probe (EP r0 T 24): up / down MMA sums off == on")
+    if a.routes:
+        win = torch.frombuffer(bytearray(open(a.routes, "rb").read()), dtype=torch.int16).view(-1, 6, 6).to(torch.int32)
+
+        def wins(M, j):
+            nwin = (M + 5) // 6
+            return torch.cat([win[(5 * j + q) * 7 % win.shape[0]] for q in range(nwin)])[:M].to(dev).contiguous()
+
+        MS = tuple(int(x) for x in a.qm.split(","))
+        rr = {M: all(q_same(2, M, ids_in=wins(M, j)) for j in range(5)) for M in MS}
+        ok(all(rr.values()), f"P2711 TP r0 real routing (5 windows a width): out, xd, dq off == on — {rr}")
+        for M in MS:
+            arm = {}
+            for on in (False, True):
+                m.patch("moe_dec_q", on)
+                arm[on] = [case(2, M, True, ids_in=wins(M, j)) for j in range(5)]
+            m.patch("moe_dec_q", False)
+            ex0, ex1 = (statistics.mean(r["ex"] for r in arm[o]) for o in (False, True))
+            fl, ne, it = (statistics.mean(r[k] for r in arm[False]) for k in ("fl", "ne", "items"))
+            d = [r1["ex"] - r0["ex"] for r0, r1 in zip(arm[False], arm[True])]
+            print(f"[moe] P2711 TP dec M {M:2d} real routing (5 windows): {ne:.1f} experts, {it:.1f} items · experts off "
+                  f"{ex0:6.1f} → on {ex1:6.1f} µs (Δ {ex1 - ex0:+.1f}; windows {min(d):+.1f} … {max(d):+.1f}) · floor "
+                  f"{fl:6.1f} µs ({ex0 / fl:.2f}× → {ex1 / fl:.2f}×)", flush=True)
+    print(f"[moe] {'all ok' if not fails else 'FAILED: ' + '; '.join(fails)} ({time.time() - t0:.0f} s)")
+    sys.exit(1 if fails else 0)
+
+if a.q8:  # its checks, then ms prefill 8192 A16 (as served by default) vs q8, then the end
+    q8_checks(2, "TP rank 0")
+    q8_checks(0, "EP rank 0")
+    if a.no_time or fails:
+        print(f"[moe] {'all ok' if not fails else 'FAILED: ' + '; '.join(fails)} ({time.time() - t0:.0f} s)")
+        sys.exit(1 if fails else 0)
+
+if a.q8:
+    for slot, tag in ((2, "TP"), (0, "EP")):
+        S = LAY[slot].slots[slot]
+        T, K = 8192, LAY[slot].K
+        img = img_of(slot, T)
+        ids = torch.empty(T, K, dtype=torch.int32, device=dev)
+        wts = torch.empty(T, K, device=dev)
+        out = torch.empty(T, H, dtype=torch.bfloat16, device=dev)
+        for name, q8 in (("A16", False), ("q8 fp8u", True)):
+            ex_ = m.experts8 if q8 else (lambda s_, y_, i_, w_: m.experts(s_, y_, i_, w_, False))
+
+            def all_():
+                m.route_into(slot, Y, img, False, ids, wts)
+                ex_(slot, Y, ids, wts)
+                m.combine_into(slot, ids, EMPTY, out)
+            m.route_into(slot, Y, img, False, ids, wts)
+            torch.cuda.synchronize()
+            nm = m.info(slot)[2]
+            us_ex = timed(lambda: ex_(slot, Y, ids, wts), 7)
+            us_all = timed(all_, 7)
+            tf = nm * 3 * 2 * H * S["ni"] / 1e12
+            print(f"[moe] q8 {tag} prefill 8192 {name:8s}: experts {us_ex / 1e3:6.2f} ms ({tf / (us_ex * 1e-6):.1f} "
+                  f"TFLOPS) · all {us_all / 1e3:6.2f} ms", flush=True)
+    print(f"[moe] {'all ok' if not fails else 'FAILED: ' + '; '.join(fails)} ({time.time() - t0:.0f} s)")
+    sys.exit(1 if fails else 0)
+
+# ---- 1. W' ----------------------------------------------------------------------------------------------------------
+t1 = time.time()
+bad, n = 0, 0
+for slot in (0, 3):
+    S, seen = MAIN.slots[slot], set()
+    for le in range(S["ne"]):
+        e = S["e0"] + le
+        for mat in (0, 1, 2):
+            k2 = MAIN.ku[e] if mat < 2 else MAIN.kd[e]
+            if (mat, k2) in seen:
+                continue
+            seen.add((mat, k2))
+            pk, _ = MAIN.packed(slot, le, mat)
+            tr = (MAIN.T1, MAIN.T3, MAIN.T2)[mat][e]
+            tr = tr[:, S["c0"] // 16:(S["c0"] + S["ni"]) // 16] if mat < 2 else tr[S["c0"] // 16:(S["c0"] + S["ni"]) // 16]
+            ref = m.ref_wprime(tr.contiguous().cpu())
+            got = m.wprime(pk, S["ni"], k2, mat == 2).float().cpu()
+            bad += int((got != ref).sum())
+            n += 1
+pk, _ = DRAFT.packed(4, 3, 2)
+bad += int((m.wprime(pk, I, 8, True).float().cpu() != m.ref_wprime(DRAFT.T2[3].contiguous().cpu())).sum())
+ok(bad == 0, f"W': {n + 1} packed matrices (every side × width, EP whole and TP rank-1 slices, the drafter's) == the CPU "
+   f"decode, bitwise ({bad} values differ; {time.time() - t1:.0f} s)")
+
+# ---- 2. routing -----------------------------------------------------------------------------------------------------
+y24 = Y[:24].contiguous()
+ids_d, w_d = route(0, y24, True)
+lp_d = m.logits(0, 24)
+ids_p, w_p = route(0, y24, False)
+lp_p = m.logits(0, 24)
+_ = route(0, y24[:1].contiguous(), True)
+lp_1 = m.logits(0, 1)
+lp_c = m.ref_logits(y24.cpu(), MAIN.router.cpu())
+ok(bits_eq(lp_d, lp_p) and bits_eq(lp_d[:1], lp_1) and bits_eq(lp_d.cpu(), lp_c),
+   "router logits: dec == prefill kind == T 1 == the CPU's fixed fmaf chain + xor tree (bitwise)")
+rid, rw = m.ref_route(lp_d.cpu(), MAIN.bias.cpu(), MAIN.bias_vl.cpu(), IMG[:24].cpu(), 6)
+dw = (w_d.cpu() != rw).sum().item()
+ulp = ((w_d.cpu().view(torch.int32) - rw.view(torch.int32)).abs().max().item())
+ok(torch.equal(ids_d.cpu(), rid) and bits_eq(ids_d, ids_p) and bits_eq(w_d, w_p) and ulp <= 2,
+   f"routing: ids == the CPU rule on the kernel's logits, dec == prefill kind; w differ in {dw}/{w_d.numel()} "
+   f"(≤ {ulp} fp32 ulp: CUDA vs libm expf / log1pf / sqrt)")
+ids_1, w_1 = route(1, y24, True)
+ok(bits_eq(ids_1, ids_d) and bits_eq(w_1, w_d), "routing: EP rank 1 == rank 0 (ids, w bitwise)")
+noimg = torch.zeros(24, dtype=torch.uint8)
+rid0, _ = m.ref_route(lp_d.cpu(), MAIN.bias.cpu(), MAIN.bias_vl.cpu(), noimg, 6)
+ok(not torch.equal(rid0, rid), "routing: image rows take bias_vl (their choice differs from bias for some row)")
+
+
+# ---- 3. plan --------------------------------------------------------------------------------------------------------
+def plan_check(slot, T, ids, dec):
+    S, K = LAY[slot].slots[slot], LAY[slot].K
+    P = T * K
+    info = m.info(slot)
+    mem = m.members(slot, info[2]).cpu()
+    lid = m.lid(slot, P).cpu()
+    idf = ids.flatten().cpu()
+    exp_l = torch.where((idf >= S["e0"]) & (idf < S["e0"] + S["ne"]), idf - S["e0"], torch.full_like(idf, -1))
+    el, ml, ll = exp_l.tolist(), mem.tolist(), lid.tolist()
+    want = sorted((el[p], p) for p in range(P) if el[p] >= 0)
+    its = m.items(slot, info[0]).cpu().tolist()
+    R = 16 if dec else 64
+    cover = []
+    for e, f, c, _ in its:
+        cover += list(range(f, f + c))
+        if c > R or c < 1 or any(ll[ml[x]] != e for x in range(f, f + c)):
+            return False
+    return (ll == el and [p for _, p in want] == ml and cover == list(range(len(want)))
+            and info[1] == len(set(e for e, _ in want)))
+
+
+route(0, y24, True)  # slot 0's plan is the last call's (T 1 above): plan these 24 rows again
+ok(plan_check(0, 24, ids_d, True), "plan (dec 24, EP rank 0): local ids, members by (local expert, pair), items ≤ 16")
+ids_8k, w_8k = route(0, Y, False)
+ok(plan_check(0, 8192, ids_8k, False), "plan (prefill 8192, EP rank 0): the same rule, items ≤ 64")
+m.plan_ids(2, ids_8k, w_8k, False)
+ok(plan_check(2, 8192, ids_8k, False), "moe_plan_ids (prefill 8192, TP rank 0): every pair, the same rule")
+
+# ---- 4. experts through the raw probe -------------------------------------------------------------------------------
+HADS = 0.088388347648
+
+
+def fwht64(x):  # unnormalized 128-blocks along the last dim, fp64
+    sh = x.shape
+    x = x.double().reshape(-1, sh[-1] // 128, 128)
+    s = 1
+    while s < 128:
+        x = x.view(*x.shape[:-1], 128 // (2 * s), 2, s)
+        lo, hi = x[..., 0, :], x[..., 1, :]
+        x = torch.stack((lo + hi, lo - hi), dim=-2).reshape(*x.shape[:-3], 128)
+        s *= 2
+    return x.reshape(sh)
+
+
+def probe(slot, y, dec, sample=None):
+    L, S = LAY[slot], LAY[slot].slots[slot]
+    T, K, ni = y.shape[0], L.K, S["ni"]
+    P = T * K
+    ru = torch.zeros(P, 2, ni, device=dev)
+    rd = torch.zeros(P, H, device=dev)
+    m.raw(ru, rd)
+    ids, wts = route(slot, y, dec)
+    m.experts(slot, y, ids, wts, dec)
+    out = torch.empty(T, H, device=dev)
+    m.combine_into(slot, ids, EMPTY, out)
+    torch.cuda.synchronize()
+    m.raw(EMPTY, EMPTY)
+    info = m.info(slot)
+    nm = info[2]
+    mem = m.members(slot, nm).long()
+    le = m.lid(slot, P).long()[mem]
+    e = le + S["e0"]
+    xd = m.xd(slot, nm).float()
+    dq = m.dq(slot, P)
+    sel = torch.arange(nm, device=dev) if sample is None else torch.randperm(nm, device=dev, generator=gen)[:sample].sort()[0]
+    ms = sel.cpu()
+    c0 = S["c0"]
+    # the up epilogue on the raw sums (CPU) vs xd
+    ec = e[sel]
+    rx = m.ref_up_epi(ru[sel].cpu(), L.svh1[ec, c0:c0 + ni].float().cpu(), L.svh3[ec, c0:c0 + ni].float().cpu(),
+                      L.suh2[ec, c0:c0 + ni].float().cpu(), wts.flatten()[mem[sel]].cpu())
+    dblk = (rx.view(-1, ni // 128, 128) != xd[sel].cpu().view(-1, ni // 128, 128)).any(-1)
+    rel_x = float(((rx - xd[sel].cpu()).norm() / rx.norm()))
+    # the down epilogue / combine: exact
+    rq = m.ref_dn_epi(rd[sel].cpu(), L.svh2[ec].float().cpu())
+    dq_bad = int((rq != dq[mem[sel]].float().cpu()).sum())
+    # the MMA sums vs fp64 GEMMs on the exact operands (16 members)
+    worst_u = worst_d = 0.0
+    for i in sel[:16].tolist():
+        t, ex = int(mem[i]) // K, int(e[i])
+        ll = ex - S["e0"]
+        xr = y[t].float().cpu().unsqueeze(0)
+        for mat, suh in ((0, L.suh1), (1, L.suh3)):
+            xh = m.ref_rotate(xr, suh[ex].float().cpu().unsqueeze(0)).to(dev).double()
+            pk, k2 = L.packed(slot, ll, mat)
+            g64 = (xh @ m.wprime(pk, ni, k2, False).double())[0]
+            worst_u = max(worst_u, float((g64 - ru[i, mat].double()).norm() / g64.norm()))
+        pk, k2 = L.packed(slot, ll, 2)
+        d64 = (xd[i].double().unsqueeze(0) @ m.wprime(pk, ni, k2, True).double())[0]
+        worst_d = max(worst_d, float((d64 - rd[i].double()).norm() / d64.norm()))
+    # combine: exact (all rows)
+    rc = m.ref_combine(dq.float().cpu(), ids.cpu(), S["e0"], S["ne"], EMPTY_C)
+    out_bad = int((rc != out.cpu()).sum())
+    return dict(nm=nm, n=len(ms), dblk=int(dblk.sum()), nblk=dblk.numel(), rel_x=rel_x, dq_bad=dq_bad, wu=worst_u,
+                wd=worst_d, out_bad=out_bad)
+
+
+for T, dec, smp in ((24, True, None), (8192, False, 512)):
+    t1 = time.time()
+    r = probe(0, Y[:T].contiguous(), dec, smp)
+    kind = "dec" if dec else "prefill"
+    ok(r["wu"] < 1e-5 and r["wd"] < 1e-5,
+       f"{kind} {T} (EP rank 0, {r['nm']} members): MMA sums vs fp64 GEMMs on the exact operands, rel ≤ "
+       f"{max(r['wu'], r['wd']):.1e} (up / down)")
+    ok(r["dblk"] <= max(2, r["nblk"] // 200),
+       f"{kind} {T}: xd vs the CPU epilogue on the raw sums — {r['dblk']}/{r['nblk']} 128-blocks differ (expf ulps; "
+       f"rel {r['rel_x']:.1e})")
+    ok(r["dq_bad"] == 0 and r["out_bad"] == 0,
+       f"{kind} {T}: dq ({r['n']} members) and out (all rows) == the CPU down epilogue / expert-order combine, bitwise "
+       f"({r['dq_bad']} / {r['out_bad']} differ; {time.time() - t1:.0f} s)")
+
+
+# ---- 5. vs the official formula (fp64) --------------------------------------------------------------------------------
+def ref_rows(L, y, ids, wts):
+    """the official MoE on W_eff (fp64 GEMMs; bf16 at the linears' outputs, a; the expert sum fp32 in id order)"""
+    T, K = ids.shape
+    out = torch.zeros(T, H, dtype=torch.float32, device=dev)
+    for t in range(T):
+        x = y[t].double()
+        for k in sorted(range(K), key=lambda k: int(ids[t, k])):
+            e, w = int(ids[t, k]), wts[t, k].float()
+            le = e - (e // (L.E // 2)) * (L.E // 2)
+            slot = [s for s in L.slots if L.slots[s]["split"] == 0 and L.slots[s]["e0"] <= e < L.slots[s]["e0"] + L.slots[s]["ne"]][0]
+
+            def lin(v, mat, suh, svh):
+                pk, k2 = L.packed(slot, le, mat)
+                wp = m.wprime(pk, I, k2, mat == 2).double()
+                return (fwht64(fwht64(v * suh.double()) @ wp) / 128 * svh.double()).float()
+            g = lin(x, 0, L.suh1[e], L.svh1[e]).bfloat16().float()
+            u = lin(x, 1, L.suh3[e], L.svh3[e]).bfloat16().float()
+            u = u.clamp(-10, 10)
+            g = g.clamp(max=10)
+            av = (w * (g / (1 + torch.exp(-g)) * u)).bfloat16().float()
+            d = lin(av.double(), 2, L.suh2[e], L.svh2[e]).bfloat16().float()
+            out[t] = out[t] + d
+    return out
+
+
+def rel(x, r):
+    return float((x.double() - r.double()).norm() / r.double().norm())
+
+
+t1 = time.time()
+y8 = Y[:8].contiguous()
+ids0, w0, o0 = forward(0, y8, True)
+_, _, o1 = forward(1, y8, True)
+_, _, o2 = forward(2, y8, True)
+_, _, o3 = forward(3, y8, True)
+rf = ref_rows(MAIN, y8, ids0, w0)
+ok(rel(o0 + o1, rf) < 1e-2 and rel(o2 + o3, rf) < 1e-2,
+   f"MoE vs the official formula (fp64, 8 rows): EP rel {rel(o0 + o1, rf):.1e}, TP rel {rel(o2 + o3, rf):.1e}, "
+   f"EP vs TP {rel(o2 + o3, o0 + o1):.1e} ({time.time() - t1:.0f} s)")
+y4 = Y[:4].contiguous()
+idsd, wd_, od4 = forward(4, y4, True)
+_, _, od5 = forward(5, y4, True)
+rfd = ref_rows(DRAFT, y4, idsd, wd_)
+ok(rel(od4 + od5, rfd) < 1e-2, f"drafter MoE (128 top-3, K 4) vs the official formula (fp64, 4 rows): rel "
+   f"{rel(od4 + od5, rfd):.1e}")
+
+
+# ---- 6. bits --------------------------------------------------------------------------------------------------------
+def bits(slot, tag):
+    t1 = time.time()
+    y24 = Y[:24].contiguous()
+    i24, w24, o24 = forward(slot, y24, True)
+    alone = all(bits_eq(forward(slot, y24[t:t + 1].contiguous(), True, t)[2], o24[t:t + 1]) for t in range(24))
+    _, _, op = forward(slot, y24, False)
+    res = [alone, bits_eq(op, o24)]
+    if slot in (0, 2):
+        _, _, o8k = forward(slot, Y, False)
+        _, _, oa = forward(slot, Y[:4096].contiguous(), False)
+        _, _, ob = forward(slot, Y[4096:].contiguous(), False, 4096)
+        m.poison(slot)
+        _, _, o8p = forward(slot, Y, False)
+        m.poison(slot)
+        _, _, o24p = forward(slot, y24, True)
+        res += [bits_eq(o8k[:24], o24), bits_eq(torch.cat([oa, ob]), o8k), bits_eq(o8p, o8k), bits_eq(o24p, o24)]
+    ok(all(res), f"{tag}: dec rows alone == batched (24), dec == prefill kind" +
+       (", prefill 8192 rows == dec, 2 × 4096 == 8192, poisoned + repeated (prefill 8192, dec 24)" if len(res) > 2 else "")
+       + f" — bitwise {res} ({time.time() - t1:.0f} s)")
+
+
+bits(0, "EP rank 0")
+bits(2, "TP rank 0")
+
+y20 = Y[:20].contiguous()
+o20 = forward(4, y20, True)[2]
+ok(all(bits_eq(forward(4, y20[t:t + 1].contiguous(), True)[2], o20[t:t + 1]) for t in range(20)) and
+   bits_eq(forward(4, y20, False)[2], o20), "drafter: dec rows alone == batched (20), dec == prefill kind — bitwise")
+
+if a.no_time or fails:
+    print(f"[moe] {'all ok' if not fails else 'FAILED: ' + '; '.join(fails)} ({time.time() - t0:.0f} s)")
+    sys.exit(1 if fails else 0)
+
+# ---- 7. ms ----------------------------------------------------------------------------------------------------------
+RB = 384 * H * 2
+for slot, tag in ((0, "EP"), (2, "TP")):
+    for T in (1, 6, 24):
+        r = case(slot, T, True)
+        print(f"[moe] {tag} dec M {T:2d}: {r['ne']:3d} local experts, {r['nm']:3d} pairs · experts {r['ex']:7.1f} µs · "
+              f"floor {r['fl']:6.1f} µs ({r['ex'] / r['fl']:.2f}×) · plain read {r['rd']:6.1f} µs · route {r['rt']:5.1f} "
+              f"µs (router floor {RB / GBS * 1e6:.1f}) · combine {r['cb']:5.1f} µs · all {r['all']:7.1f} µs "
+              f"({r['all'] / r['fl']:.2f}× floor)", flush=True)
+    r = case(slot, 8192, False)
+    print(f"[moe] {tag} prefill 8192: {r['ne']} local experts, {r['nm']} pairs, {r['items']} items · experts "
+          f"{r['ex'] / 1e3:.2f} ms · {r['tf']:.2f} TFLOP → {r['tf'] / (r['ex'] * 1e-6):.1f} TFLOPS (FLOP floor "
+          f"{r['tf'] / TFS * 1e3:.2f} ms, {r['ex'] * 1e-3 / (r['tf'] / TFS * 1e3):.2f}×) · byte floor {r['fl'] / 1e3:.2f} ms · "
+          f"route {r['rt'] / 1e3:.2f} ms · combine {r['cb'] / 1e3:.2f} ms · all {r['all'] / 1e3:.2f} ms", flush=True)
+if a.routes:
+    win = torch.frombuffer(bytearray(open(a.routes, "rb").read()), dtype=torch.int16).view(-1, 6, 6).to(torch.int32)
+    for slot, tag in ((0, "EP"), (2, "TP")):
+        for M, nwin in ((6, 1), (24, 4)):
+            rs = []
+            for j in range(5):
+                ii = torch.cat([win[(5 * j + q) * 7 % win.shape[0]] for q in range(nwin)]).to(dev).contiguous()
+                rs.append(case(slot, M, True, ids_in=ii))
+            ex, fl, ne = (statistics.mean(r[k] for r in rs) for k in ("ex", "fl", "ne"))
+            print(f"[moe] {tag} dec M {M:2d} real routing (layer 10, 5 windows): {ne:.1f} local experts · experts "
+                  f"{ex:7.1f} µs · floor {fl:6.1f} µs ({ex / fl:.2f}×)", flush=True)
+    if a.small:  # one sequence's verify widths: the first M rows of a window (TP rank 0, as the engine runs)
+        for M in (1, 2, 3, 4, 5, 6):
+            rs = [case(2, M, True, ids_in=win[(5 * j) * 7 % win.shape[0]][:M].to(dev).contiguous()) for j in range(5)]
+            ex, fl, ne, rd, it = (statistics.mean(r[k] for r in rs) for k in ("ex", "fl", "ne", "rd", "items"))
+            print(f"[moe] TP dec M {M} real routing (first {M} rows of 5 windows): {ne:.1f} experts, {it:.1f} items · "
+                  f"experts {ex:6.1f} µs · floor {fl:6.1f} µs ({ex / fl:.2f}×) · plain read {rd:6.1f} µs "
+                  f"({ex / rd:.2f}× it)", flush=True)
+for T in (5, 20):
+    r = case(4, T, True)
+    print(f"[moe] drafter EP dec M {T:2d}: {r['ne']:3d} local experts · experts {r['ex']:6.1f} µs · floor {r['fl']:6.1f} µs "
+          f"({r['ex'] / r['fl']:.2f}×) · route {r['rt']:5.1f} µs · all {r['all']:6.1f} µs", flush=True)
+print(f"[moe] {'all ok' if not fails else 'FAILED: ' + '; '.join(fails)} ({time.time() - t0:.0f} s)")
+sys.exit(1 if fails else 0)

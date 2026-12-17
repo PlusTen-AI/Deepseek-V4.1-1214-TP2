@@ -1,0 +1,59 @@
+Deepseek-V4.1-1214-TP2 (the Plus engine for DeepSeek-V4.1-Flash-1214)
+Copyright 2026 PlusTen-AI
+
+Licensed under the Apache License, Version 2.0 (LICENSE), except the files listed under "MIT License" below.
+
+MIT License (server/dsv41_proto/LICENSE.DeepSeek, a copy of the checkpoint's LICENSE; Copyright (c) 2023 DeepSeek):
+  server/dsv41_proto/encoding.py — from the checkpoint deepseek-ai/DeepSeek-V4.1-Flash-1214 @ 1589ebaa
+    (encoding/encoding.py), unchanged except two leading comment lines naming its source and license.
+  server/dsv41_proto/tokens.py follows the same checkpoint's tokenize_prompt (encoding/encoding.py).
+  server/media.py is ported from the same checkpoint's inference/image_processor.py.
+  The license's terms apply to these portions.
+
+This product includes code ported from or written after:
+  ExLlamaV3 (https://github.com/turboderp-org/exllamav3, dev @ 2d79ab5, v1.7.1), MIT License, Copyright (c) 2025
+    Turboderp — the EXL3 format and its decode, the mul1 codebook and the half-bit rates included:
+    engine/src/kernels/expert/fmt_exl3.cuh, the tiling of engine/src/kernels/exl3/ (exl3_impl.cuh, exl3_tiled.cuh,
+    p1304_pf.cuh, p1308_pf2.cuh, p1314_pf3.cuh, q8_pf.cuh), engine/tests/cpu/moe_ref.h. Each file says so.
+  TensorFold (https://github.com/ashhart/TensorFold @ 73acccd), Apache-2.0 — the Hadamard rotation and the lane form of
+    engine/src/kernels/expert/fmt_exl3.cuh, the structure of engine/src/kernels/exl3/exl3_impl.cuh and the tiling of
+    exl3_tiled.cuh, p1304_pf.cuh, p1308_pf2.cuh, p1314_pf3.cuh, q8_pf.cuh (each file says so).
+  DeepSeekV4.1-Flash-Pico, MIT License, Copyright (c) 2026 Andy Shu — the host NUMA-node pinned regions of the RDMA
+    zero-copy puts (engine/src/kernels/comm/rdma_ar.cu zc_alloc), the ring transport of more than two nodes
+    (engine/src/kernels/comm/ring.{h,cu}: its all-exchange with neighbour relays, buffer sets and flow control —
+    written anew), and the design of copy drafts (server/copy_draft.py; the design only, no code). The paced L2
+    prefetch of engine/src/kernels/misc/p350_l2pf.cuh follows Pico's and TensorFold's measurement on GB10, the MMA
+    fragment layout of engine/src/kernels/gemm/gemm_prim.cuh and the prefill tile of gemm_e8_pf.cuh Pico's
+    measurements and design on GB10 (the findings, no code). Its frontend/tools/gen_encoding_cases.py (the PlusTen fork @ 00280f1) makes the case file
+    tools/enccheck.py checks the chat protocol against; the rounding code of tools/ref/shim/kernel.py's stand-ins is
+    its ref/torchref/kernel.py. The RoPE rotation's contracted form (engine/src/kernels/attn/csa_dev.cuh: fma(a, c,
+    −(b·s)), fma(b, c, a·s)) is its engine/attn/attn_common.cuh's, which it found bit-equal to model.py on GB10.
+    The Engram row store's worker (request ring, joins of reads in flight, CLOCK row cache, spin / keep-alive / read
+    batching), its minimal io_uring and the n-gram hash port (engine/src/kernels/engram/{store.cu, io.h, cache.h,
+    hash.cu}; each file says so). The prefill attention of P4612 (engine/src/kernels/attn/p4612_csa_pf.cu) is ported
+    from its engine/kernels/prefill_attn.cu and pa_common.cuh (the kernel's form and device helpers; this engine's rows,
+    caches and 32 heads), the prefill index scores of P4613 (engine/src/kernels/attn/p4613_idx_pf.cuh) from its
+    engine/kernels/prefill_index.cu (the keys-in-registers schedule and the bf16x2 relu · w; this engine's rows and head
+    sum).
+  DeepSeek-V4.1-Flash-1214 for 4x DGX Sparks (dsgx10 ds41f-4xgx10-switchless @ 2e1ff66), MIT License, Copyright (c) 2026
+    Andy Shu — the prefill attention of P4619 / P4620 (engine/src/kernels/attn/p4619_csa_pf32.cu) follows its
+    engine/kernels/prefill_attn.cu sparse_attn_p64: a CTA owning a query across its head groups with each key block
+    staged once for all of them, and the dim halves' partial scores handed one way with the softmax in one warp of the
+    pair (the form; P4612's arithmetic, this engine's rows, caches and 32 heads). The prefill lanes' MoE combine of
+    P4617 (engine/src/model/model.cc: lane 0's all-reduce under lane 1's shared expert and combine) follows its
+    engine/model/prefill.cu AB_FFN schedule, and the prediction source of copy drafts (server/copy_draft.py,
+    decode.prediction) its docs/copy.md (the design only, no code).
+  HeNryous/deepseek-v41-1017-dgx-spark (@ d413916d, Apache-2.0) and vLLM pull request #62517 — the reply parser's
+    acceptance of the `<｜DSML｜ tool_calls>` block name besides `calls` (server/chat_model.py; the behaviour, no
+    code).
+
+The model's math (docs/model.md) and the reference forward (tools/ref/dsv41_ref.py, which imports the checkpoint's own
+inference/model.py, kernel.py and engram.py, MIT, DeepSeek) are written from deepseek-ai/DeepSeek-V4.1-Flash-1214 @
+1589ebaa (inference/, encoding/); the pack's EXL3 decoding in the reference is exllamav3 v1.7.1 (MIT, turboderp).
+The Engram hash (engine/src/kernels/engram/hash.cu) follows that checkpoint's inference/engram.py (DeepSeek, MIT);
+tools/engram_map.py imports the checkpoint's own copy.
+
+Not part of this repository (each under its own license, fetched as README.md "Weights" says):
+  the model weights — deepseek-ai/DeepSeek-V4.1-Flash-1214 (MIT License), quantized as
+    Plus-Ten/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw (MIT, the pack and its commit: README.md "Weights"; format only);
+    the Engram tables are the checkpoint's shards 47 / 48 as published, fetched by ./start.sh download.

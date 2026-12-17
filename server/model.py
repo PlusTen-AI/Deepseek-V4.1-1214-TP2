@@ -1,0 +1,211 @@
+"""DeepSeek-V4.1-Flash-1214's part of the server process (server/main.py and engine/tests read it; the rest of server/ is
+model-independent, docs/iface.md §2). Import has no side effects, stdlib only."""
+import os
+
+import dspark_cost  # (common server/: P805's round-cost table)
+import names  # (common server/: plus.toml)
+
+# the banner's engine name
+NAME = "DeepSeek-V4.1-Flash-1214"
+
+# the model's positions (config.json max_position_embeddings 1,048,576); server.context must be within it
+MAX_CONTEXT = 1048576
+
+# ranks the engine builds for: TP2 on a pair (heads 32 / 32, every expert's intermediate in halves, the head's vocabulary
+# in halves; caches, indexer, compressor, router, mHC and the embedding replicated — tools/tensor_table.py) — init fails
+# for any other world
+WORLDS = (2,)
+
+# DSpark (the checkpoint's own, mtp.0 … 2, 4 bits in the pack): block 5 — the block's 5 rows each sample one draft
+# (model.py DSparkBlock.forward_head: output_ids[1 … 5]); a verify of up to 6 rows a sequence. The length a round is
+# not fixed: the confidence head and the round-cost table pick it (draft_args; the drafter rule of new engines)
+DRAFTS = 5
+DRAFTER = "dspark"
+
+# rows of one sequence in one verify step at most: a copy round's (decode.copy_rows ≤ 64; a DSpark round's 6)
+VERIFY_ROWS = 64
+# rows of the whole verify step at most: the decode-kind MoE's call limit (K1 kernels/moe kMoeDecMax 128 = the engine's
+# decode-kind step limit, model.cc kGraphRows); slots × (drafts + 1) must fit (4 slots × 6 = 24)
+STEP_ROWS = 128
+
+# a sampling sequence's drafts are drawn from the drafter's distribution (its Gumbel noise f(seed, position, id) the
+# target's own: the accept rule "the target's sample equals the draft" — docs/model.md "Our fixed rules"; K6)
+PROB_DRAFTS = True
+
+# no engine calls between init and draft_init
+INIT_CALLS = ()
+
+# prompt cuts and checkpoints at even positions (common scheduler: chunk ends, decode_chunk pieces, the prompt-end
+# checkpoint, planned points): the ratio-2 compressors (layers 2, 8, 14) pool rows 2k, 2k + 1 into one latent, so at an
+# even position no group is open and a checkpoint holds no compressor state (consts.h kCmpStateFloats); a call may still
+# start or end inside a group (the open half waits in the slot's state)
+CKPT_ALIGN = 2
+# the generation prompt ends in "<think>" and a next turn renders it "</think>" (encoding.py drops earlier turns'
+# thinking): the prompt-end checkpoint sits AT the common prefix — restorable there, since no cache row holds the
+# token at its position (DSpark's ring rows come from main_hidden of their own position; Engram's n-grams look back)
+CKPT_AT_LCP = True
+
+# tests (engine/tests: ext.prompts): tools/ref writes the prompts (ext.REF_DIRS); no fallback
+PROMPTS_FALLBACK = ""
+DRAFT_PREFIXES = ("draft.",)
+CHAT_THINKING = True
+# tests (engine/tests/patch_screen.py): patches it does not flip in-process — name → why
+PATCH_FIXED = {
+    "rdma_ar": "init (core/comm: the transport chosen at start)",
+    "ar_staging": "init (core/comm: the RDMA staging sized at start)",
+    "rdma_ce": "init in effect (kernels/comm/rdma_ar ce_ok: off for the process once a stream is captured)",
+    "kv_pool": "init (the pool made at start)",
+    "lin12_prefill": "load (no bf16 linears in the pack's EXL3 paths)",
+    "copy_draft": "server (scheduler: copy drafts)",
+}
+# tests (engine/tests/step_prof.py group profile): stage groups by stage name prefix (the op names, model.cc — M)
+PROF_GROUPS = [("collectives", ("attn.o coll", "moe coll", "moe.comb coll", "eng.rows coll", "eng.kv coll", "head coll", "comm_")),
+               ("Engram", ("eng.",)), ("mHC", ("hc.",)), ("indexer", ("idx",)), ("compressor", ("cmp",)),
+               ("attention", ("attn.", "rope")), ("MoE", ("moe", "shared", "ffn.y")), ("head", ("head", "embed")),
+               ("drafter", ("draft.",))]
+
+# P805 verify_joint (decode.verify = "cost", the default): ms of a DSpark round by sequences B and verify rows R. FIRST
+# Measured (F3 12-17, A–B, the merged defaults at 7488a3a, step_prof --seqs 1,4 --ctx 8192 as G2's --seqs 1,2,3,4: the
+# verify step's wall by rows, the round's draft + accept + commit; G2 was 27.98 / 46.17 · 43.66 / 107.51, rest 4.93 /
+# 8.80). Only how many drafts a round verifies depends on them — the tokens are plain decoding's either way (P811).
+ROUND_VERIFY_MS = {1: ((1, 24.48), (6, 43.19)),
+                   4: ((4, 39.98), (24, 95.89))}
+ROUND_REST_MS = ((1, 4.46), (4, 6.80))
+
+
+def round_cost(slots, rmax, verify=None, rest=None):
+    """ms of a DSpark round for B = 1 … slots sequences and R = 0 … rmax verify rows, flattened [B][R] (the engine's
+    spec_round_cost; server/dspark_cost.py over this model's tables)"""
+    return dspark_cost.round_cost(slots, rmax, verify or ROUND_VERIFY_MS, rest or ROUND_REST_MS)
+
+
+def draft_args(S):
+    """draft_init's args (engine/tests/bind/engine.cpp): gate (P803: > 0 a sequence's drafts while Π σ(conf) ≥ gate;
+    < 0 P805 — the round's lengths together by round_cost / rmax; 0 every draft), the block (fixed: DRAFTS).
+    decode.verify "cost" (default): gate −1 and the table (ROUND_VERIFY_MS — first values estimated); "gate":
+    decode.gate. S None (tests): every draft verified (gate 0)."""
+    if S is None:
+        return {"gate": 0.0, "fixed": DRAFTS}
+    dc, slots = S["decode"], S["server"]["slots"]
+    v = dc.get("verify", "cost")
+    dspark_cost.check_verify(v)
+    if v == "gate":
+        return {"gate": float(dc.get("gate", 0.0)), "fixed": DRAFTS}
+    rmax = dspark_cost.rmax_of(slots, DRAFTS)
+    return {"gate": -1.0, "fixed": DRAFTS, "round_cost": round_cost(slots, rmax), "rmax": rmax}
+
+
+def verify_note(S):
+    """the start line's words for how a round's drafts are verified"""
+    dc = S["decode"]
+    return dspark_cost.verify_note(dc.get("verify", "cost"), dc.get("gate", 0.0))
+
+
+def engram_map(S):
+    """The Engram hash map the engine reads (kernels/engram HashMap::load): tools/engram_map.py over the checkpoint's own
+    inference/engram.py, tokenizer.json and config.json — made once a checkpoint in the work folder's cache (a few
+    seconds; the same checkpoint gives the same bytes). DSV41_ENGRAM_MAP names a file instead (tests)."""
+    import subprocess
+    import sys
+    given = os.environ.get(names.env("ENGRAM_MAP"), "")
+    if given:
+        return given
+    w = ((S or {}).get("paths", {}).get("weights") or names.CKPT).rstrip("/")
+    ck = f"/models/{os.path.basename(w)}"
+    out = f"/work/cache/engram_map-{os.path.basename(w)}.bin"
+    if not os.path.exists(out):
+        os.makedirs(os.path.dirname(out), exist_ok=True)
+        tool = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tools", "engram_map.py")
+        r = subprocess.run([sys.executable, tool, ck, out + ".tmp"], capture_output=True, text=True)
+        if r.returncode:
+            raise RuntimeError(f"engram_map.py {ck}: {(r.stdout + r.stderr).strip()[-300:]}")
+        os.replace(out + ".tmp", out)
+    return out
+
+
+def init_extra(S):
+    """init's cfg.extra: the Engram map file (engram_map above), the Engram store's settings ([engram]: the row cache's
+    GiB, the I/O queue depth, the store worker's CPU — K5) and the indexer's workspace MiB; the tables themselves come
+    from the environment (EXTRA_FILES below mounts each shard at /engram/<file> and names it in DSV41_ENGRAM_L1 /
+    DSV41_ENGRAM_L14). S None (tests): serve.model.toml's defaults."""
+    if S is None:
+        import settings  # (server/settings.py, stdlib only)
+        S = settings.defaults()[0]
+    e = S.get("engram", {})
+    return {"engram_map": engram_map(S), "engram_cache_gib": float(e.get("cache_gib", 1.0)),
+            "engram_qd": int(e.get("queue_depth", 128)), "engram_cpu": int(e.get("cpu", -1)),
+            "idx_ws_mib": int(S.get("model", {}).get("idx_ws_mib", 512)),
+            # (the server passes server.prefill_8bit itself; tests take serve.model.toml's: "off" by default)
+            "prefill_8bit": str(S.get("server", {}).get("prefill_8bit", "off"))}
+
+
+# The Engram tables (layers 1 and 14: 384M rows × 256 FP8 each + their UE8M0 scales, with the layer's wkv / q / k
+# weights) are not in the pack: they stay in the original checkpoint's shards 47 / 48 (101.5 GB each), read from NVMe at
+# run time by the Engram store (K5: O_DIRECT, each rank its heads' rows — tools/tensor_table.py --engram-layout). Each
+# node holds both shards (or its half of the rows, when the store's split files exist — K5). Missing: the engine cannot
+# run (the Engram is part of the model) — patch "engram_store" is the store itself, never off in a served start.
+ORIG = ("deepseek-ai/DeepSeek-V4.1-Flash-1214", "1589ebaa")
+EXTRA_FILES = (
+    {"what": "Engram tables (layer 1)", "repo": ORIG[0], "rev": ORIG[1], "file": "model-00047-of-00048.safetensors",
+     "bytes": 101535150936, "sha256": "d2f2b00b1913d0c508acee1c04051c648ce9dcf4e0328702fc5f0ed4d14dc7bf",
+     "dir": "dsv41-orig", "path_key": "engram_l1", "mount": "/engram", "env": "ENGRAM_L1", "patch": "engram_store",
+     "off": "the engine refuses to start", "tag": "engram", "check": "Engram",
+     "note": "layers.1.engram.*: the n-gram table (E4M3 + UE8M0), wkv (FP8 32 × 32), q / k weights"},
+    {"what": "Engram tables (layer 14)", "repo": ORIG[0], "rev": ORIG[1], "file": "model-00048-of-00048.safetensors",
+     "bytes": 101537926640, "sha256": "56f2a0e34e77d02ced3a9a25569283b1836dd0480faeb5c26811d9fdb70e9ead",
+     "dir": "dsv41-orig", "path_key": "engram_l14", "mount": "/engram", "env": "ENGRAM_L14", "patch": "engram_store",
+     "off": "the engine refuses to start", "tag": "engram", "check": "Engram",
+     "note": "layers.14.engram.*: as layer 1's"},
+)
+
+# server.prefill_8bit (the common key's name): "fp8" = the prompt chunks' EXL3 linears and routed experts with act_quant's
+# FP8 activations (model.py linear 181-198: block 32 (model.py:27), ue8m0 scale; common kExl3PrefillF8U, the experts' kMoeQ8Fp8U);
+# decode / verify / drafts stay A16. Off by default (serve.model.toml): the activations are the official
+# precision, but the EXL3 pack's decoded weights get a second e4m3 rounding the original does not have — an option.
+PREFILL_8BIT = ("fp8",)
+PREFILL_ATTN_FP8 = False
+
+# memory: the start check reads MemAvailable (GB10's CUDA reclaims the page cache), kvguard / /health / mem_free too
+MEM_FIELD = "MemAvailable"
+# memory per rank — ESTIMATE until mem_report measures it: weights 96.23 GiB (tools/tensor_table.py --synth on
+# plan-2.8-pe.json, experts tp; ep 95.95 / 96.07: experts 88.17 / 88.28, drafter 3.31, embed 1.23, attention 1.29, vision
+# 0.90, shared 0.33, head 0.23, router 0.15, mHC 0.15, compressor / indexer 0.07) + CUDA context, driver, host heap ~1.7
+# + model.cc's activations at the 8192-row chunk ~2.0 (the residual 0.33, q / o 0.54, partials 0.34, main_hidden 0.25,
+# candidate blocks 0.13 …) + MoE scratch 0.78 + EXL3 / indexer / attention workspaces ~0.7 + the Engram (row cache 1.0
+# GiB, this rank's scales in RAM 3.07 GB, wkv 0.32, its chunk buffers ~0.2) ~4.4 → 105.8 (M 12-16: model.cc's buffers;
+# mem_report replaces it)
+ENGINE_GIB = 105.8
+CHUNK_GIB = 1.0     # per 4096 chunk rows above 8192 (the 4-copy stream, the MoE rows, the indexer scores) — estimate
+# a token on one rank (replicated caches): compressed KV 3 × ½ + 1 rows × 288 B, index keys 3 × ½ + 1 × 68 B
+TOKEN_BYTES = 890
+# a slot on one rank: 40 window rings + 3 drafter rings × (128 + 64 rows) × 528 B, the 3 ratio-2 compressors' open-group
+# records (64 × 1024 fp32 each — consts.h kCmpStateFloats)
+SLOT_BYTES = (40 + 3) * (128 + 64) * 528 + 3 * 64 * 1024 * 4
+MEM_GROUPS = [("experts", ("expert",)), ("drafter", ("draft", "draft_head")), ("attention", ("attn", "attn_small")),
+              ("shared", ("shared",)), ("embed + head", ("embed", "head")), ("vision", ("vision",)),
+              ("router + mHC", ("router", "hc")), ("indexer + compressor", ("idx", "cmp")), ("norms", ("norm",))]
+
+VARIANTS = {}
+SHARED = {}
+# MemAvailable a node needs before a start: the rank's engine + 4 slots + one 1M-token request's caches
+NEED_MEM_GIB = int(-(-(ENGINE_GIB + 4 * SLOT_BYTES / 2**30 + 1048576 * TOKEN_BYTES / 2**30) // 1))
+WEIGHT_GLOBS = ("*.safetensors",)
+
+
+def engine_gib(chunk):
+    """GiB one rank takes before its caches at a prefill chunk of `chunk` rows."""
+    return ENGINE_GIB + max(0, chunk - 8192) * CHUNK_GIB / 4096
+
+
+# checks/server_check.py: images (a 448 × 224 image: below vision_min_pixels, scaled to 769 × 384 → 770 × 392 px, 55 × 28
+# patches → 19 × 10 aligner cells → 10 × (19 + 1) + 2 = 202 rows — image_processor.py plan_image_grid)
+MEDIA = ("image",)
+IMAGE_ROWS = 202
+MAX_MEDIA_TOKENS = 8 * 1024  # server.max_media_tokens' default: 8 images at the processor's most (1024 rows each)
+# thinking off: the encoder's chat mode (</think> after <｜Assistant｜>)
+THINK_OFF = (("effort none", {"reasoning_effort": "none"}), ("enable_thinking false",
+                                                            {"chat_template_kwargs": {"enable_thinking": False}}))
+# a next turn re-renders the earlier reply without its reasoning (encoding drops it before the last user turn): the
+# first turn's prompt is read again up to the reply's start
+REUSE_SHORT = 1
+ANSWER_FRAME = 0

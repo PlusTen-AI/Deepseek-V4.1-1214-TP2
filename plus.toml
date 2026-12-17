@@ -1,0 +1,26 @@
+# plus.toml — this engine's names and its common-layer pin. Read at run time by the server and the tests
+# (server/names.py), the shell tools (tools/names.sh: sed) and the build (engine/tests/ext.py:
+# -DPLUS_NS=<short> -DPLUS_ENVP=<env> -D<env>_PATCH=PLUS_PATCH). Keep every line `key = "value"` (no quotes inside).
+# A new model: fill these in, write patches.def's entries as <env>_PATCH(…), docker/Dockerfile's names by hand (its
+# sha256 is the deployed image tag).
+short = "dsv41"                     # C++ namespace, metric prefix dsv41_, extension and temp names
+env = "DSV41"                       # environment DSV41_<SECTION>_<KEY>, DSV41_PATCHES, …; patches.def entries DSV41_PATCH(…)
+project = "dsv41-plus"              # docker label project=…, the nodes' work folder
+served = "deepseek-ai/DeepSeek-V4.1-Flash-1214"  # the official Hugging Face name served in the API
+ckpt = "plus-exl3-2.8bpw"            # the checkpoint folder (/models/<ckpt> in the containers): the per-expert 2.8 EXL3 pack
+image = "dsv41-plus"                # image name: dsv41-plus:dev (development), :<Dockerfile sha256[:8]> (deployed)
+container = "dsv41-tp2-plus"        # the server's container (the development server: dsv41-tp2-plus-dev)
+# stem = "xx"                       # optional (default short): owned_by <stem>-engine, .<stem>-download, <stem>-… tool names
+
+# the plus tree only (tools/export.sh; not read by the engine): the common layer's revision this model is exported
+# with: "" = the tree's current common/ (every engine — common is a library); a plus tag only for a stopped engine
+common = ""
+# the plus tree only (tools/release.sh): the public GitHub repo (owner/name) and the ops folder's name (pulled where it
+# exists on the ops nodes); the deploy key is this site's (tools/release.local.sh)
+repo = "PlusTen-AI/Deepseek-V4.1-1214-TP2"
+folder = "DeepSeek-V4.1-Flash-Plus"
+# model files that replace a common file of the same path (each one a reason; empty when the model uses common/ as is)
+overrides = [
+]
+# optional: common sources this engine has but does not compile (engine/tests/ext.py), e.g. a frame part the
+# model's own step assembly replaces — build_skip = [ "engine/src/core/<file>.cc", … ]
