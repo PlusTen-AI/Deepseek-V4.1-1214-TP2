@@ -21,12 +21,13 @@ for the Spark.
 > **Installing this with an AI agent?** Point it at [AGENTS.md](AGENTS.md): every step, how to check it, and when to
 > stop and ask you. Agents: start there.
 
-<!-- NUMBERS: server/bench_lite.py, 2026-12-17, engine 1.0.0 on one pair, served defaults + effort max; the KL from the pack's card
-     (Weights). A new version adds a column and keeps the earlier ones. -->
+<!-- NUMBERS: server/bench_lite.py, 2026-12-17, engine 1.0.0 on one pair, served defaults + effort max; the cold-prompt read
+     from a prefill run on the same day and server; the KL from the pack's card (Weights). A new version adds a column and
+     keeps the earlier ones. -->
 | DeepSeek-V4.1-Flash 1.0 on 2× DGX Spark (2.8 pack · 1M · served defaults · effort max) | 1.0 |
 | :--- | ---: |
 | quality: KL from the original checkpoint, final answers | **0.0143** |
-| reading a cold 9,375-token prompt | **2,451 tok/s** · 3.83 s |
+| reading a cold 131K-token prompt | **3,577 tok/s** · 36.6 s |
 | the next turn (+8,006 new tokens), first token | **3.31 s** |
 | one agent writing code, tok/s | **84.8** |
 | four agents at once, total, tok/s | **154.2** |
@@ -81,14 +82,22 @@ original run with DeepSeek's `inference/model.py`.
 
 ## Performance
 
-<!-- NUMBERS (continued): server/bench_lite.py, the same runs; the needle line from checks/server_check.py. -->
+<!-- NUMBERS (continued): server/bench_lite.py, the same runs; the prefill table from a prefill run on the same day and
+     server; the needle line from checks/server_check.py. -->
 | Decode (bench_lite · 8K context · effort max · T 1.0 · seed 1) | tok/s | accepted drafts |
 | :--- | ---: | ---: |
 | 1 agent writing code | **84.8** | 75 % |
 | 4 at once writing code (total) | **154.2** | 81 % |
 | 1 agent writing prose | 62.7 | 63 % |
 | 4 at once writing prose (total) | 139.0 | 71 % |
-| reading a cold 9,375-token prompt | **2,451** | — |
+
+| Prefill (a cold prompt · one request) | tok/s | first token |
+| :--- | ---: | ---: |
+| 8,192 tokens | 2,757 | 2.97 s |
+| 32,768 tokens | 3,252 | 10.07 s |
+| 65,536 tokens | 3,464 | 18.92 s |
+| 131,072 tokens | **3,577** | 36.64 s |
+| 262,144 tokens | 3,534 | 74.17 s |
 
 A prompt near the 1M limit (998,935 tokens) is read and answered in 366 s.
 
