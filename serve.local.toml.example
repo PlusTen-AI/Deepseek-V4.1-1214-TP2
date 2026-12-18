@@ -29,7 +29,10 @@ weights = "/home/user/models/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw"
 # slots = 4                         # requests served at the same time
 # context = 1048576                 # tokens a request at most (prompt + output; the model's limit)
 # max_tokens = 393216               # reply tokens of a request that sends no max_tokens (0 = all the room left)
-# memory_free_gib = 5               # memory left free on each machine after the KV pool
+# memory_free_gib = 4               # memory left free on each machine after the KV pool
+# memory_floor_gib = 3              # below this on a node new requests wait, then get HTTP 503
+# memory_hard_floor_gib = 2.0       # below this 503 at once and no new step graphs; also the start check after the pool
+# stall_s = 120                     # an engine call without progress this long is logged once on each rank (0 = off)
 # kv_pool_gib = 1.74                # cap on the KV pool, GiB a node (≈ 2.10M tokens; 0 = all the room)
 # chunk = 8192                      # prompt rows a prefill step
 # prefill_8bit = "off"              # "fp8": prompt chunks on FP8 activations (README "FP8 prompt chunks")

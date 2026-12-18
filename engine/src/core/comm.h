@@ -139,6 +139,8 @@ class Comm {
   void join(int ticket, cudaStream_t s);
   void mark(const char* what, int i, cudaStream_t s);  // XX_COMM_TRACE (above); `what` a string literal
   bool rdma() const { return bool(rd_); }
+  // the stall watch (another thread): the transport's call counts (Transport::stall_state; empty: NCCL only)
+  std::string stall_state() const { return rd_ ? rd_->stall_state() : std::string(); }
   Transport* transport() const { return rd_.get(); }
   int channels() const { return rd2_ ? 2 : 1; }  // P714
   void route(int n);  // P714 tests (every rank alike, nothing outstanding): 1 = every call on channel 0 (as one ring), 2 = gathers on 1

@@ -1,6 +1,7 @@
 // stage.cc — staged synchronization and per-stage wall times (contract: stage.h).
 #include "core/stage.h"
 
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -16,6 +17,9 @@ namespace {
 constexpr int kProfLines = kStageLines;
 int g_sync = 0;
 int g_layer = -1;
+// stall_crumbs (the stall watch, another thread): the last op a plan issued — relaxed stores, read without a lock
+std::atomic<int> g_op{-1}, g_op_coll{0}, g_op_layer{-1};
+std::atomic<const char*> g_op_name{nullptr};
 struct ProfEnt {
   const char* what = "";
   double ms = 0;
@@ -49,6 +53,8 @@ void chk_stage(cudaStream_t s, const char* what, int line) {
   stage_at(s, what, line);
 }
 void chk_op(cudaStream_t s, const char* what, int op, bool coll) {
+  g_op.store(op, std::memory_order_relaxed), g_op_coll.store(coll, std::memory_order_relaxed);
+  g_op_name.store(what, std::memory_order_relaxed), g_op_layer.store(g_layer, std::memory_order_relaxed);
   if (!g_sync) return;
   if (op < 0 || op >= kStageOps) qlog::fail("sync", "stage %s: op %d outside 0 … %d (stage.h)", what, op, kStageOps - 1);
   stage_at(s, what, (coll ? kStageColl : kStageProg) + op);
@@ -60,6 +66,10 @@ void chk_begin(cudaStream_t s) {
   }
 }
 void chk_layer(int L) { g_layer = L; }
+void stall_crumbs(int* layer, int* op, const char** name, int* coll) {
+  *layer = g_op_layer.load(std::memory_order_relaxed), *op = g_op.load(std::memory_order_relaxed);
+  *name = g_op_name.load(std::memory_order_relaxed), *coll = g_op_coll.load(std::memory_order_relaxed);
+}
 
 void set_sync_mode(int m) { g_sync = m; }
 int sync_mode() { return g_sync; }

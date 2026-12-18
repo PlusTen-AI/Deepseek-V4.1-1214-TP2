@@ -135,6 +135,7 @@ def init_extra(S):
     return {"engram_map": engram_map(S), "engram_cache_gib": float(e.get("cache_gib", 1.0)),
             "engram_qd": int(e.get("queue_depth", 128)), "engram_cpu": int(e.get("cpu", -1)),
             "idx_ws_mib": int(S.get("model", {}).get("idx_ws_mib", 512)),
+            "graph_cap": int(S.get("model", {}).get("graph_cap", 128)),
             # (the server passes server.prefill_8bit itself; tests take serve.model.toml's: "off" by default)
             "prefill_8bit": str(S.get("server", {}).get("prefill_8bit", "off"))}
 
@@ -173,11 +174,13 @@ MEM_FIELD = "MemAvailable"
 # pack's 96.21 GiB a rank (tools/tensor_table.py: experts 88.42, drafter 3.44, embed 1.23, attention 1.29, vision 0.90,
 # shared 0.33, head 0.23, router 0.15, mHC 0.15, compressor / indexer 0.07) + the driver's ~1.3 % on device memory →
 # ~97.5 over the weight stages; the Engram 3.8 – 4.1 (this rank's scales in RAM 2.86 GiB, wkv, buffers — its row cache
-# fills later, up to engram.cache_gib, out of memory_free_gib); comm 1.0 – 1.1 (RDMA staging 4 × 160 MiB, NCCL); caches
+# was filled later, up to engram.cache_gib, out of memory_free_gib — since 12-18 at load: + 1.0 below); comm 1.0 – 1.1 (RDMA staging 4 × 160 MiB, NCCL); caches
 # 1.1 (the indexer's 512 MiB workspace, attention, the pool's start); MoE scratch + EXL3 workspaces 0.87; activations
 # 2.09; the process (Python, torch, CUDA context) ~1; the warm-up 0.4 (24 graphs). The earlier estimate 105.8 left out
 # the warm-up, the process and the driver's share: a start passed the check ~4 GiB short of what the pool then needed.
-ENGINE_GIB = 109.0
+# 12-18: + 1.0 — the Engram row cache (engram.cache_gib 1.0) is filled at load now (kernels/engram/cache.h prefault), so the
+# start takes it before the pool instead of out of memory_free_gib (serve.model.toml: 5 → 4, the same pool)
+ENGINE_GIB = 110.0
 CHUNK_GIB = 1.0     # per 4096 chunk rows above 8192 (the 4-copy stream, the MoE rows, the indexer scores) — estimate
 # a token on one rank (replicated caches): compressed KV 3 × ½ + 1 rows × 288 B, index keys 3 × ½ + 1 × 68 B
 TOKEN_BYTES = 890

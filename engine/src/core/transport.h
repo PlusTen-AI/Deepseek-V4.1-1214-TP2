@@ -150,6 +150,9 @@ class Transport {
   virtual int rank() const = 0;
   virtual int rails() const = 0;          // rails per neighbour
   virtual size_t max_elems() const = 0;   // bf16 elements of one call (larger calls are split by the caller)
+  // the stall watch (another thread; no CUDA call, no lock): where the transport's calls stand — host / proxy / peer
+  // counts as the transport keeps them (empty: nothing to say)
+  virtual std::string stall_state() const { return {}; }
 
   // in place, sum over every rank (rules above), stream-ordered
   virtual void all_reduce_bf16(bf16* buf, size_t n, cudaStream_t s) = 0;

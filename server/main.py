@@ -36,6 +36,7 @@ import link  # noqa: E402
 import model  # noqa: E402  (MODEL: the model's hooks, docs/iface.md §2)
 import names  # noqa: E402
 import settings  # noqa: E402
+import stall  # noqa: E402
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--rank", type=int, required=True)
@@ -129,6 +130,17 @@ if model.ENGINE_GIB <= 0 or model.TOKEN_BYTES <= 0:
     qlog.fail("serve", "MODEL: server/model.py ENGINE_GIB / TOKEN_BYTES (/ SLOT_BYTES) not filled in")
 ENGINE_GIB = model.engine_gib(sv["chunk"])
 MEM_FIELD = getattr(model, "MEM_FIELD", "MemAvailable")
+# server.memory_hard_floor_gib (0 = none): below server.memory_floor_gib; with it the engine also checks each rank after
+# its KV pool (cfg.extra below: the engine's post-load check) against what the rank still takes after start beside the
+# model's own — RANK0_GIB, rank 0's HTTP process (its Python heap: requests, rendering, tokenizing, the slots' token
+# histories; DeepSeek-V4.1 on ZGX 12-18: rank 0's RSS above rank 1's by 0.08 GiB at start, 0.18 after a 27-request agent
+# run, kept), and DIP_GIB, a dip any rank may take for a moment (the rank 0 side's per-request work, the page cache's
+# churn — not measured: the boss's figure, 12-18)
+HARD = float(sv["memory_hard_floor_gib"])
+RANK0_GIB, DIP_GIB = 0.2, 0.5
+if HARD < 0 or (HARD > 0 and HARD >= float(sv["memory_floor_gib"])):
+    qlog.fail("serve", f"server.memory_hard_floor_gib {HARD:g}: 0 (none) or below server.memory_floor_gib "
+                       f"{sv['memory_floor_gib']:g}")
 
 
 def mem_now():
@@ -252,7 +264,8 @@ def init_engine(eng, rank):
     """iface 1 init (D: every rank with its own rank) → the engine's facts, checked against this server's interface."""
     cfg = iface.cfg(a.model, a.table, rank, WORLD, head, cl["nccl_port"], sv["slots"], sv["context"],
                     max(sv["chunk"], LOGIT_ROWS), LOGIT_ROWS, KV_POOL, DRAFT, os.environ.get(names.env("LINKS"), ""),
-                    {**model.init_extra(S), "prefill_8bit": P8, "prefill_attn_fp8": PA8})
+                    {**model.init_extra(S), "prefill_8bit": P8, "prefill_attn_fp8": PA8, "memory_hard_floor_gib": HARD,
+                     "memory_rank0_gib": RANK0_GIB if HARD > 0 else 0.0, "memory_dip_gib": DIP_GIB if HARD > 0 else 0.0})
     facts = eng.init(cfg)
     try:
         iface.check_facts(facts, WORLD)
@@ -277,7 +290,8 @@ if a.rank > 0:
     eng = load_engine(a.rank)
     init_engine(eng, a.rank)
     # (model.INIT_CALLS, draft_init, then kv_pool_init come from rank 0 as its first calls)
-    n = link.replay(model.wrap(eng, a.rank, S) if WRAP else eng, calls)
+    W = stall.start(eng, a.rank, sv["stall_s"])  # server.stall_s: a call without progress logged (0: off)
+    n = link.replay((W.track if W else (lambda x: x))(model.wrap(eng, a.rank, S) if WRAP else eng), calls)
     close_engine(eng, "serve")
     qlog.ok("serve", f"rank {a.rank} stopped · {n:,} engine calls")
     sys.stdout.flush()
@@ -343,7 +357,8 @@ eng = load_engine(0)
 facts = init_engine(eng, 0)
 chat = Chat(a.model, bool(sv["plain_specials"]))
 chat.media_tokens = MEDIA_TOKENS
-m = link.Mirror(model.wrap(eng, 0, S) if WRAP else eng, socks)
+W = stall.start(eng, 0, sv["stall_s"], sv["port"])  # server.stall_s: a call without progress logged (0: off)
+m = link.Mirror((W.track if W else (lambda x: x))(model.wrap(eng, 0, S) if WRAP else eng), socks)
 for f in model.INIT_CALLS:  # MODEL: extra engine calls after init (both ranks)
     t0 = time.time()
     getattr(m, f)()
@@ -365,7 +380,7 @@ if sv["checkpoint_inside"] and not hasattr(eng, "fill_ckpt"):
 if KV_POOL:  # (the binding's kv_pool_init(reserve_gib, max_gib, warm); positional: the link forwards no keywords)
     m.kv_pool_init(float(sv["memory_free_gib"]), float(sv["kv_pool_gib"]), True)
 kv = KvGuard(eng, sv["context"], sv["output_reserve"], float(sv["memory_floor_gib"]), WORLD, MEM_FIELD,
-             float(sv["memory_wait_seconds"]), str(sv["pool_full"]))
+             float(sv["memory_wait_seconds"]), str(sv["pool_full"]), HARD)
 sched = Scheduler(m, chat.eos, sv["slots"], sv["context"], sv["chunk"], think_end=chat.think_end,
                   loop_guard=S["thinking"]["loop_guard"], block=BLOCK, kv=kv,
                   checkpoints=sv["checkpoints"], checkpoint_every=sv["checkpoint_every"],

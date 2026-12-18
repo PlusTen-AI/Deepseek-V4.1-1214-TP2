@@ -65,6 +65,10 @@ Scenes:
            and draft rounds
   reclaim  memory below the floor: the engine's mem_reclaim is called (once when the watch turns low, again while a
            request waits) and the waiting request is placed when it brings the memory back (no 503); a [mem] line
+  hard     server.memory_hard_floor_gib: below the floor but above the hard floor a new request waits (as before); below
+           the hard floor the waiting one and new ones end at once with 503 (no memory_wait_seconds; the HTTP front's
+           503 names the hard floor), the running reply goes on; [mem] lines both ways, /health's hard_floor_gib,
+           /metrics mem_hard_low; above it again requests are placed; a hard floor at or above the floor is refused
   mem503   memory below the floor that does not come back: a waiting request ends after server.memory_wait_seconds
            with HTTP 503 + Retry-After (a stream: an error event), naming the node's MemAvailable and the floor; the
            request already running goes on
@@ -188,7 +192,7 @@ class Run:
     def __init__(self, slots=2, ctx=8192, chunk=256, block=0, copy=False, pool_gib=1.0, checkpoints=16, every=1024,
                  reserve=512, floor=4.0, decode_chunk=0, eng=None, mirror=None, world=2, poll_s=0.05, wait_s=30.0,
                  align=1, big=0, copy_shared=False, pack=False, inside=False, mtp=False, gather=0, gather_idle=0,
-                 drounds=1, pred=0):
+                 drounds=1, pred=0, hard=0.0):
         self.eng = eng or FakeEngine("rank0", mtp=mtp)
         if self.eng.cfg is None:
             logit = max(slots * (block + 1), 64 if copy else 0)
@@ -198,7 +202,7 @@ class Run:
         if block:
             m.draft_init("fake", {})
         m.kv_pool_init(1.0, float(pool_gib), True)
-        self.kv = KvGuard(self.eng, ctx, reserve, floor, world, wait_s=wait_s)
+        self.kv = KvGuard(self.eng, ctx, reserve, floor, world, wait_s=wait_s, hard_gib=hard)
         self.kv.poll_s = poll_s
         self.s = Scheduler(m, [EOS], slots, ctx, chunk, think_end=THINK_END, loop_guard=True, block=block, kv=self.kv,
                            checkpoints=checkpoints, checkpoint_every=every, copy=copy, copy_rows=64, copy_match=8,
@@ -1216,6 +1220,55 @@ def scene_reclaim():
     R.stop()
 
 
+def scene_hard():
+    """server.memory_hard_floor_gib 2 under the floor 4: wait above it, 503 at once below it, placed again above"""
+    for bad in (4.0, 5.0, -1.0):  # (checked before the engine is read)
+        try:
+            KvGuard(None, 8192, 512, 4.0, 2, hard_gib=bad)
+            ok = False
+        except ValueError:
+            ok = True
+        check(ok, f"hard floor {bad} with the floor 4: not refused")
+    with _app(_TextParser) as A:
+        R = Run(slots=2, wait_s=5.0, hard=2.0)
+        R.eng.delay = 0.002  # (a reply that runs for the whole scene)
+        a = R.ask(chat(300, 51), 100000)
+        t0 = time.time()
+        while not a.out and time.time() - t0 < WAIT_S:
+            time.sleep(0.005)
+        R.eng.mem = 3.0  # below the floor, above the hard floor: as before (waits)
+        time.sleep(0.3)
+        b = R.ask(chat(200, 52), 20)
+        time.sleep(0.3)
+        check(R.kv.low and not R.kv.hard_low and b.r.state == "wait" and b.fin is None,
+              f"between the floors: low {R.kv.low} hard {R.kv.hard_low} · b {b.r.state} {b.fin} (want waiting)")
+        R.eng.mem = 1.5  # below the hard floor: the waiting request ends now, not after memory_wait_seconds
+        t0 = time.time()
+        b.wait(3.0)
+        check(b.fin == "error" and "hard floor of 2 GiB" in (b.r.error or "") and time.time() - t0 < 1.0,
+              f"b: {b.fin} after {time.time() - t0:.2f} s · {b.r.error!r} (want 503 at once, the hard floor named)")
+        app = A.build(_TextChat(chat(200, 53)), R.s, "fake/model", 8192)
+        resp, dt = _http(app)
+        err = (resp.body or {}).get("error", {}) if isinstance(resp.body, dict) else {}
+        check(resp.status_code == 503 and "server.memory_hard_floor_gib" in err.get("message", "") and dt < 1.0 and
+              resp.headers.get("Retry-After") == "1", f"HTTP {resp.status_code} after {dt:.2f} s · {err}")
+        h, mtx = R.kv.health()["memory"], R.kv.metrics()
+        check(h.get("hard_floor_gib") == 2.0 and not h["admitting"] and "mem_hard_low 1" in mtx,
+              f"/health {h} · /metrics mem_hard_low {'mem_hard_low 1' in mtx}")
+        check(a.fin is None and a.r.state == "decode" and a.out, f"the running reply: {a.fin} {a.r.state}")
+        check(any("below the hard floor 2 GiB" in x and "503" in x for x in LINES), "no [mem] line for the hard floor")
+        R.eng.mem = 100.0
+        time.sleep(0.3)  # (the next reading: until then the last one stands, as the Retry-After says)
+        c = R.ask(chat(200, 54), 10)
+        c.wait()
+        check(c.fin == "length" and len(c.out) == 10, f"above again: {c.fin} {len(c.out)}")
+        check(any("above the hard floor again" in x for x in LINES) and R.kv.refused == 2,
+              f"no [mem] line back above the hard floor, or refused {R.kv.refused} (want 2)")
+        a.r.cancelled = True
+        a.wait()
+        R.stop()
+
+
 def scene_mem503():
     """low memory that does not come back: 503 + Retry-After after memory_wait_seconds; the running request goes on"""
     with _app(_TextParser) as A:
@@ -2006,7 +2059,7 @@ def scene_engines():
 SCENES = {"align": scene_align, "big": scene_big, "same": scene_same, "pack": scene_pack, "packrows": scene_packrows, "gather": scene_gather, "inside": scene_inside, "b1": scene_b1, "b2": scene_b2, "e2": scene_e2, "place": scene_place,
           "forced": scene_forced, "grammar": scene_grammar, "drain": scene_drain, "world3": lambda: scene_world(3),
           "world4": lambda: scene_world(4), "ckdraft": scene_ckdraft, "media": scene_media, "mfree": scene_mfree,
-          "pred": scene_pred, "sse": scene_sse, "lp": scene_lp, "reclaim": scene_reclaim, "mem503": scene_mem503, "norecl": scene_noreclaim, "ckroom": scene_ckroom,
+          "pred": scene_pred, "sse": scene_sse, "lp": scene_lp, "reclaim": scene_reclaim, "hard": scene_hard, "mem503": scene_mem503, "norecl": scene_noreclaim, "ckroom": scene_ckroom,
           "stagger4": scene_stagger4, "sharedprefix": scene_sharedprefix, "pool8": scene_pool8,
           "drounds": scene_drounds, "idlefloor": scene_idlefloor, "engines": scene_engines, "more": scene_more}
 XFAIL = {}  # scene → the known bug it shows (one line)

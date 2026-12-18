@@ -47,7 +47,8 @@ checks it.
 
 The Engram n-gram tables are far larger than memory. They stay on NVMe in the original shards and are read at run
 time: the checkpoint's own hash gives each position its rows, a worker thread reads them with direct I/O through a
-row cache in memory, a prompt chunk's rows are fetched ahead, and the step waits for them inside its CUDA graph.
+row cache in memory (filled at load, so the start check counts it), a prompt chunk's rows are fetched ahead, and the
+step waits for them inside its CUDA graph.
 
 ## The two ranks and the server
 

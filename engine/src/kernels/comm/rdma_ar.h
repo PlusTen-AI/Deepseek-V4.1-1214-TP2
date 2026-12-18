@@ -116,6 +116,9 @@ class RdmaAR final : public Transport {  // "pair": world 2 (core/transport.h)
   void put(const ZcPut* p, int np, cudaStream_t s) override;
   int rails() const override;
   size_t max_elems() const override;
+  // the stall watch: calls issued (host), the call the proxy follows, the last doorbell this GPU rang and the last flag
+  // the peer's data set, per parity (the pinned header) — read racily, for a log line
+  std::string stall_state() const override;
   // P708 (above): calls issued so far (the host count, captured ones included); a graph launch that ran k calls
   unsigned long long calls() const;
   void replayed(unsigned long long k);

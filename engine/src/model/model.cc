@@ -980,6 +980,15 @@ const float* Engine::step(int kind, const std::vector<int>& ids, const std::vect
     const long lo = end[0] - kWindow - long(kLayers - 1 - Lr) * (kWindow - 1);
     rlo_[Lr] = int(std::clamp<long>(lo - pos[0], 0, M - 1)), plo_[Lr] = int(std::max<long>(lo, 0));
   }
+  // the stall watch's record of this step (plain stores into the ring, the seq last: stall_info reads them racily)
+  const long sq = sseq_.load(std::memory_order_relaxed) + 1;
+  StepRec& sr = srec_[sq & 3];
+  sr.kind = kind, sr.M = M, sr.B = B, sr.R = R, sr.lanes = sr.graph = sr.launched = 0;
+  for (int b = 0; b < 4; b++)
+    sr.slot[b] = b < B ? slot[b] : -1, sr.pos0[b] = b < B ? pos[ss[b]] : 0, sr.n[b] = b < B ? ss[b + 1] - ss[b] : 0;
+  sr.t = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+  sr.seq = sq;
+  sseq_.store(sq, std::memory_order_release);
   // the Engram's requests (host: ids, then the store's reads; the GPU waits for them at layers 1 / 14)
   engram_submit(ids, slot, ss);
   // the scheduling: lanes (one prefill sequence, P260), the decode path's graph (P201 / P530), else eager
@@ -992,6 +1001,7 @@ const float* Engine::step(int kind, const std::vector<int>& ids, const std::vect
   else lanes_.clear();
   tlb_.clear();  // P4618: the tail's lane bounds (rows_of)
   if (lanes && replay && patch::on(patch::pf_tail_ab)) tlb_ = {0, M - kTailLane, M};
+  sr.lanes = lanes, sr.graph = graph;
   const bool small = M <= kGraphRows;
   d_ids_ = reinterpret_cast<int*>(si_.at(small ? 0 : 7));
   d_rows_ = reinterpret_cast<CsaRow*>(si_.at(small ? 1 : 8));
@@ -1019,8 +1029,9 @@ const float* Engine::step(int kind, const std::vector<int>& ids, const std::vect
     }
   }
   const auto& P = prog_.plan(M, pm);
-  if (graph) prog_.run(P, &graphs_, {M, B, R, long(maxp_)}, patch::on(patch::graph_cache) ? 256 : 32);
+  if (graph) prog_.run(P, &graphs_, {M, B, R, long(maxp_)}, patch::on(patch::graph_cache) ? c_.graph_cap : 32);
   else prog_.exec(P);
+  sr.launched = 1;
   CUDA_CHECK(cudaEventRecord(ev_eng_[eset_cur_], s_));  // the Engram set this step used: free again after this point
   ngiven_ = 0, img_ = false;
   // histories: tokens and Engram liveness by position (a decode-kind step's rejected rows are cut by commit)
@@ -1276,7 +1287,75 @@ long Engine::ckpt_share(int dst, int id) {
   return q;
 }
 
-std::vector<double> Engine::mem_free() { return PLUS_NS::mem_free(*comm_, s_); }
+std::vector<double> Engine::mem_free() {
+  auto f = PLUS_NS::mem_free(*comm_, s_);
+  if (c_.mem_hard_gib > 0) {  // below the hard floor on any rank: no new step graphs (every rank: the same gathered values)
+    const bool hold = *std::min_element(f.begin(), f.end()) < c_.mem_hard_gib;
+    if (hold != graphs_.holding())
+      qlog::warn("graphs", "rank%d · %s (server.memory_hard_floor_gib %.1f)", c_.rank,
+                 hold ? "below the hard floor: no new step graphs, new shapes run eagerly" : "above the hard floor: "
+                 "step graphs captured again", c_.mem_hard_gib);
+    graphs_.hold(hold);
+  }
+  if (graphs_.made() >= graphs_said_ + 16) {  // every 16 captures: the cache's count against its cap (the memory bound)
+    graphs_said_ = graphs_.made();
+    qlog::info("graphs", "rank%d · %zu step graphs kept (cap %d) · %ld captured · %ld let go", c_.rank, graphs_.held(),
+               patch::on(patch::graph_cache) ? c_.graph_cap : 32, graphs_.made(), graphs_.made() - long(graphs_.held()));
+  }
+  return f;
+}
+
+// ---- the stall watch (server/stall.py: another thread, while a call made no progress for long) -----------------------
+std::string Engine::stall_info() const {
+  std::string o;
+  char b[512];
+  const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+  const long last = sseq_.load(std::memory_order_acquire);
+  for (long q = std::max(1L, last - 3); q <= last; q++) {
+    const StepRec& r = srec_[q & 3];
+    std::string sq;
+    for (int i = 0; i < std::min(r.B, 4); i++)
+      sq += " " + std::to_string(r.slot[i]) + "@" + std::to_string(r.pos0[i]) + "+" + std::to_string(r.n[i]);
+    if (r.B > 4) sq += " …";
+    std::snprintf(b, sizeof b, "rank%d · step %ld · %s · %d rows · %d sequence(s) (slot@position+rows:%s) · %d logit rows · "
+                  "%s · %s · started %.1f s ago\n", c_.rank, r.seq, kind_name(r.kind), r.M, r.B, sq.c_str(), r.R,
+                  r.graph ? "graph" : r.lanes ? "lanes" : "eager", r.launched ? "launched" : "NOT launched yet (the host is inside it)",
+                  now - r.t);
+    o += b;
+  }
+  int layer, op, coll;
+  const char* name;
+  stall_crumbs(&layer, &op, &name, &coll);
+  std::snprintf(b, sizeof b, "rank%d · last op a plan launched: %s%s (table %d, layer %d)\n", c_.rank, name ? name : "none",
+                coll ? " — its collective" : "", op, layer);
+  o += b;
+  if (store_) {
+    std::snprintf(b, sizeof b, "rank%d · Engram · requests wanted %llu / %llu, done %llu / %llu (layers 1 / 14) · %s\n",
+                  c_.rank, (unsigned long long)eseq_[0], (unsigned long long)eseq_[1],
+                  (unsigned long long)(edone_ ? edone_[0].load(std::memory_order_relaxed) : 0),
+                  (unsigned long long)(edone_ ? edone_[1].load(std::memory_order_relaxed) : 0), store_->progress().c_str());
+    o += b;
+  }
+  const std::string cs = comm_ ? comm_->stall_state() : std::string();
+  o += "rank" + std::to_string(c_.rank) + " · transport · " + (cs.empty() ? "NCCL only" : cs) + "\n";
+  if (pool_) {
+    std::snprintf(b, sizeof b, "rank%d · KV pool %zu of %zu chunks free\n", c_.rank, cache_->free_chunks(),
+                  cache_->total_chunks());
+    o += b;
+  }
+  return o;
+}
+
+std::string Engine::stall_streams() const {
+  std::string o = "rank" + std::to_string(c_.rank) + " · streams (cudaStreamQuery):";
+  auto q = [&](const char* n, cudaStream_t s) {
+    const cudaError_t e = cudaStreamQuery(s);
+    o += std::string(" ") + n + (e == cudaSuccess ? " idle" : e == cudaErrorNotReady ? " BUSY" : " error");
+  };
+  q("main", s_);
+  for (int i = 1; i <= kSides; i++) q(("side" + std::to_string(i)).c_str(), prog_.side(i));
+  return o;
+}
 
 void Engine::warm() {
   const auto t0 = std::chrono::steady_clock::now();
@@ -1303,14 +1382,30 @@ void Engine::warm() {
       }
     }
   CUDA_CHECK(cudaDeviceSynchronize());
+  warm_graphs_ = graphs_.held(), warm_graph_gib_ = std::max(0.0, took[1]), graphs_said_ = graphs_.made();
   qlog::ok("engine", "rank%d · warm-up · %d decode / verify steps · %.1f s · MemAvailable %.1f → %.1f GiB (eager runs "
            "%.2f · %zu graphs, %zu nodes %.2f)", c_.rank, steps,
            std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), m0, mem_available_gib(), took[0],
            graphs_.held(), graphs_.nodes(), took[1]);
 }
 
+double Engine::graph_budget_gib() const {  // (core/post_load.h; no graphs or no warm-up: 0)
+  return PLUS_NS::graph_budget_gib(patch::on(patch::step_graph), patch::on(patch::graph_cache) ? c_.graph_cap : 32,
+                                   long(warm_graphs_), warm_graph_gib_);
+}
+
 size_t Engine::kv_pool_init(double reserve_gib, double max_gib) {
-  return PLUS_NS::kv_pool_init(*comm_, *cache_, pool_.get(), reserve_gib, max_gib, c_.ctx, s_);
+  const size_t n = PLUS_NS::kv_pool_init(*comm_, *cache_, pool_.get(), reserve_gib, max_gib, c_.ctx, s_);
+  // the post-load check (the server's hard floor): what this rank still takes after start — its step graphs up to the
+  // cap at the warm-up's measured size each (the warm-up's own are in MemAvailable already), and the server's (rank 0's
+  // HTTP process; a dip: cfg.extra). The Engram row cache is not among them: the store fills it at load (engram/cache.h
+  // prefault), so MemAvailable holds it already
+  post_load_check(*comm_, c_.mem_hard_gib,
+                  {{"step graphs " + std::to_string(warm_graphs_) + " → " +
+                        std::to_string(patch::on(patch::graph_cache) ? c_.graph_cap : 32), graph_budget_gib()},
+                   {"rank 0 server", c_.rank == 0 ? c_.mem_rank0_gib : 0.0}, {"dip", c_.mem_dip_gib}},
+                  s_);
+  return n;
 }
 
 }  // namespace PLUS_NS

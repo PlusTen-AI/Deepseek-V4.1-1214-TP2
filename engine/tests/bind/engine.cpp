@@ -14,6 +14,7 @@
 // all mirrored (the pixels travel in the call; the replicated tower gives the same bits on both ranks).
 #include <torch/extension.h>
 
+#include <algorithm>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -29,6 +30,7 @@
 #include "core/log.h"
 #include "core/names.h"
 #include "core/stage.h"
+#include "core/stall.h"
 #include "model/model.h"
 #include "model/patches.h"
 #include "model/vision.h"
@@ -100,6 +102,12 @@ py::dict init(const py::dict& cfg) {
   c.engram_qd = num<int>(k, "engram_qd", c.engram_qd, [](const std::string& v) { return std::stoi(v); });
   c.engram_cpu = num<int>(k, "engram_cpu", -1, [](const std::string& v) { return std::stoi(v); });
   c.idx_ws_mib = num<size_t>(k, "idx_ws_mib", size_t(512), [](const std::string& v) { return std::stoul(v); });
+  c.graph_cap = std::max(32, num<int>(k, "graph_cap", 128, [](const std::string& v) { return std::stoi(v); }));
+  // the server's memory floors (server/main.py: the hard floor, the rank 0 HTTP process's growth, a dip; none: 0 = off)
+  const auto gib = [](const std::string& v) { return std::stod(v); };
+  c.mem_hard_gib = num<double>(k, "memory_hard_floor_gib", 0.0, gib);
+  c.mem_rank0_gib = num<double>(k, "memory_rank0_gib", 0.0, gib);
+  c.mem_dip_gib = num<double>(k, "memory_dip_gib", 0.0, gib);
   c.pf_fp8 = p8 == "fp8";
   const char* l1 = std::getenv(PLUS_ENV("ENGRAM_L1"));
   const char* l14 = std::getenv(PLUS_ENV("ENGRAM_L14"));
@@ -487,6 +495,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("kv_shared", [](long q) { return E->kv_shared(q); });
   m.def("kv_copies", [](long q) { return E->kv_copies(q); });
   m.def("mem_free", [] { return E->mem_free(); }, nogil());
+  // the stall watch (server/stall.py, its own thread while a call made no progress for long — never mirrored)
+  m.def("stall_info", [] { return E ? E->stall_info() : std::string(); }, nogil());
+  m.def("stall_streams", [] { return E ? E->stall_streams() : std::string(); }, nogil());
+  m.def("stall_stacks", [](int fd) { return stall_stacks(fd, E ? E->cfg().rank : -1); }, nogil());
   m.def("history", [](int s) { return E->history(s); });
   m.def("set_history", [](int s, long n) { E->set_history(s, n); }, nogil());
   m.def("table", [] { return E->table(); });

@@ -159,6 +159,13 @@ pool_full = "end"
 # memory is read again at once; while a node stays below it new requests wait (one [mem] line; /health says "low
 # memory"); running ones go on.
 memory_floor_gib = 4
+# A hard floor below memory_floor_gib (GiB; 0 = none, every engine's default): while a node is below it, new and waiting
+# requests end at once with HTTP 503 (no memory_wait_seconds) and an engine that has the hold captures no new step graphs
+# (its new shapes run eagerly — the same output); running requests go on. Set, it also checks each rank at start, after
+# the KV pool: MemAvailable then, less what the rank still takes after start — the model's (e.g. its step graphs up to
+# their cap), the rank 0 HTTP process's 0.2 GiB and a 0.5 GiB dip (server/main.py) — must stay at or above it, else the
+# start stops naming the numbers (Mia's PoolDoesNotFit). The model sets it (serve.model.toml) with its memory_free_gib
+memory_hard_floor_gib = 0.0
 # A request that cannot be placed because memory stays below memory_floor_gib waits at most this many seconds, then
 # ends with HTTP 503 and a Retry-After header (a stream: an error event); the message names the node's MemAvailable
 # and the floor. Requests already running are never cut.
@@ -191,6 +198,12 @@ checkpoint_inside = false
 # Costs a sync a chunk; off for serving.
 prefill_marks = false
 drain_seconds = 30      # ./stop.sh: how long running requests get to finish
+# The stall watch (server/stall.py): an engine call that makes no progress for this many seconds is logged once on
+# every rank — the call (a step's kind, rows, slots, positions), the engine's own view when it has one (its last steps,
+# the last op it launched, its transport / store counts, every thread's native stack, the streams), every Python
+# thread's stack and (rank 0) a /metrics snapshot — and the server keeps waiting (nothing is killed). A thread that
+# wakes every few seconds and two stores an engine call: no cost on the steps. 0 = off. A model turns it on.
+stall_s = 0
 # Special-token text a client wrote (any added token's text, in every message incl. system, reasoning, tool-call names /
 # arguments and tool definitions) is encoded as ordinary text, so only the chat template's own markers are control
 # tokens (a plain tokenizer would turn a written special-token string into the real token). Prompts without such text:
