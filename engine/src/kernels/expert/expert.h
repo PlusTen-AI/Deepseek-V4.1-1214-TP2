@@ -14,6 +14,9 @@
 //   fmt_exl3.cuh      EXL3 (trellis, mul1 or mcg codebook, K 2 / 3 / 3.5 / 4): tile loads, exact fp16 decode into
 //                     mma.m16n8k16 fragments, the 128-point Hadamard rotation of the activations and outputs, expert
 //                     groups (Grp: KT k tiles × a tile pair as one 16-byte load a lane)
+//   lat_a8.cuh        latent-MoE W4A8 regime for non-gated experts (MXFP4 × MXFP8, ERNIE's k_up / k_down form with an
+//                     activation policy, FlashInfer's MXFP8 rule for z and h, moe_common plan, slot-order combine):
+//                     shapes and its own kernels around the chain — Mistral 5 Nano
 // The regime kernels around the chain (queues, routing, prefill tiles, combine) are the engine's.
 #pragma once
 #include <cstdint>

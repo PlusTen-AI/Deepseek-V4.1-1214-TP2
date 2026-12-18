@@ -53,6 +53,8 @@ ap.add_argument("--rank", type=int, required=True)
 ap.add_argument("--head-ip", default=os.environ.get(names.env("HEAD_IP"), ""),
                 help="rank 0's address (default XX_HEAD_IP: tools/tpn.sh; tools/tp2.sh appends --head-ip)")
 ap.add_argument("--model", default=f"/models/{names.CKPT}")
+ap.add_argument("--table", default="", help="the tensor table (default: this rank's, made from --model's files — "
+                "tools/tensor_table.py; a rank without the checkpoint's files, weights_on head: the server's table)")
 ap.add_argument("--prompts", default="", help="doc_long: FILE:KEY (a json in the tree) or a prompts.json (ext.doc_tokens)")
 ap.add_argument("--pos", default="8192,131072")
 ap.add_argument("--chunks", type=int, default=5)
@@ -131,7 +133,7 @@ os.environ[names.env("COMM_TRACE_EVENTS")] = str(a.events)
 os.environ[names.env("OP_TRACE")] = "1"
 os.environ[names.env("COMM_TRACE")] = ""
 # the engine as served (the run's world, this rank's cables and tensor table, the KV pool, the drafter)
-table = ext.rank_table(a.model, a.rank, W, "pft")
+table = a.table or ext.rank_table(a.model, a.rank, W, "pft")
 ctx = max(POS) + max(CH, a.big_rows) + 256
 E = ext.load("engine", ext.engine_sources(), log=f"/tmp/build{a.rank}.log", ldflags=ext.ENGINE_LDFLAGS)
 E.init(ext.init_cfg(M, a.model, table, a.rank, a.head_ip, a.port, 1, ctx, CH, 64, pool=True, world=W, links=LINKS))

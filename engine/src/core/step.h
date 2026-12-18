@@ -81,6 +81,9 @@ class L2Prefetch {
 // hold(true) (optional — a model turns it on, e.g. below server.memory_hard_floor_gib): no new captures while on — a key
 // without a graph runs eagerly (a new key is not kept, a key seen once is not captured), the graphs held replay; the
 // same kernels either way. Off (default): as above.
+// pin() (optional — a model turns it on, e.g. after its warm-up): the graphs held now are its kept set; drop_unpinned()
+// then destroys every other graph and its key (frozen: the key stays), the kept set replays on — a model's idle
+// mem_reclaim gives back what serving captured beyond the warm-up. The LRU above may still let a pinned one go.
 class GraphCache {
  public:
   ~GraphCache() {
@@ -88,6 +91,9 @@ class GraphCache {
     clear();
   }
   void clear();  // every graph destroyed (frozen: the keys kept)
+  void pin();    // the graphs held now: kept by drop_unpinned
+  size_t drop_unpinned();  // every graph not pinned destroyed (frozen: its key kept) → the graphs destroyed
+  size_t pinned() const;   // pinned graphs held
   size_t run(const std::vector<long>& key, int nparts, size_t cap, cudaStream_t s, const std::function<void()>& eager,
              const std::function<void(int)>& part);
   long made() const { return made_; }      // graphs captured so far
@@ -108,6 +114,7 @@ class GraphCache {
     std::vector<cudaGraphExec_t> exec;  // the parts in launch order
     long used = 0;
     bool made = false;  // false: seen once (ran eagerly)
+    bool pin = false;   // pin(): kept by drop_unpinned
     unsigned long long calls = 0;  // P708: transport calls captured in its parts
     size_t nodes = 0;
   };

@@ -14,6 +14,13 @@
 //                                         (IEEE division)
 //   Fp4x32  [D/2 e2m1 pairs][D/32 UE8M0]  per 32 values: s = 2^ceil(log2(fl(max(amax, 6·2^-126) · fl(1/6)))), q =
 //           (D 128: 68 B)                 e2m1_rne(clamp(x / s, ±6)) — the indexer's keys and queries
+//   Fp8x128f [D e4m3][D/128 fp32]         per 128 values: s = pow2_up(div_full(max(amax, floor), 448)) (the exponent
+//           (D 512: 528 B)                bits of the quotient, a mantissa carrying up; amax 0 → s 0), q =
+//                                         e4m3_rn_satfinite(clamp(x · div_full(1, s), ±448)) (q 0 when s 0) — vLLM's
+//                                         fp8_ds_mla NoPE row as Mistral's fork writes it (Mistral5-NemoChonk-Preview
+//                                         @16916ca8 sparse_mqa_fp8_cache.py _write_fp8_rows_kernel, floor 0: [K 256 |
+//                                         V 256 | 4 scales]); `/` is Triton's div.full.f32 there (div_full below). GLM's
+//                                         latent rows have these bytes too, with their own scale rule (model folder)
 //   e2m1 pairs: the even value in the low nibble; e2m1_rne: round to nearest even on {0, .5, 1, 1.5, 2, 3, 4, 6}, the
 //   sign kept (−0 for a small negative value, as the reference's cast). amax is over the input's values as given (the
 //   caller's bf16 values as floats).
@@ -58,6 +65,25 @@ __device__ __forceinline__ float e2m1_val(uint32_t c) {  // the code's value (�
   const uint32_t m = c & 7;
   const float v = m < 4 ? 0.5f * float(m) : (m < 6 ? float(m - 2) : float(2 * m - 8));  // 0 .5 1 1.5 | 2 3 | 4 6
   return (c & 8) ? -v : v;
+}
+
+// Triton's fp32 `/` (div.full.f32: the fork's Triton kernels' division, read from their PTX in the GLM / HY4 ports)
+__device__ __forceinline__ float div_full(float a, float b) {
+  float r;
+  asm("div.full.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b));
+  return r;
+}
+// the power of two at or above a positive fp32 v (exponent bits; a nonzero mantissa carries the exponent up), 0 for 0
+// — Triton's ((bits + 0x7FFFFF) & 0x7F800000) of the fork's _ue8m0_scale_from_amax / _write_fp8_rows_kernel
+__device__ __forceinline__ float pow2_up(float v) {
+  return __uint_as_float((__float_as_uint(v) + 0x7FFFFFu) & 0x7F800000u);
+}
+// the fork's pow2 scale of a group (floor: its amax floor, 448 · scale_floor; Mistral 5: 0) and the quantizer's factor
+__device__ __forceinline__ float pow2_scale(float amax, float floor) { return pow2_up(div_full(fmaxf(amax, floor), 448.f)); }
+__device__ __forceinline__ float pow2_inv(float s) { return s == 0.f ? 0.f : div_full(1.f, s); }
+// e4m3 code of x · inv, clamped to ±448 (tl.clamp, then cvt.rn.satfinite)
+__device__ __forceinline__ uint32_t fp8_code_inv(float x, float inv) {
+  return e4m3_rn(fminf(fmaxf(__fmul_rn(x, inv), -448.f), 448.f));
 }
 
 // ---- scale rules (kernel.py) ------------------------------------------------------------------------------------------
@@ -135,6 +161,25 @@ __device__ __forceinline__ void fp4x32_store4(uint8_t* row, int lane, const floa
   if (!(lane & 7)) row[64 + (lane >> 3)] = uint8_t(e);
 }
 
+// Fp8x128f of a 512-value row by one warp: lane l holds values 16l … 16l + 15 (v, floats of the caller's bf16 values; a
+// scale group = 8 lanes) — codes at row + 16l (16 B), the fp32 scale of group l / 8 at row + 512 + 4·(l / 8) (lanes ≡ 0
+// mod 8). Every lane calls it. Rows 16-byte aligned (528 B apart).
+__device__ __forceinline__ void fp8x128f_store16(uint8_t* row, int lane, const float (&v)[16], float floor) {
+  float am = 0.f;
+#pragma unroll
+  for (int i = 0; i < 16; i++) am = fmaxf(am, fabsf(v[i]));
+#pragma unroll
+  for (int o = 1; o < 8; o <<= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+  const float s = pow2_scale(am, floor), inv = pow2_inv(s);
+  uint32_t w[4];
+#pragma unroll
+  for (int j = 0; j < 4; j++)
+    w[j] = fp8_code_inv(v[4 * j], inv) | fp8_code_inv(v[4 * j + 1], inv) << 8 | fp8_code_inv(v[4 * j + 2], inv) << 16 |
+           fp8_code_inv(v[4 * j + 3], inv) << 24;
+  *reinterpret_cast<uint4*>(row + 16 * lane) = make_uint4(w[0], w[1], w[2], w[3]);
+  if (!(lane & 7)) reinterpret_cast<float*>(row + 512)[lane >> 3] = s;
+}
+
 // ---- expanders (one warp, one row slot of the skeleton: bf16 [512] at the slot start, the row's bytes at OFF) -------
 // 8 values (16 B of bf16) from 8 codes and their scale
 __device__ __forceinline__ uint4 deq8_fp8(uint2 x, float s) {
@@ -180,6 +225,22 @@ __device__ __forceinline__ void fp4x16_expand(bf16* slot, int lane) {
   *reinterpret_cast<uint4*>(b + 32 * lane) = deq8_fp4(x.x, s);
   *reinterpret_cast<uint4*>(b + 32 * lane + 16) = deq8_fp4(x.y, s);
   __syncwarp();
+}
+// Fp8x128f, D 512 (528 B at OFF, 16-byte aligned): lane l → values 16l … 16l + 15 (exact: code × 2^k, or 0 with s 0)
+template <int OFF>
+__device__ __forceinline__ void fp8x128f_expand(bf16* slot, int lane) {
+  static_assert(OFF % 16 == 0 && OFF >= 0, "Fp8x128f rows at a 16-byte offset");
+  uint8_t* b = reinterpret_cast<uint8_t*>(slot);
+  const uint4 x = *reinterpret_cast<const uint4*>(b + OFF + 16 * lane);
+  const float s = reinterpret_cast<const float*>(b + OFF + 512)[lane >> 3];
+  __syncwarp();
+  *reinterpret_cast<uint4*>(b + 32 * lane) = deq8_fp8(make_uint2(x.x, x.y), s);
+  *reinterpret_cast<uint4*>(b + 32 * lane + 16) = deq8_fp8(make_uint2(x.z, x.w), s);
+  __syncwarp();
+}
+// the value of value i of an Fp8x128f row in memory (tests, slow paths)
+__device__ __forceinline__ float fp8x128f_at(const uint8_t* row, int i) {
+  return __fmul_rn(e4m3_val(row[i]), reinterpret_cast<const float*>(row + 512)[i >> 7]);
 }
 // the value of value i of an Fp8x32 / Fp4x16 row in memory (tests, slow paths)
 __device__ __forceinline__ float fp8x32_at(const uint8_t* row, int i) {

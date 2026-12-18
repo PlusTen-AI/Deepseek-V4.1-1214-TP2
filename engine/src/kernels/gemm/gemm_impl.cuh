@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <thread>
@@ -35,6 +36,9 @@
 #ifndef PLUS_GEMM_HOOKS
 #define PLUS_GEMM_HOOKS 0
 #endif
+#ifndef PLUS_GEMM_MXBC  // mxfp8_a8 with ActMxBc activations (gemm_model().mx_bc): built only where a model asks
+#define PLUS_GEMM_MXBC 0
+#endif
 #if PLUS_GEMM_E8
 #include "kernels/gemm/gemm_e8.cuh"
 #endif
@@ -45,6 +49,7 @@ namespace {
 using gk::fmt_fp8b;
 using gk::fmt_mx4_a8;
 using gk::fmt_mxfp8_a8;
+using gk::fmt_mxfp8_bc;
 
 constexpr int kMaxSmem = kSmemBlock;
 
@@ -189,6 +194,7 @@ void dec_once(int fmt, const GemmOut* outs, const int* ids, int n, const Src& sr
               bool late, const GemmModel& md, GemmWs& ws, cudaStream_t s) {
   gdec::Args a{};
   a.np = n, a.k = outs[ids[0]].L->k, a.M = Mc, a.smax = 1, a.lim = md.glu_limit, a.pfn = gdec::kD;
+  a.rc = md.relu2_c, a.rci = md.relu2_c > 0.f ? float(1.0 / double(md.relu2_c)) : 0.f;
   const bool gq = md.gluq_dec;  // GluQ's quantization in the kernel
   a.cnt = ws.cnt, a.cntld = ws.cntld;
   for (int i = 0; i < n; i++) a.smax = std::max(a.smax, outs[ids[i]].L->split);
@@ -224,6 +230,11 @@ void dec_once(int fmt, const GemmOut* outs, const int* ids, int n, const Src& sr
   } else if (fmt == kGemmMx4A8) {
     a.ringb = ring_bytes<fmt_mx4_a8>(MT, whole, ngmax);
     late ? dec_fmt<fmt_mx4_a8, true>(whole, MT, a, s) : dec_fmt<fmt_mx4_a8, false>(whole, MT, a, s);
+#endif
+#if PLUS_GEMM_MXBC
+  } else if (md.mx_bc) {  // (fmt_mxfp8_bc's ring is fmt_mxfp8_a8's)
+    a.ringb = ring_bytes<fmt_mxfp8_bc>(MT, whole, ngmax);
+    late ? dec_fmt<fmt_mxfp8_bc, true>(whole, MT, a, s) : dec_fmt<fmt_mxfp8_bc, false>(whole, MT, a, s);
 #endif
   } else {
     a.ringb = ring_bytes<fmt_mxfp8_a8>(MT, whole, ngmax);
@@ -329,6 +340,7 @@ void pf_once(int fmt, const GemmOut* outs, const int* ids, int n, const Src& src
              const GemmModel& md, cudaStream_t s) {
   gpf::Args a{};
   a.np = n, a.k = outs[ids[0]].L->k, a.M = M, a.lim = md.glu_limit;
+  a.rc = md.relu2_c, a.rci = md.relu2_c > 0.f ? float(1.0 / double(md.relu2_c)) : 0.f;
   int BN, BM;
   pf_tile(fmt, cfg, BN, BM);
   a.mtiles = cdiv(M, BM);
@@ -423,6 +435,44 @@ GemmLin gemm_make(int fmt, int n, int k, const uint8_t* w, const std::vector<con
   return L;
 }
 
+// fp32 (|x| ≤ 448 or NaN) → e4m3fn, round to nearest even (c10 fp8e4m3fn_from_fp32_value on the clamped value):
+// subnormals k · 2^−9 (k = rint(|x| · 512), k 8 = the first normal 2^−6: code 8), normals (e + 7) << 3 | rint(m · 8)
+static uint8_t e4m3_rne(float x) {
+  if (x != x) return 0x7F;
+  const uint8_t sg = std::signbit(x) ? 0x80 : 0;
+  const float a = std::fabs(x);
+  if (a < 0.015625f) return uint8_t(sg | int(std::nearbyint(a * 512.f)));
+  int ex;
+  const float f = std::frexp(a, &ex);                  // a = f · 2^ex, f in [0.5, 1)
+  int e = ex - 1, mt = int(std::nearbyint((f * 2.f - 1.f) * 8.f));  // (exact: f · 2 − 1 and · 8 lose nothing)
+  if (mt == 8) e++, mt = 0;
+  return uint8_t(sg | ((e + 7) << 3) | mt);
+}
+void gemm_mx8_from_bf16(const uint16_t* w, const float* qs, int n, int k, uint8_t* q, uint8_t* e) {
+  if (n <= 0 || k <= 0 || k % 32) qlog::fail("gemm", "mx8 from bf16: shape %d×%d (k %% 32)", n, k);
+  const int KB = k / 32;
+  std::atomic<long> bad{-1};
+  parallel_for(cdiv(n, 64), [&](int c) {
+    for (int r = 64 * c; r < std::min(n, 64 * c + 64); r++)
+      for (int b = 0; b < KB; b++) {
+        const float sv = qs[(size_t)r * KB + b];
+        uint32_t sb;
+        std::memcpy(&sb, &sv, 4);
+        const uint32_t ex = (sb >> 23) & 0xFF;
+        if ((sb & 0x807FFFFFu) || ex < 1 || ex > 254) bad = (long)r * KB + b;
+        e[(size_t)r * KB + b] = uint8_t(ex);
+        for (int j = 0; j < 32; j++) {
+          const size_t i = (size_t)r * k + b * 32 + j;
+          const uint32_t wb = uint32_t(w[i]) << 16;
+          float wf;
+          std::memcpy(&wf, &wb, 4);
+          q[i] = wf != wf ? 0x7F : e4m3_rne(std::fmin(std::fmax(wf / sv, -448.f), 448.f));  // (torch: NaN stays NaN)
+        }
+      }
+  });
+  if (bad >= 0) qlog::fail("gemm", "mx8 from bf16: scale %ld is not a positive normal power of two", long(bad));
+}
+
 GemmLin gemm_upload(const Weights& W, const std::vector<std::string>& names, int glu, int fp8, int groups) {
   if (names.empty()) qlog::fail("gemm", "tensor list is empty");
   if (fp8 != kGemmFp8b && fp8 != kGemmFp8e8) qlog::fail("gemm", "FP8 block format %d", fp8);
@@ -435,6 +485,26 @@ GemmLin gemm_upload(const Weights& W, const std::vector<std::string>& names, int
     // "…weight_packed": MXFP4 codes, two a byte (the even k in the low nibble), scales "…weight_scale" U8 [n, k/32]
     const bool pk = name.size() > 7 && name.compare(name.size() - 7, 7, "_packed") == 0;
     const std::string base = pk ? name.substr(0, name.size() - 7) : name;
+    // "…weight" BF16 + "…qscale_weight" F32 [n, k/32]: rounded to MXFP8 here (gemm_mx8_from_bf16)
+    const bool bq = !pk && ti.dtype == "BF16" && name.size() >= 6 && name.compare(name.size() - 6, 6, "weight") == 0 &&
+                    W.has(name.substr(0, name.size() - 6) + "qscale_weight");
+    if (bq) {
+      const std::string qn = name.substr(0, name.size() - 6) + "qscale_weight";
+      if (W.info(qn).dtype != "F32") qlog::fail("gemm", "%s: %s", qn.c_str(), W.info(qn).dtype.c_str());
+      std::vector<int64_t> sh, ss;
+      auto b = W.slice(name, &sh);
+      auto sc = W.slice(qn, &ss);
+      if (sh.size() != 2 || ss.size() != 2 || ss[0] != sh[0] || ss[1] * 32 != sh[1] || (k >= 0 && sh[1] != k))
+        qlog::fail("gemm", "%s: shape mismatch with %s", name.c_str(), qn.c_str());
+      if (fmt && fmt != kGemmMxfp8A8) qlog::fail("gemm", "%s: mixed formats", name.c_str());
+      fmt = kGemmMxfp8A8, k = int(sh[1]), n += int(sh[0]);
+      parts.push_back(int(sh[0]));
+      const size_t at = wb.size(), as = sm.size();
+      wb.resize(at + sh[0] * sh[1]), sm.resize(as + sh[0] * ss[1]);
+      gemm_mx8_from_bf16(reinterpret_cast<const uint16_t*>(b.data()), reinterpret_cast<const float*>(sc.data()),
+                         int(sh[0]), k, wb.data() + at, sm.data() + as);
+      continue;
+    }
     if (ti.dtype != (pk ? "U8" : "F8_E4M3"))
       qlog::fail("gemm", "%s: %s is not %s", name.c_str(), ti.dtype.c_str(), pk ? "packed e2m1 (U8)" : "e4m3");
     const std::string sn = W.has(base + "_scale") ? base + "_scale" : base + "_scale_inv";
@@ -531,6 +601,13 @@ void gemm_act_quant(int fmt, const bf16* x, int ldx, int M, int k, uint8_t* q, i
   void* args[] = {&x, &ldx, &M, &G, &q, &ldq, &qs};
   const void* fn = fmt != kGemmMxfp8A8 ? reinterpret_cast<const void*>(k_act_q8<gk::ActF32>)  // (fp8b, mx4_a8)
                                     : reinterpret_cast<const void*>(k_act_q8<gk::ActMx>);
+  if (fmt == kGemmMxfp8A8 && gemm_model().mx_bc) {
+#if PLUS_GEMM_MXBC
+    fn = reinterpret_cast<const void*>(k_act_q8<gk::ActMxBc>);
+#else
+    qlog::fail("gemm", "mx_bc: ActMxBc not built here (PLUS_GEMM_MXBC)");
+#endif
+  }
   launch_cfg(fn, dim3(unsigned((pairs + 15) / 16)), dim3(256), 0, s, 1, args);
 #endif
 }
@@ -555,7 +632,8 @@ void gemm(int kind, const GemmOut* outs, int n, const GemmAct& act, int M, GemmW
   if (fmt == kGemmFp8e8) {
 #if PLUS_GEMM_E8
     for (int i = 0; i < n; i++)
-      if (outs[i].epi == kEpiGlu || outs[i].epi == kEpiGluQ) qlog::fail("gemm", "e8b: epilogue %d", outs[i].epi);
+      if (outs[i].epi == kEpiGlu || outs[i].epi == kEpiGluQ || outs[i].epi == kEpiRelu2)
+        qlog::fail("gemm", "e8b: epilogue %d", outs[i].epi);
     return ge8::call(outs, n, act, M, ws, s, aux, md);
 #endif
   }
@@ -564,7 +642,10 @@ void gemm(int kind, const GemmOut* outs, int n, const GemmAct& act, int M, GemmW
   int ngluq = 0;
   for (int i = 0; i < n; i++) {
     const GemmOut& o = outs[i];
-    if (o.epi > kEpiGluQ) qlog::fail("gemm", "epilogue %d: e8b", o.epi);
+    if (o.epi > kEpiGluQ && o.epi != kEpiRelu2) qlog::fail("gemm", "epilogue %d: e8b", o.epi);
+    if (o.epi == kEpiRelu2 && !(md.relu2_c > 0.f)) qlog::fail("gemm", "kEpiRelu2 without gemm_model().relu2_c");
+    if (fmt == kGemmMxfp8A8 && md.mx_bc && (o.epi == kEpiGluQ || !PLUS_GEMM_MXBC))
+      qlog::fail("gemm", "mx_bc: %s", PLUS_GEMM_MXBC ? "kEpiGluQ not built with ActMxBc" : "not built (PLUS_GEMM_MXBC)");
     const bool g = o.epi == kEpiGlu || o.epi == kEpiGluQ;
     if (g != (o.L->glu != 0)) qlog::fail("gemm", "epilogue %d on a %sglu weight", o.epi, o.L->glu ? "" : "non-");
     if (o.epi == kEpiGluQ) {

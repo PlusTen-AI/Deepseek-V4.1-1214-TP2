@@ -675,8 +675,11 @@ Lin nvfp4_shell(int n, int k) {
 }
 }  // namespace
 
-Lin lin_make_nvfp4(int n, int k, const bf16* w) {
+Lin lin_make_nvfp4(int n, int k, const bf16* w, int split) {
   Lin L = nvfp4_shell(n, k);
+  const int chunks = k / 32 / Fmt<WMat::NVFP4>::CK;
+  L.split = split > 0 ? split : pick_split(WMat::NVFP4, L.npad, k);
+  if (L.split > kMaxSplit || chunks % L.split) qlog::fail("linear", "NVFP4 split %d not possible (chunks %d)", L.split, chunks);
   const int G = k / 16;
   float amax = 0.f;
   for (size_t i = 0; i < size_t(n) * k; i++) amax = std::max(amax, std::fabs(__bfloat162float(w[i])));

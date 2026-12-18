@@ -45,7 +45,8 @@
 //          each lane's call. PColl::xchg (a patch id; with sp): a gather issued lane by lane whose written buffers only
 //          SP ops read is an exchange — each rank receives the other ranks' pieces of its own SP rows of the lane only
 //          (the bytes the gather puts in those rows).
-//   sp     (lanes, TP2, even lanes — Lanes::odd_last: the last one may be odd) kRep ops with `sp` run on this rank's half of each lane (Lanes::own); what a
+//   sp     (lanes, TP2, even lanes — Lanes::odd_last: the last one may be odd) kRep ops with `sp` (and their sp_gate's
+//          patch on, when they name one) run on this rank's half of each lane (Lanes::own); what a
 //          non-SP call then reads is all-gathered in place (one gather per run of SP ops, ≤ kAgMaxPieces buffers,
 //          ending a segment); a bf16 all-reduce whose result only SP ops read becomes a reduce-scatter (rank r's half
 //          gets the all-reduce's bytes). `own_first`: a row-wise non-SP op reading a gathered buffer runs on this
@@ -132,6 +133,11 @@ struct PColl {
   // exchange (PComm::exchange_rows) when every later read of the buffers it writes, until they are written again, is
   // by an SP op (the reduce-scatter rule's scan): a rank then holds the other ranks' pieces of its own SP rows only
   int xchg = 0;
+  // a patch id (patches.def; 0: none): while it is on, the collective is not issued in any plan (decode, eager, lanes;
+  // plans are keyed by the patch state) and the op is planned as one without a collective — e.g. an all-reduce whose
+  // rows a later op's all-reduce carries in the same call (the op then writes into that buffer). Its buffers stay in
+  // the op's reads / writes (conservative)
+  int off = 0;
 };
 struct POp {
   std::string name;
@@ -162,6 +168,8 @@ struct POp {
   int by_lane = 0;         // kWhole, row-wise (a row range is the same call per row): a patch id (0: none) — while it
                            // is on the lanes plan runs the op lane by lane (as above whole_rows), its collective after
                            // each lane's call
+  int sp_gate = 0;         // kRep with sp: a patch id (0: none) its sequence parallel also needs (off: the op runs every
+                           // row of the lane, as one with sp false)
 };
 
 struct PMode {

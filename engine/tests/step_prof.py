@@ -75,6 +75,8 @@ ap.add_argument("--rank", type=int, required=True)
 ap.add_argument("--head-ip", required=True)
 ap.add_argument("--port", type=int, default=29611)
 ap.add_argument("--chunk", type=int, default=SV["chunk"], help="prefill rows a step (default serve.toml server.chunk)")
+ap.add_argument("--max-rows", type=int, default=0, help="the engine's rows a step (init max_rows; default --chunk) — "
+                "above --chunk: the server's shorter fills of a larger step (e.g. --chunk 7467 --max-rows 8192)")
 ap.add_argument("--reserve", type=float, default=None,
                 help="GiB kept free for the closing pool line (default: the serving server.memory_free_gib)")
 ap.add_argument("--pool-cap", type=float, default=None, help="the KV pool's GiB at most, --pool and the closing line "
@@ -161,7 +163,8 @@ CH = a.chunk
 DRAFTS = 0 if a.no_draft else M.DRAFTS
 CTX = max([a.ctx_max, a.ctx] + [p + CH for p in PF]) + 64
 E = ext.load("engine", ext.engine_sources(), log=f"/tmp/build{a.rank}.log", ldflags=ext.ENGINE_LDFLAGS)
-E.init(ext.init_cfg(M, a.model, a.table, a.rank, a.head_ip, a.port, a.slots, CTX, CH, 64, not a.no_draft, a.pool >= 0))
+E.init(ext.init_cfg(M, a.model, a.table, a.rank, a.head_ip, a.port, a.slots, CTX, max(CH, a.max_rows), 64,
+                    not a.no_draft, a.pool >= 0))
 mf = [("load", E.mem_free())]
 for f in M.INIT_CALLS:  # MODEL: server/model.py (then draft_init, as ext.after_init and the server)
     getattr(E, f)()

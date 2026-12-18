@@ -22,6 +22,7 @@ struct Row {
 };
 
 #define PLUS_TUNE_CALL(...)
+#define PLUS_TUNE_GEMM(...)
 #define PLUS_TUNE(fam, fmt, n, k, epi, lo, hi, pick) Row{fam, fmt, n, k, epi, lo, hi, pick},
 inline constexpr Row kRows[] = {
 #if __has_include("model/tune_table.h")
@@ -30,6 +31,7 @@ inline constexpr Row kRows[] = {
     Row{-1, 0, 0, 0, 0, 0, 0, -1}};
 #undef PLUS_TUNE
 #undef PLUS_TUNE_CALL
+#undef PLUS_TUNE_GEMM
 
 inline int g_force[5] = {-1, -1, -1, -1, -1};  // tools/tune.py: ≥ 0 that pick for every call of the family, −2 the rule
 

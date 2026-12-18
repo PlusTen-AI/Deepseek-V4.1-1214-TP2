@@ -68,6 +68,10 @@ VARIANTS = getattr(model, "VARIANTS", {})
 SHARED = getattr(model, "SHARED", {})
 NEED_MEM_GIB = getattr(model, "NEED_MEM_GIB", 0)
 WEIGHT_GLOBS = " ".join(getattr(model, "WEIGHT_GLOBS", ("*.safetensors",)))
+# MODEL (server/model.py CKPT_MARKER / CKPT_INDEX, optional): the file that marks a checkpoint in its folder and its shard
+# index (Hugging Face's by default; e.g. Mistral's params.json / consolidated.safetensors.index.json)
+MARKER = getattr(model, "CKPT_MARKER", "config.json")
+INDEX = getattr(model, "CKPT_INDEX", "model.safetensors.index.json")
 PARTIAL = f".{names.STEM}-download"  # in a checkpoint folder while ./start.sh download fills it (a rerun resumes there)
 # MODEL (server/model.py EXTRA_FILES, optional): files from another repo beside the checkpoint (fetched with it, checked
 # by sha256, mounted read-only, named to the engine in an environment variable, a patch off on a node without it)
@@ -157,7 +161,7 @@ class Ctl:
                                ("paths.weights", p["weights"])) if not v]
         if miss:
             qlog.fail("start", f"set {' and '.join(miss)} in serve.local.toml (see serve.local.toml.example)")
-        if not os.path.isfile(os.path.join(p["weights"], "config.json")):
+        if not os.path.isfile(os.path.join(p["weights"], MARKER)):
             qlog.fail("start", f"no checkpoint at {p['weights']} (paths.weights)")
         for rk in self.wranks:
             r = self.sh(rk, "true", timeout=20)
@@ -497,8 +501,8 @@ class Ctl:
         WEIGHT_GLOBS in the checkpoint folder (MODEL: model.WEIGHT_GLOBS, default *.safetensors)."""
         w = q(self.S["paths"]["weights"])
         sh = WEIGHT_GLOBS if WEIGHT_GLOBS == "*.safetensors" else f"$(ls {WEIGHT_GLOBS} 2>/dev/null)"
-        r = self.sh(rank, f"cd {w} 2>/dev/null && echo $(md5sum < model.safetensors.index.json | cut -c1-8) "
-                          f"$(md5sum < config.json | cut -c1-8) $(ls {WEIGHT_GLOBS} 2>/dev/null | wc -l) "
+        r = self.sh(rank, f"cd {w} 2>/dev/null && echo $(md5sum < {q(INDEX)} | cut -c1-8) "
+                          f"$(md5sum < {q(MARKER)} | cut -c1-8) $(ls {WEIGHT_GLOBS} 2>/dev/null | wc -l) "
                           f"$(stat -c %s {sh} 2>/dev/null | awk '{{s+=$1}} END{{print s+0}}')")
         return r.stdout.strip() if r.returncode == 0 else ""
 
@@ -542,11 +546,11 @@ class Ctl:
 
             def key(j):
                 return (j.get("source"), j.get("source_sha256sums"), j.get("rules"),
-                        (j.get("files", {}).get("config.json") or [0, ""])[1])
+                        (j.get("files", {}).get(MARKER) or [0, ""])[1])
             ids = {}
             for r, (bad, j) in parts.items():
                 if not bad and key(j) != key(parts[0][1]):
-                    bad = f"another split than {self.node(0)}'s (rank.json source / rules / config.json)"
+                    bad = f"another split than {self.node(0)}'s (rank.json source / rules / {MARKER})"
                 ids[r] = (f"! {bad}" if bad else
                           f"rank {r}/{self.world} · {len(j['files'])} files · "
                           f"{sum(int(v[0]) for v in j['files'].values()) / 2**30:.1f} GiB · rank.json {j['md5']}")
@@ -892,7 +896,7 @@ class Ctl:
         if not w:
             qlog.fail("download", "set paths.weights in serve.local.toml (where the checkpoint goes, same path on "
                                   f"{self.both} nodes)")
-        has = self.sh(hr, f"test -f {q(w)}/config.json && test ! -e {q(w)}/{PARTIAL}").returncode == 0
+        has = self.sh(hr, f"test -f {q(w)}/{q(MARKER)} && test ! -e {q(w)}/{PARTIAL}").returncode == 0
         src = os.path.join(w, "SOURCE")
         srctxt = self.sh(hr, f"cat {q(src)} 2>/dev/null").stdout
         if has and variant and srctxt and rev[:7] not in srctxt:
@@ -902,7 +906,7 @@ class Ctl:
             qlog.info("download", f"dry run · nothing is fetched or changed · {what}" + (
                 f" · the weight files on {hn}, the small files on the other node (cluster.weights_on)" if small else ""))
             for r in self.ranks:
-                st = self.sh(r, f"if [ -f {q(w)}/{PARTIAL} ]; then echo partial; elif [ -f {q(w)}/config.json ]; then "
+                st = self.sh(r, f"if [ -f {q(w)}/{PARTIAL} ]; then echo partial; elif [ -f {q(w)}/{q(MARKER)} ]; then "
                                 f"echo checkpoint; elif [ -z \"$(ls -A {q(w)} 2>/dev/null)\" ]; then echo empty; else echo "
                                 f"not-empty; fi", timeout=20)
                 if st.returncode:
@@ -921,7 +925,7 @@ class Ctl:
         linked = {}
         if only or not has:
             if self.sh(hr, f"test -n \"$(ls -A {q(w)} 2>/dev/null)\" && test ! -e {q(w)}/{PARTIAL}").returncode == 0:
-                qlog.fail("download", f"{w} exists{' on ' + hn if hr else ''}, is not empty and has no config.json — "
+                qlog.fail("download", f"{w} exists{' on ' + hn if hr else ''}, is not empty and has no {MARKER} — "
                                       "choose an empty folder")
             self.build_image((0, hr) if hr else (0,))
             self.sh(hr, f"mkdir -p {q(w)} && touch {q(w)}/{PARTIAL}")

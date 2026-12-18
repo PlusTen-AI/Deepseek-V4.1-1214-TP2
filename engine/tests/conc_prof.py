@@ -5,7 +5,7 @@ the verify step by width. Called from step_prof.py (its arguments):
       [--turns 4]
 max(seqs) slots, each prefilled to --ctx (a filler rotated per slot — --prompts' doc_long — + one thinking + code
 request rendered by the server's own template path, server/chat.py), the first token and drafts drawn with the serving
-sampling (generation_config.json, as the server's defaults); then for each B:
+sampling (the server's defaults, ext.chat); then for each B:
   [round]  the first B slots' rounds (spec_round: verify [last, drafts] of every sequence in one step, accept, commit,
            draft the next round), per --variants entry: host wall median / mean, the phases (core/spec.h SpecStats,
            cudaEvents), tokens a round a sequence, the emitted-length histogram, tok/s (all B sequences)
@@ -46,7 +46,9 @@ decides the acceptance (thinking + code, the common decode kind). Rank 0 prints.
                 model's constant (server/model.py DTH_THETA); a variant without dth runs the built thresholds; the
                 rates are counts, the same on every rank); a binding with
                 spec_qp: a [calib] line a variant and content — the drafts reached by their q probability and the
-                share accepted;
+                share accepted; 'dargs=FILE' (a json of draft_init's args, a path relative to the tree root: the
+                variant's draft_init(DRAFTER, those args) — e.g. another round-cost table —, the model's draft_args
+                for the others);
                 scope 'B,…,content,…' (numbers: B values, names: contents) — the
                 variant runs only there (e.g. 'base=;d3@4,prose=fixed=3': d3 only in prose's B 4 rounds).
 --reps-at B=N,… the timed rounds of those B values (others: --reps), e.g. '1=96' — one sequence's rounds vary more
@@ -113,8 +115,7 @@ def request(model_dir, text=None, ch=None, thinking=None):
     """a thinking request (default: the code one) as the server renders it (server/chat.py), and the serving sampling
     (thinking False: without thinking)"""
     if ch is None:
-        from chat import Chat
-        ch = Chat(model_dir)
+        ch = ext.chat(model_dir)
     th = CHAT_THINKING if thinking is None else bool(thinking) and CHAT_THINKING
     ids = ch.encode_chat(ch.render([{"role": "user", "content": text or CODE}], thinking=th))
     return ids, ch.defaults
@@ -123,8 +124,7 @@ def request(model_dir, text=None, ch=None, thinking=None):
 def contents(spec, model_dir, doc_long):
     """--content → [(name, request ids, filler ids)] and the serving sampling; '' → one unlabelled content: the code
     request on doc_long (the default)"""
-    from chat import Chat
-    ch = Chat(model_dir)
+    ch = ext.chat(model_dir)
     if not spec:
         return [("", request(model_dir, ch=ch)[0], doc_long)], ch.defaults
     out = []
@@ -201,8 +201,9 @@ COPY_MATCH = 8  # 'copy=R': decode.copy_match's default (serve.toml)
 
 def variants_of(spec):
     """--variants 'name[@scope]=toggles;…' → [(name, scope set or None, patch toggles, fixed drafts or None, thresholds
-    or None, dfl_force value or None, copy rows or None, dth or None, solo or None, thresholds by round size or None)]
-    — 'th=a,b,…' takes the numbers after it (drafts 2, 3, …); 'dfl=auto|mtp|dflash'; 'copy=R'; 'solo=N'; 'ths=a/b/…'"""
+    or None, dfl_force value or None, copy rows or None, dth or None, solo or None, thresholds by round size or None,
+    draft_init args file or None)] — 'th=a,b,…' takes the numbers after it (drafts 2, 3, …); 'dfl=auto|mtp|dflash';
+    'copy=R'; 'solo=N'; 'ths=a/b/…'; 'dargs=FILE'"""
     out = []
     for v in spec.split(";"):
         if v.strip():
@@ -227,11 +228,13 @@ def variants_of(spec):
             dt = [t[len("dth="):] for t in ts if t.startswith("dth=")]
             so = [int(t[len("solo="):]) for t in ts if t.startswith("solo=")]
             tz = [[float(x) for x in t[len("ths="):].split("/")] for t in ts if t.startswith("ths=")]
+            da = [t[len("dargs="):] for t in ts if t.startswith("dargs=")]
             out.append((name.strip(), {x.strip() for x in sc.split(",") if x.strip()} or None,
                         toggles(",".join(t for t in ts if not t.startswith(("fixed=", "dfl=", "copy=", "dth=", "solo=",
-                                                                             "ths=")))),
+                                                                             "ths=", "dargs=")))),
                         fx[-1] if fx else None, th, DFL[df[-1]] if df else None, cr[-1] if cr else None,
-                        dt[-1] if dt else None, so[-1] if so else None, tz[-1] if tz else None))
+                        dt[-1] if dt else None, so[-1] if so else None, tz[-1] if tz else None,
+                        da[-1] if da else None))
     return out
 
 
@@ -295,7 +298,10 @@ def main(a, say):
     dfl_on = any(v[5] is not None for v in variants)
     if dfl_on and not hasattr(E, "dfl_force"):
         raise SystemExit("--variants dfl=…: this engine's binding has no dfl_force (no second drafter)")
-    if any(v[6] for v in variants) and not getattr(a, "replies", 0) and max(seqs) > 1 and \
+    def copy_shared_needed(v):  # a copy=R variant whose scope runs it in rounds of B > 1 (no B named: every B)
+        bs = [int(x) for x in (v[1] or ()) if x.isdigit()] or list(seqs)
+        return bool(v[6]) and any(b > 1 for b in bs if b in seqs)
+    if any(copy_shared_needed(v) for v in variants) and not getattr(a, "replies", 0) and \
             not hasattr(E, "spec_round_copy"):
         raise SystemExit("--variants copy=R in rounds of B > 1: the binding's spec_round_copy (decode.copy_shared)")
     # dth=: a block drafter's thresholds (the binding's dfl_th; the built ones kept for the variants without it)
@@ -323,7 +329,7 @@ def main(a, say):
         th = [min(0.99, round(th0 / max(x, 1e-3), 2)) for x in r]
         return (th + [th[-1]] * len(dth0))[:len(dth0)]
 
-    BASE = ("", None, [], None, None, None, None, None, None, None)
+    BASE = ("", None, [], None, None, None, None, None, None, None, None)
     cpz = {"rq": {}, "cp": {}}  # copy=R in rounds: per slot its history / last token (a request as the matcher sees it)
 
     def prefill(lab, code, d):
@@ -346,7 +352,7 @@ def main(a, say):
                     E.step(iface.LAST, ids[c0:c0 + n], list(range(c0, c0 + n)), [b], [0, n], False, [])
             t0b = E.spec_begin(b, T, 1000 + b, 0, tk, tp, 0.0, 1.0, 0.0, 0.0, True)
             cpz["rq"][b] = types.SimpleNamespace(slot=types.SimpleNamespace(i=b, hist=list(ids)), last=t0b, cp=None,
-                                                 nodraft=False)
+                                                 nodraft=False, pred=None)  # (pred: no decode.prediction text)
         cpz["cp"] = {}  # copy=R: a matcher per R (its index per slot), made at the first round that needs it
         fx["drafted"] = fx["now"]
         E.sync()
@@ -360,12 +366,18 @@ def main(a, say):
         for p, _on in var[2]:
             defaults.setdefault(p, E.patch_on(p))
     fx = {"now": fixed0, "drafted": fixed0}  # the fixed count in effect / the one the drafts in hand were made under
+    # dargs=: draft_init's args of a variant (a json), the model's own (draft_args, as ext.after_init) for the others —
+    # given first in apply (draft_init sets the built thresholds; a variant's th= / solo= / fixed= come after it)
+    dargs = {v[10]: json.load(open(v[10])) for v in variants if v[10]}
+    dargs0 = M.draft_args(None) if dargs else None
 
     def apply(var):
         for p, w in defaults.items():
             E.patch(p, w)
         for p, w in var[2]:
             E.patch(p, w)
+        if dargs:
+            E.draft_init(M.DRAFTER, dargs[var[10]] if var[10] else dargs0)
         want = var[3] if var[3] is not None else fixed0
         if want != fx["now"]:
             E.spec_rule([], want, 0)
@@ -427,7 +439,8 @@ def main(a, say):
             if cpr:  # the server's matcher on this slot's history (the prompt indexed as after its chunks)
                 from copy_draft import MIN_COPY, Copier
                 cp = Copier(cpr, COPY_MATCH)
-                rq = types.SimpleNamespace(slot=types.SimpleNamespace(i=0, hist=list(ctx)), last=out[0], cp=None)
+                rq = types.SimpleNamespace(slot=types.SimpleNamespace(i=0, hist=list(ctx)), last=out[0], cp=None,
+                                           pred=None)  # (pred: no decode.prediction text — copy_draft.propose reads it)
                 cp.sync(rq.slot)
             t0 = time.perf_counter()
             while len(out) < N and out[-1] not in eos:

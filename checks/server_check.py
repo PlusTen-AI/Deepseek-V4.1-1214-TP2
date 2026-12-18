@@ -297,14 +297,19 @@ def api():
     c, j = ask([{"role": "user", "content": "Say OK."}], temperature=0, max_tokens=20)
     txt = j["choices"][0]["message"]["content"]
     c2, j2 = call("/tokenize", {"prompt": txt})
+    # (a raw prompt's own tokens: a tokenizer that adds a start token to every prompt — vLLM's Mistral tokenizer, <s> —
+    # adds it to an empty one too; those are not the reply's)
+    c0, j0 = call("/tokenize", {"prompt": ""})
+    lead = j0.get("count", 0) if c0 == 200 else 0
     fr = f" + {ANSWER_FRAME} framing" if ANSWER_FRAME else ""  # (MODEL: server/model.py ANSWER_FRAME)
-    say(j["usage"]["completion_tokens"] == j2.get("count", -2) + 1 + ANSWER_FRAME, "usage eos",
-        f"{txt!r}: completion_tokens {j['usage']['completion_tokens']} = {j2.get('count')} text tokens{fr} + end token")
+    say(j["usage"]["completion_tokens"] == j2.get("count", -2) - lead + 1 + ANSWER_FRAME, "usage eos",
+        f"{txt!r}: completion_tokens {j['usage']['completion_tokens']} = {j2.get('count', -2) - lead} text tokens{fr} "
+        f"+ end token" + (f" (/tokenize adds {lead} start token(s) to a prompt)" if lead else ""))
 
     # endpoints
     c, j = call("/tokenize", {"prompt": "Hello world"})
     say(c == 200 and j.get("count") == len(j.get("tokens") or []) and j.get("max_model_len") == W, "tokenize", f"{j}")
-    c2, j2 = call("/detokenize", {"tokens": j.get("tokens") or []})
+    c2, j2 = call("/detokenize", {"tokens": (j.get("tokens") or [])[lead:]})  # (without the prompt's start token)
     say(c2 == 200 and j2.get("prompt") == "Hello world", "detokenize", f"{j2}")
     c, j = call("/tokenize", {"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "low"})
     say(c == 200 and j.get("count", 0) > 5, "tokenize chat", f"count {j.get('count')}")

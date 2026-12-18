@@ -51,6 +51,21 @@ void set_model(double glu_limit, bool gluq_dec, bool pf_mx2, bool pf_fb, bool pf
   m.glu_limit = float(glu_limit), m.gluq_dec = gluq_dec, m.pf_mx2 = pf_mx2, m.pf_fb = pf_fb, m.pf_fb2 = pf_fb2;
 }
 
+#ifdef PLUS_GEMM_API_MXBC  // (a base library without it: lib_check builds this binding there too)
+// Mistral 5: mxfp8_a8 activations by ActMxBc, kEpiRelu2's clamp (0: off)
+void set_mx(bool mx_bc, double relu2_c) { g_test_model.mx_bc = mx_bc, g_test_model.relu2_c = float(relu2_c); }
+// gemm_mx8_from_bf16 (host): w int16 [n, k] (bf16 bits, cpu), qs fp32 [n, k/32] (cpu) → (q uint8 [n, k], e uint8 [n, k/32])
+std::vector<torch::Tensor> mx8_from_bf16(torch::Tensor w, torch::Tensor qs) {
+  TORCH_CHECK(w.device().is_cpu() && w.dtype() == torch::kInt16 && w.dim() == 2 && qs.dtype() == torch::kFloat32);
+  w = w.contiguous(), qs = qs.contiguous();
+  const int n = int(w.size(0)), k = int(w.size(1));
+  auto q = torch::empty({n, k}, torch::kUInt8), e = torch::empty({n, k / 32}, torch::kUInt8);
+  gemm_mx8_from_bf16(reinterpret_cast<const uint16_t*>(w.data_ptr()), qs.data_ptr<float>(), n, k, q.data_ptr<uint8_t>(),
+                     e.data_ptr<uint8_t>());
+  return {q, e};
+}
+#endif
+
 // (q uint8 [M, k], qs: fp8b fp32 [M, k/128], mxfp8_a8 uint8 [M, k/32], e8b uint8 [M, k/128])
 std::vector<torch::Tensor> act_quant(torch::Tensor x, int fmt) {
   TORCH_CHECK(x.is_cuda() && x.dtype() == torch::kBFloat16 && x.dim() == 2);
@@ -175,5 +190,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("bench", &bench, py::arg("kind"), py::arg("hs"), py::arg("epis"), py::arg("x"), py::arg("M"), py::arg("iters"),
         py::arg("cold"));
   m.def("test_pf_cfg", &gemm_test_pf_cfg);
+#ifdef PLUS_GEMM_API_MXBC
+  m.def("set_mx", &set_mx);
+  m.def("mx8_from_bf16", &mx8_from_bf16);
+#endif
   m.def("tune_force", [](int fam, int v) { tune::g_force[fam] = v; });  // tools/tune.py (P900)
 }

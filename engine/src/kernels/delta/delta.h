@@ -1,22 +1,23 @@
-// delta.h — gated delta-rule linear attention (Gated DeltaNet, Kimi Delta Attention): the per-sequence state, the
-// verify record and the row inputs of the library's decode / verify / commit kernels (delta.cuh). Host-safe (model
-// headers and .cc files include it); the kernels and the policy a model sets: delta.cuh.
+// delta.h — gated delta-rule linear attention (Gated DeltaNet, Kimi Delta Attention, Gated DeltaProduct): the
+// per-sequence state, the verify record and the row inputs of the library's decode / verify / commit kernels (delta.cuh)
+// and its product-form prefill (delta_pf.cuh). Host-safe (model headers and .cc files include it); the kernels and the
+// policy a model sets: delta.cuh. Below DV = the policy's v rows a head (default 128), U = updates a token (default 1).
 #pragma once
 #include "core/common.h"
 
 namespace PLUS_NS {
 namespace delta {
 
-// One sequence, one layer: S [H][128 (v)][128 (k)] fp32 | conv [3][QKV] bf16 (the last 3 pre-conv q|k|v rows, oldest
-// first; QKV = q | k of the HK k-heads, v of the H v-heads). Where they live is the model's (blobs, arrays).
+// One sequence, one layer: S [H][DV (v)][128 (k)] fp32 | conv [3][QKV] bf16 (the last 3 pre-conv q|k|v rows, oldest
+// first; QKV = q [HK][128] | k [HK][U][128] | v [H][U][DV]). Where they live is the model's (blobs, arrays).
 struct State {
   float* S = nullptr;
   bf16* conv = nullptr;
 };
 
 // The rows of one sequence's last verify call, one layer (row t = the t-th row of the sequence in the call): e^g (per
-// v-head, or per v-head × key channel), δ [H][128] (per v row), k̂ [HK][128] (l2-normalised, as used in the update),
-// x [QKV] bf16 (the pre-conv row). The four pointers are row 0's fields; row t is the policy's per-row stride further
+// v-head, or per v-head × key channel), δ [H][U][DV] (per update and v row), k̂ [HK][U][128] (l2-normalised, as used in
+// the update), x [QKV] bf16 (the pre-conv row). The four pointers are row 0's fields; row t is the policy's per-row stride further
 // (kRecEg, kRecDl, kRecK, kRecX) — the layout is the model's (field after field, or row after row).
 struct Rec {
   float* eg = nullptr;
@@ -30,9 +31,9 @@ struct Rec {
 // per-head g (cp.async 4 B).
 struct In {
   const bf16* qkv = nullptr;  long ld_qkv = 0;   // [M][≥ QKV] q | k | v before the conv
-  const bf16* beta = nullptr; long ld_beta = 0;  // [M][≥ H] raw β logits (v-head h at column h)
+  const bf16* beta = nullptr; long ld_beta = 0;  // [M][≥ H·U] raw β logits (v-head h, update u at column h·U + u)
   const bf16* g = nullptr;    long ld_g = 0;     // [M][…] raw gate input: per head (column h) or channel (h·128 + c)
-  const bf16* z = nullptr;    long ld_z = 0;     // [M][≥ H·128] output gate (column h·128 + v row)
+  const bf16* z = nullptr;    long ld_z = 0;     // [M][≥ H·DV] output gate (column h·DV + v row)
 };
 
 }  // namespace delta

@@ -10,8 +10,10 @@
 //
 // Formats:
 //   kGemmMxfp8A8: MXFP8 as labelled (e4m3 [n, k] · ue8m0 per [1, 32]), W8A8: the activation quantized to MXFP8 (ActMx:
-//                upstream vLLM _mxfp8_e4m3_quantize_torch), m16n8k32 kind::mxf8f6f4.block_scale with both ue8m0 scales
-//                in hardware, fp32 accumulate. (GLM: KDA q/k/v/o, dense gate/up/down, lm_head, MTP / vision MXFP8.)
+//                upstream vLLM _mxfp8_e4m3_quantize_torch; ActMxBc where the model sets mx_bc: Mistral's fork rule),
+//                m16n8k32 kind::mxf8f6f4.block_scale with both ue8m0 scales in hardware, fp32 accumulate. (GLM: KDA
+//                q/k/v/o, dense gate/up/down, lm_head, MTP / vision MXFP8. Mistral 5: the BF16 + qscale trunk rounded at
+//                load, gemm_mx8_from_bf16 — DSA q/k/v/o, indexer q_b, dense / shared w1 w2, mtp_linear.)
 //   kGemmFp8b  : FP8 block 128 × 128 with fp32 scales (e4m3 [n, k] · fp32 per [128, 128]), W8A8 as the official
 //                FP8_PB_WO path (modelopt.py resolve: kFp8Static128BlockSym × kFp8Dynamic128Sym, QuantFP8 use_ue8m0 =
 //                False): the activation per token per 128-k group (ActF32); per 128-k group the unit-scale m16n8k32 e4m3
@@ -56,7 +58,7 @@
 //   · output rounding and epilogues at the store (both kinds): bf16(v) | fp32 v | bf16(bf16(v) + e) | SwiGLU with the
 //     official clamp (SiluAndMulWithClamp: g = min(h_g, L), u = clamp(h_u, ±L), bf16(bf16(g / (1 + expf(−g))) · u),
 //     h = bf16(v); L = gemm_model().glu_limit) | the same SwiGLU quantized as the next GEMM's activation in the weight's
-//     own format (gemm_act_quant's arithmetic).
+//     own format (gemm_act_quant's arithmetic) | the clamped squared ReLU of h (kEpiRelu2, c = gemm_model().relu2_c).
 //
 // Kernel ladder (docs/ladder.md):
 // Family: format GEMM  Formats: MXFP8 W8A8, FP8 block W8A8 (fp32 / UE8M0 scales)  Regimes: decode ≤16 | mid 17–128 |
@@ -103,7 +105,11 @@ enum GemmEpi : int {
                     // (y = h only when given; M ≥ 2048 on tile's store, P1020 e8_mulq ≥ 256 — gemm_epi_in_store)
   kEpiActQ = 8,     // gate/up weight [gate n/2 ‖ up n/2]: bf16(act(gate, up)) (the model's gated activation, GemmHooks)
                     // quantized as the next GEMM's activation (G 128) into q [M, n/2] / qs; no y (seq's store only)
+  // fp8b / mxfp8_a8, a non-glu weight:
+  kEpiRelu2 = 9,  // y bf16 [M, n] = bf16(relu2c(h)), h = bf16(v): the clamped squared ReLU c·tanh(h·fl(1/c)), max 0,
+                  // squared (Mistral 5's dense / shared FFN, gemm_fmt.cuh relu2c), c = gemm_model().relu2_c
 };
+#define PLUS_GEMM_API_MXBC 1  // (this contract has kEpiRelu2, GemmModel::mx_bc / relu2_c, gemm_mx8_from_bf16)
 // e8b: an op on the activation before its quantization (GemmAct::pro, gemm_e8_ops.cuh) — the bytes the act quant would
 // write from the op's own kernel's bf16 output
 enum GemmPro : int {
@@ -120,6 +126,11 @@ constexpr int kGemmMaxParts = 3;      // weights on one activation in one launch
 // one keeps the bits). The model's kernels/gemm/gemm.cu defines gemm_model(); every call reads it.
 struct GemmModel {
   float glu_limit = __builtin_huge_valf();
+  // the model's arithmetic (not switches): mxfp8_a8 activations by ActMxBc (Mistral's fork rule, gemm_act.cuh) instead
+  // of ActMx — gemm_act_quant, the dec kind's in-CTA quantization (needs PLUS_GEMM_MXBC 1 in the model's TU; kEpiGluQ
+  // is not built with it); kEpiRelu2's clamp scale (config squared_relu_tanh_clamp_scale; 0: kEpiRelu2 refused)
+  bool mx_bc = false;
+  float relu2_c = 0.f;
   bool gluq_dec = true;  // dec kind kEpiGluQ: the last CTA of each quantization group quantizes the SwiGLU rows (GLM P1015)
                          // — else a gemm_act_quant launch after the GEMM
   bool pf_mx2 = true;    // mxfp8_a8 prefill M > 512: ERNIE P1007's inner-loop form (GLM P1101)
@@ -183,8 +194,16 @@ GemmLin gemm_make(int fmt, int n, int k, const uint8_t* w, const std::vector<con
 // (compressed-tensors `float-quantized` block weights: `weight_scale` in the model dtype) is the same multiplier,
 // widened to fp32 exactly), concatenated along n in the given order; glu: names = {gate, up}. A name "…weight_packed"
 // (U8 [n, k/2] e2m1 pairs, "…weight_scale" U8 [n, k/32] beside it) → kGemmMx4A8.
+// A BF16 "…weight" with an F32 "…qscale_weight" [n, k/32] beside it (Mistral 5's MXFP8 trunk: BF16 master weights and
+// power-of-two block scales) → kGemmMxfp8A8 through gemm_mx8_from_bf16, as the official load does (the qscale sliced
+// like its weight: rows for a column split, k/32 columns for a row split).
 GemmLin gemm_upload(const Weights& W, const std::vector<std::string>& names, int glu = 0, int fp8 = kGemmFp8b,
                     int groups = 1);
+// The official load of such a weight (Mistral's fork mistral_large5/nvidia/model.py:133-181 quantize_weight_to_mxfp8):
+// host, w bf16 bits [n, k] row-major, qs fp32 [n, k/32] (each a positive normal power of two; else a failure) → q e4m3
+// [n, k] = e4m3_rne(clamp(w / s, ±448)) (w / s exact: s a power of two), e ue8m0 [n, k/32] = the exponent byte of s —
+// gemm_make's mxfp8_a8 bytes. Threads over rows.
+void gemm_mx8_from_bf16(const uint16_t* w, const float* qs, int n, int k, uint8_t* q, uint8_t* e);
 void gemm_free(GemmLin& L);
 
 // The activation of a call: bf16 x [M, ldx] (quantized by the call), or an already quantized one — q e4m3 [M, ldq] with

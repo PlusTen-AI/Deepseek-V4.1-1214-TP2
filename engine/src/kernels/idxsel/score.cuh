@@ -12,7 +12,8 @@
 //   HID, NH    k_hw / k_hw_dec: hidden size (the x of the head weights, a multiple of 128) and index heads
 //   Epi        k_hw / k_hw_dec: the head weight's epilogue, out = epi(Σ, at) (the model's scaling, or Σ as it is)
 // The key cache layout is the one both models keep (Keys below; kernels assume 32 heads of 128 dims: two 16-head halves
-// a row, 4 k-steps of e4m3 m16n8k32): a slot's local index in blocks of 64 entries, an entry's 128 e4m3 bytes in MMA
+// a row, 4 k-steps of e4m3 m16n8k32 — the base k_score also takes a rule with kHeads ≤ 8 (idxsel.h; Mistral 5: 4): one
+// n8 tile of heads a row, heads ≥ kHeads zero queries and weights, L = (T + 0) · s with T that tile's head sum): a slot's local index in blocks of 64 entries, an entry's 128 e4m3 bytes in MMA
 // order at 128·(entry) of its block, the fp32 scales after the 64 keys (8448 B a block). The model's IdxCache is passed
 // as Keys (its key bytes, blocks a slot, rank, ranks).
 //
@@ -192,6 +193,8 @@ __global__ void __launch_bounds__(256, 2) k_score(const uint8_t* __restrict__ q8
                                                   int st, float* __restrict__ L, uint32_t* __restrict__ Lk, int ldl,
                                                   const uint64_t* __restrict__ T0, int* __restrict__ cnt,
                                                   uint32_t* __restrict__ ck, int* __restrict__ cg, long cand_ld) {
+  constexpr int kH = heads_of<R>();
+  static_assert(kH == kKeyHeads || (kH >= 1 && kH <= 8), "query heads: 32 (two halves) or ≤ 8 (one n8 tile)");
   enter<PDL>();
   __shared__ int sul[kCR];
   int t = blockIdx.y, si = -1, tr0 = 0, tn = 0;
@@ -336,6 +339,63 @@ __global__ void __launch_bounds__(256, 2) k_score(const uint8_t* __restrict__ q8
       if (lane == 0 && pm) pat = atomicAdd(cnt + (r - r0), __popc(pm));
     }
   };
+  // ≤ 8 heads (its own branch, before the 32-head code — which stays as it was: wrapping it changes its code order):
+  // one n8 tile a row — B = heads g (zero for g ≥ kH), the lane's weights of heads 2t4, 2t4 + 1 (0 past kH);
+  // e(h) = w_h·relu(d_h), P_t4 = e(2t4) + e(2t4 + 1), the same quad tree as half_sum; L = (T + 0)·s
+  if constexpr (kH != kKeyHeads) {
+    auto ldx1 = [&](int rr, uint4 (&x)[2]) {
+      x[0] = x[1] = make_uint4(0, 0, 0, 0);
+      if (g < kH) {
+        const uint4* qa = reinterpret_cast<const uint4*>(q8 + ((size_t)(tr0 + rr) * kH + g) * kKeyDim + 32 * t4);
+        x[0] = __ldg(qa), x[1] = __ldg(qa + 1);
+      }
+    };
+    auto ldw1 = [&](int rr) {
+      const float* wr = wq + (size_t)(tr0 + rr) * kH;
+      return make_float2(2 * t4 < kH ? __ldg(wr + 2 * t4) : 0.f, 2 * t4 + 1 < kH ? __ldg(wr + 2 * t4 + 1) : 0.f);
+    };
+    auto mma1 = [&](const uint4 (&x)[2], float (&d)[2][4]) {
+      const uint32_t b[8] = {x[0].x, x[0].y, x[0].z, x[0].w, x[1].x, x[1].y, x[1].z, x[1].w};
+#pragma unroll
+      for (int u = 0; u < 2; u++)
+#pragma unroll
+        for (int k = 0; k < 4; k++) d[u][k] = 0.f;
+#pragma unroll
+      for (int kk = 0; kk < 4; kk++)
+#pragma unroll
+        for (int u = 0; u < 2; u++)
+          mma_e4m3(d[u], ka[u][2 * kk], kb[u][2 * kk], ka[u][2 * kk + 1], kb[u][2 * kk + 1], b[2 * kk], b[2 * kk + 1]);
+    };
+    auto sum1 = [&](const float (&d)[2][4], float2 wv) {
+      float P[4];
+#pragma unroll
+      for (int u = 0; u < 2; u++)
+#pragma unroll
+        for (int h = 0; h < 2; h++)
+          P[2 * u + h] = __fadd_rn(__fmul_rn(wv.x, fmaxf(d[u][2 * h], 0.f)), __fmul_rn(wv.y, fmaxf(d[u][2 * h + 1], 0.f)));
+      const float r0v = __shfl_xor_sync(kFull, odd ? P[0] : P[1], 1);
+      const float r1v = __shfl_xor_sync(kFull, odd ? P[2] : P[3], 1);
+      const float q0 = __fadd_rn(odd ? P[1] : P[0], r0v), q1 = __fadd_rn(odd ? P[3] : P[2], r1v);
+      const float rv = __shfl_xor_sync(kFull, hi ? q0 : q1, 2);
+      return __fadd_rn(hi ? q1 : q0, rv);
+    };
+    uint4 x[2];
+    float d[2][4];
+    for (int rr = rs; rr < tn; rr++) {
+      ldx1(rr, x);
+      const float2 wv = ldw1(rr);
+      mma1(x, d);
+      finish(rr, sum1(d, wv), 0.f);
+    }
+    if (kMode == 2 && pm) {
+      const int at = __shfl_sync(kFull, pat, 0);
+      if (pm >> lane & 1) {
+        const size_t o = prow + at + __popc(pm & lt);
+        ck[o] = pk, cg[o] = gown;
+      }
+    }
+    return;
+  }
   static_assert(kKeyHeads == 32, "two 16-head halves a row");
   uint4 x[4];
   float2 w0[2], w1[2];
@@ -351,6 +411,165 @@ __global__ void __launch_bounds__(256, 2) k_score(const uint8_t* __restrict__ q8
       mma(x, d0);
     }
     finish(rr, T0v, half_sum(d1, w1));
+  }
+  if (kMode == 2 && pm) {
+    const int at = __shfl_sync(kFull, pat, 0);
+    if (pm >> lane & 1) {
+      const size_t o = prow + at + __popc(pm & lt);
+      ck[o] = pk, cg[o] = gown;
+    }
+  }
+}
+
+// k_score for rules of ≤ 4 query heads (Mistral 5's P2973 idx_score_rp) — two rows a B tile: columns 0 … 3 the heads of
+// row rr, 4 … 7 those of row rr + 1 (k_score's ≤ 8-head branch: columns ≥ kH zero) — half the MMAs and w·relu terms a
+// row. Each (row, entry) the same chain as k_score's: the same MMA chain (k-steps from 0) a column, e(h) = w_h·relu(d_h),
+// P = e(2j) + e(2j + 1), T = P(heads 0, 1) + P(heads 2, 3) (the first quad shuffle, the same operand order), then
+// (T + 0)·s — k_score adds its zero columns' +0 once more ((T + 0) + 0 = T + 0 for every fp32 T): the same scores, okeys
+// and candidates bit for bit. Lane (g, t4): its own entry (hi = t4 >> 1, g + 8·(t4 & 1)) as k_score's; after the first
+// shuffle it holds row rr + hi's sums of entries (0, g + 8·odd) and (1, g + 8·odd), the second (xor 2) swaps them so it
+// finishes its own entry for both rows.
+template <class R, int kMode, bool kSkip = false>
+__global__ void __launch_bounds__(256, 2) k_score_rp(const uint8_t* __restrict__ q8, const float* __restrict__ wq,
+                                                     const Seq* __restrict__ seqs, int B, int r0, int nrows, Keys c,
+                                                     int st, float* __restrict__ L, uint32_t* __restrict__ Lk, int ldl,
+                                                     const uint64_t* __restrict__ T0, int* __restrict__ cnt,
+                                                     uint32_t* __restrict__ ck, int* __restrict__ cg, long cand_ld) {
+  constexpr int kH = heads_of<R>();
+  static_assert(kH >= 1 && kH <= 4, "two rows a tile: ≤ 4 query heads");
+  __shared__ int sul[kCR];
+  int t = blockIdx.y, si = -1, tr0 = 0, tn = 0;
+  for (int i = 0; i < B; i++) {
+    const int a = max(seqs[i].row0, r0), b = min(seqs[i].row0 + seqs[i].n, r0 + nrows);
+    const int nt = b > a ? (b - a + kCR - 1) / kCR : 0;
+    if (t < nt) {
+      si = i, tr0 = a + kCR * t, tn = min(kCR, b - tr0);
+      break;
+    }
+    t -= nt;
+  }
+  if (si < 0) return;
+  const Seq q = seqs[si];
+  const int ulmax = row_local<R>(q.pos0 + tr0 + tn - 1 - q.row0, c.rank, c.nrank);
+  auto bound = [&](int ul) {
+    return kMode == 1 ? sample_count(ul, st) : (kMode == 2 && kSkip) ? ns_count(ul, st) : ul;
+  };
+  auto map = [&](int i) { return kMode == 1 ? sample_lg(i, st) : (kMode == 2 && kSkip) ? ns_lg(i, st) : i; };
+  const int imax = bound(ulmax);
+  if (blockIdx.x * kCG >= imax) return;
+  if (threadIdx.x < tn) {
+    const int ul = row_local<R>(q.pos0 + tr0 + int(threadIdx.x) - q.row0, c.rank, c.nrank);
+    sul[threadIdx.x] = bound(ul);
+  }
+  __syncthreads();
+  const int w = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t4 = lane & 3;
+  const int odd = t4 & 1, hi = t4 >> 1;
+  const int i0 = blockIdx.x * kCG + 32 * w;
+  if (i0 >= imax) return;
+  const uint8_t* base = c.keys + (size_t)q.slot * c.slot_blocks * kKeyBlock;
+  uint32_t ka[2][8], kb[2][8];
+  float sown = 0.f;
+  int gown = 0;
+  const int iown = i0 + 16 * hi + g + 8 * odd;
+#pragma unroll
+  for (int u = 0; u < 2; u++) {
+    const int ia = i0 + 16 * u + g, ib = ia + 8;
+    const int la = map(ia), lb = map(ib);
+    uint4 v0 = make_uint4(0, 0, 0, 0), v1 = v0, v2 = v0, v3 = v0;
+    float sa = 0.f, sb = 0.f;
+    if (ia < imax) {
+      const uint8_t* pg = base + (size_t)(la >> 6) * kKeyBlock;
+      const uint4* p = reinterpret_cast<const uint4*>(pg + (la & 63) * kKeyBytes + 32 * t4);
+      v0 = __ldg(p), v1 = __ldg(p + 1);
+      sa = reinterpret_cast<const float*>(pg + kBlkEnt * kKeyBytes)[la & 63];
+    }
+    if (ib < imax) {
+      const uint8_t* pg = base + (size_t)(lb >> 6) * kKeyBlock;
+      const uint4* p = reinterpret_cast<const uint4*>(pg + (lb & 63) * kKeyBytes + 32 * t4);
+      v2 = __ldg(p), v3 = __ldg(p + 1);
+      sb = reinterpret_cast<const float*>(pg + kBlkEnt * kKeyBytes)[lb & 63];
+    }
+    ka[u][0] = v0.x, ka[u][1] = v0.y, ka[u][2] = v0.z, ka[u][3] = v0.w;
+    ka[u][4] = v1.x, ka[u][5] = v1.y, ka[u][6] = v1.z, ka[u][7] = v1.w;
+    kb[u][0] = v2.x, kb[u][1] = v2.y, kb[u][2] = v2.z, kb[u][3] = v2.w;
+    kb[u][4] = v3.x, kb[u][5] = v3.y, kb[u][6] = v3.z, kb[u][7] = v3.w;
+    if (u == hi) {
+      sown = odd ? sb : sa;
+      gown = global<R>(odd ? lb : la, c.rank, c.nrank);
+    }
+  }
+  int rs = 0;  // rows ascend in bound: skip those that see none of the warp's entries
+  while (rs < tn && sul[rs] <= i0) rs++;
+  if (rs >= tn) return;
+  // mode 2: the previous row's appends (its slot's atomic issued a row earlier) — k_score's
+  unsigned pm = 0;
+  int pat = 0;
+  uint32_t pk = 0;
+  size_t prow = 0;
+  const unsigned lt = (1u << lane) - 1;
+  auto finish = [&](int rr, float Tv) {
+    const int r = tr0 + rr;
+    const float v = __fmul_rn(__fadd_rn(Tv, 0.f), sown);
+    const bool ok = iown < sul[rr];
+    if (kMode == 0) {
+      if (ok) L[(size_t)(r - r0) * ldl + iown] = v;
+    } else if (kMode == 1) {
+      if (ok) Lk[(size_t)(r - r0) * ldl + iown] = okey(v);
+    } else {
+      const uint32_t kv = okey(v);
+      const bool keep = ok && key64(kv, gown) >= __ldg(T0 + (r - r0));
+      if (pm) {
+        const int at = __shfl_sync(kFull, pat, 0);
+        if (pm >> lane & 1) {
+          const size_t o = prow + at + __popc(pm & lt);
+          ck[o] = pk, cg[o] = gown;
+        }
+      }
+      pm = __ballot_sync(kFull, keep);
+      pk = kv, prow = (size_t)(r - r0) * cand_ld;
+      if (lane == 0 && pm) pat = atomicAdd(cnt + (r - r0), __popc(pm));
+    }
+  };
+  for (int rr = rs; rr < tn; rr += 2) {
+    // B: lane g holds row rr + (g >> 2)'s head g & 3 (zero past kH or past the tile); the lane's weights: row rr + hi,
+    // heads 2·odd, 2·odd + 1
+    uint4 x0 = make_uint4(0, 0, 0, 0), x1 = x0;
+    {
+      const int r2 = rr + (g >> 2), h = g & 3;
+      if (h < kH && r2 < tn) {
+        const uint4* qa = reinterpret_cast<const uint4*>(q8 + ((size_t)(tr0 + r2) * kH + h) * kKeyDim + 32 * t4);
+        x0 = __ldg(qa), x1 = __ldg(qa + 1);
+      }
+    }
+    float2 wv = make_float2(0.f, 0.f);
+    if (rr + hi < tn) {
+      const float* wr = wq + (size_t)(tr0 + rr + hi) * kH;
+      wv = make_float2(2 * odd < kH ? __ldg(wr + 2 * odd) : 0.f, 2 * odd + 1 < kH ? __ldg(wr + 2 * odd + 1) : 0.f);
+    }
+    const uint32_t bq[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
+    float d[2][4];
+#pragma unroll
+    for (int u = 0; u < 2; u++)
+#pragma unroll
+      for (int k = 0; k < 4; k++) d[u][k] = 0.f;
+#pragma unroll
+    for (int kk = 0; kk < 4; kk++)
+#pragma unroll
+      for (int u = 0; u < 2; u++)
+        mma_e4m3(d[u], ka[u][2 * kk], kb[u][2 * kk], ka[u][2 * kk + 1], kb[u][2 * kk + 1], bq[2 * kk], bq[2 * kk + 1]);
+    float P[4];
+#pragma unroll
+    for (int u = 0; u < 2; u++)
+#pragma unroll
+      for (int h = 0; h < 2; h++)
+        P[2 * u + h] = __fadd_rn(__fmul_rn(wv.x, fmaxf(d[u][2 * h], 0.f)), __fmul_rn(wv.y, fmaxf(d[u][2 * h + 1], 0.f)));
+    const float r0v = __shfl_xor_sync(kFull, odd ? P[0] : P[1], 1);
+    const float r1v = __shfl_xor_sync(kFull, odd ? P[2] : P[3], 1);
+    const float q0 = __fadd_rn(odd ? P[1] : P[0], r0v), q1 = __fadd_rn(odd ? P[3] : P[2], r1v);
+    // q0 / q1: row rr + hi, entries (0, g + 8·odd) / (1, g + 8·odd) → the lane's own entry (hi, g + 8·odd) of both rows
+    const float xv = __shfl_xor_sync(kFull, hi ? q0 : q1, 2);
+    finish(rr, hi ? xv : q0);
+    if (rr + 1 < tn) finish(rr + 1, hi ? q1 : xv);  // (warp-uniform)
   }
   if (kMode == 2 && pm) {
     const int at = __shfl_sync(kFull, pat, 0);
@@ -432,19 +651,41 @@ void score_hist(int imax, bool pdl, cudaStream_t s, const uint8_t* q8, const flo
       : score_hist_f<R, p645::kBulk>(imax, pdl, s, q8, wq, seqs, B, r0, rows, c, Lk, ldl, gh);
 }
 
+// P2108's launch (below; 32-head rules)
+template <class R, int kMode>
+void score_sq(int imax, bool pdl, cudaStream_t s, const uint8_t* q8, const float* wq, const Seq* seqs, int B, int r0,
+              int rows, Keys c, int st, float* L, uint32_t* Lk, int ldl, const uint64_t* T0, int* cnt, uint32_t* ck,
+              int* cg, long cand_ld);
 // one score pass over local (or sample / outside-sample) indices [0, imax): the base k_score, or (sq: decode-kind
-// steps at long context) P2108's k_sq — ≤ 16-row tiles staged once, rounds of 256 entries, about one wave of CTAs
+// steps at long context, 32-head rules) P2108's k_sq — ≤ 16-row tiles staged once, rounds of 256 entries, about one
+// wave of CTAs
 template <class R, int kMode, bool kSkip = false>
 void score(int imax, bool sq, bool pdl, cudaStream_t s, const uint8_t* q8, const float* wq, const Seq* seqs, int B,
            int r0, int rows, Keys c, int st, float* L, uint32_t* Lk, int ldl, const uint64_t* T0, int* cnt,
            uint32_t* ck, int* cg, long cand_ld) {
   if (imax <= 0 || rows <= 0) return;
-  if (!sq || kSkip) {
+  if (heads_of<R>() != kKeyHeads || !sq || kSkip) {  // (P2108's tiles: 32-head rules only)
     launch(pdl, k_score<R, kMode, kSkip, false>, k_score<R, kMode, kSkip, true>,
            dim3(cdiv(imax, kCG), cdiv(rows, kCR) + B), dim3(256), 0, s, q8, wq, seqs, B, r0, rows, c, st, L, Lk, ldl,
            T0, cnt, ck, cg, cand_ld);
     return;
   }
+  if constexpr (heads_of<R>() == kKeyHeads) score_sq<R, kMode>(imax, pdl, s, q8, wq, seqs, B, r0, rows, c, st, L, Lk,
+                                                              ldl, T0, cnt, ck, cg, cand_ld);
+}
+// the same pass by k_score_rp (rules of ≤ 4 heads: two rows a B tile; k_score's bits), the base k_score's grid
+template <class R, int kMode, bool kSkip = false>
+void score_rp(int imax, cudaStream_t s, const uint8_t* q8, const float* wq, const Seq* seqs, int B, int r0, int rows,
+              Keys c, int st, float* L, uint32_t* Lk, int ldl, const uint64_t* T0, int* cnt, uint32_t* ck, int* cg,
+              long cand_ld) {
+  if (imax <= 0 || rows <= 0) return;
+  k_score_rp<R, kMode, kSkip><<<dim3(cdiv(imax, kCG), cdiv(rows, kCR) + B), dim3(256), 0, s>>>(
+      q8, wq, seqs, B, r0, rows, c, st, L, Lk, ldl, T0, cnt, ck, cg, cand_ld);
+}
+template <class R, int kMode>
+void score_sq(int imax, bool pdl, cudaStream_t s, const uint8_t* q8, const float* wq, const Seq* seqs, int B, int r0,
+              int rows, Keys c, int st, float* L, uint32_t* Lk, int ldl, const uint64_t* T0, int* cnt, uint32_t* ck,
+              int* cg, long cand_ld) {
   const size_t smem = size_t(std::min(rows, p640::kTR)) * p640::kStage;
   const int per_sm = smem <= size_t(48) << 10 ? 2 : 1;  // CTAs an SM (shared memory; ≤ 128 registers a thread)
   const int rounds = cdiv(imax, p640::kRound), tiles = cdiv(rows, p640::kTR);

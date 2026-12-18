@@ -157,9 +157,12 @@ def stop_list(b):
 MEDIA_THREADS = 2
 # MODEL (server/model.py, optional): metrics(sched) → more /metrics lines (the scheduler's counters under the model's
 # own names); a model's own chat_model.Parser may take stream= (whether the reply streams: e.g. a parser that emits
-# tool-call deltas only for a streamed reply, as its reference server does)
+# tool-call deltas only for a streamed reply, as its reference server does), and stops= (the request's stop strings: a
+# parser that holds text back — e.g. a reply's content until its end — lets it out once a stop string is in it, so the
+# stop ends the reply as the tokens come, as streamed)
 METRICS = getattr(model, "metrics", None)
 PARSER_STREAM = "stream" in __import__("inspect").signature(Parser).parameters
+PARSER_STOPS = "stops" in __import__("inspect").signature(Parser).parameters
 BIG_BODY = 8 << 20  # a request body this large (media as data: URLs) is parsed in a thread, off the event loop
 ERR_TYPE = {400: "BadRequestError", 401: "AuthenticationError", 404: "NotFoundError", 499: "BadRequestError",
             500: "InternalServerError", 503: "ServiceUnavailableError"}
@@ -607,6 +610,10 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0, guide=None, v
             force = chat.force_ids(named) if tc == "named" else chat.force_ids() if tc == "required" else None
             if force and not thinking:
                 prompt = prompt + force
+            # P146: the prompt's last tokens a next turn renders otherwise (MODEL: Rendered.tail, e.g. m5n's thinking-off
+            # [THINK][/THINK]; the forced call opening after it) — the prompt-end checkpoint goes before them
+            back = getattr(rd, "tail", 0)
+            back += len(force) if back and force and not thinking else 0
             # thinking budget: vLLM's thinking_token_budget (also thinking_budget); 0 = answer at once; else the setting
             budget = next((b[k] for k in ("thinking_token_budget", "thinking_budget") if b.get(k) is not None), None)
             if budget is not None and (isinstance(budget, bool) or not isinstance(budget, int) or budget < 0):
@@ -614,7 +621,7 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0, guide=None, v
                                  "thinking_token_budget", budget)
             if budget is None:
                 budget = think_cfg.get(f"budget_{level}", 0) or None if thinking else None
-            extra = {"th": th, "n_prompt": n_prompt, "arr": arr}
+            extra = {"th": th, "n_prompt": n_prompt, "arr": arr, **({"ck_back": back} if back else {})}
             pt = pred_texts(b.get("prediction")) if pred_max else []
             if pt:  # decode.prediction: a copy source beside the history (never prompt text: no cache key changes)
                 pr = await off(pred_of, pred_enc, pt, pred_max)
@@ -644,7 +651,8 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0, guide=None, v
             returned); the last len−1 characters of reasoning / content wait — a stop may span pieces."""
             n, started = 0, False
             par = Parser(chat, thinking, tl, tc == "none", max_calls=1 if one_call else None,
-                         **({"stream": bool(b.get("stream"))} if PARSER_STREAM else {}))
+                         **({"stream": bool(b.get("stream"))} if PARSER_STREAM else {}),
+                         **({"stops": tuple(stops)} if PARSER_STOPS else {}))
             hold = max(len(s) for s in stops) - 1 if stops else 0
             held = {"reasoning": "", "content": ""}
             async for t, f in tokens(r, q, req):
