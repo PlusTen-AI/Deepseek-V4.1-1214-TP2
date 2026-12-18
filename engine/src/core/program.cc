@@ -52,6 +52,8 @@ bool hit(const std::vector<Range>& v, Range x) {
   return false;
 }
 bool has(const std::vector<int>& v, int k) { return std::find(v.begin(), v.end(), k) != v.end(); }
+// the op's collective is issued in this patch state (PColl::off)
+bool issued(const PColl& c) { return c.kind != PColl::kNone && !(c.off && patch::on(patch::Id(c.off))); }
 void uniq(std::vector<int>& v) {
   std::sort(v.begin(), v.end());
   v.erase(std::unique(v.begin(), v.end()), v.end());
@@ -264,7 +266,7 @@ std::unique_ptr<Program::Plan> Program::build_dec(int M, const PMode& m) {
   const bool chain_on = patch::on(patch::side_chain);
   for (int i = 0; i < N && m.sides; i++) {
     const POp& o = *insts_[i].op;
-    if (!o.side || !o.run || o.coll.kind != PColl::kNone || (o.side_rows > 0 && M > o.side_rows) ||
+    if (!o.side || !o.run || issued(o.coll) || (o.side_rows > 0 && M > o.side_rows) ||
         (o.gate && !patch::on(patch::Id(o.gate))))
       continue;
     int f = o.early ? 0 : std::max(layer_first_[insts_[i].layer + 1], ps[part[i]]);
@@ -328,7 +330,7 @@ std::unique_ptr<Program::Plan> Program::build_dec(int M, const PMode& m) {
   std::vector<char> con(N, 0);  // the collectives this plan issues (PColl::on)
   for (int i = 0; i < N; i++) {
     const PColl& c = insts_[i].op->coll;
-    con[i] = c.kind != PColl::kNone && (!c.on || c.on());
+    con[i] = issued(c) && (!c.on || c.on());
   }
   std::vector<int> nxt(N + 1, -1);  // the next main call at or after a position
   for (int i = N - 1; i >= 0; i--) nxt[i] = !sid[i] && (insts_[i].op->run || con[i]) ? i : nxt[i + 1];
@@ -417,7 +419,8 @@ std::unique_ptr<Program::Plan> Program::build_lanes(int M, const PMode& m) {
   std::vector<char> spon(N, 0);
   for (int i = 0; i < N && sp; i++) {
     const POp& o = *insts_[i].op;
-    bool ok = o.rows == Rows::kRep && o.sp && !o.causal && o.run && o.coll.kind == PColl::kNone;
+    bool ok = o.rows == Rows::kRep && o.sp && (!o.sp_gate || patch::on(patch::Id(o.sp_gate))) && !o.causal && o.run &&
+              !issued(o.coll);
     for (int k : insts_[i].wk) {
       const Buf& b = bufs_[k / K];
       if (b.persist || b.row <= 0 || b.per_layer) ok = false;
@@ -440,7 +443,7 @@ std::unique_ptr<Program::Plan> Program::build_lanes(int M, const PMode& m) {
           half[k] = 0;
         }
     for (int k : in.wk) half[k] = spon[i], lastw[k] = i;
-    if (in.op->coll.kind == PColl::kAllReduce && !in.op->coll.f32 && (!whole(i) || whole_lanes)) {
+    if (issued(in.op->coll) && in.op->coll.kind == PColl::kAllReduce && !in.op->coll.f32 && (!whole(i) || whole_lanes)) {
       const int k = bkey(in.op->coll.buf, in.layer);
       bool ok = true, any = false;
       for (int j = i + 1; j < N && ok; j++) {  // (a later all-reduce of the same buffer: its run writes it first)
@@ -453,7 +456,7 @@ std::unique_ptr<Program::Plan> Program::build_lanes(int M, const PMode& m) {
     // PColl::xchg: a gather issued lane by lane whose written buffers (row buffers) only SP ops read before they are
     // written again — the same scan: an exchange, each rank holding the other ranks' pieces of its own SP rows only
     const PColl& gc = in.op->coll;
-    if (gc.kind == PColl::kGather && gc.xchg && patch::on(patch::Id(gc.xchg)) && !gc.writes.empty() &&
+    if (issued(gc) && gc.kind == PColl::kGather && gc.xchg && patch::on(patch::Id(gc.xchg)) && !gc.writes.empty() &&
         (!whole(i) || (whole_lanes && in.op->coll_lanes))) {
       bool ok = true;
       for (int b : gc.writes) {
@@ -481,7 +484,7 @@ std::unique_ptr<Program::Plan> Program::build_lanes(int M, const PMode& m) {
       end[i] = 1;
       if (i) end[i - 1] = 1;
     }
-    if (o.coll.kind != PColl::kNone || !gat[i].empty() || o.seg_end) end[i] = 1;
+    if (issued(o.coll) || !gat[i].empty() || o.seg_end) end[i] = 1;
   }
   end[N - 1] = 1;
   // deferred lanes: valid when nothing from the op up to the next kWhole op conflicts with it
@@ -600,19 +603,19 @@ std::unique_ptr<Program::Plan> Program::build_lanes(int M, const PMode& m) {
         else run(i, lane(k), k, false);
       }
     }
-    if (o.coll.kind != PColl::kNone) coll(i, lane(k), k, false);
+    if (issued(o.coll)) coll(i, lane(k), k, false);
     if (!gat[i].empty()) gather(i, k);
   };
   // P673: a kWhole op's collective lane by lane (each its own ticket); a gather / custom collective only with the op's
   // coll_lanes
   auto lane_coll = [&](int a) {
     const PColl& c = insts_[a].op->coll;
-    return whole_lanes && (c.kind == PColl::kAllReduce || (insts_[a].op->coll_lanes && c.kind != PColl::kNone));
+    return whole_lanes && issued(c) && (c.kind == PColl::kAllReduce || insts_[a].op->coll_lanes);
   };
   auto whole_run = [&](int a) {  // a kWhole op's call over every row (+ its collective when that is one call too)
     const Range all{0, M};
     if (insts_[a].op->run) run(a, all, -1, true);
-    if (!lane_coll(a) && insts_[a].op->coll.kind != PColl::kNone) coll(a, all, -1, true);
+    if (!lane_coll(a) && issued(insts_[a].op->coll)) coll(a, all, -1, true);
   };
   // PMode::wave (the wavefront order, below): the phase-major order is first recorded as acts — 0 emit(op, lane),
   // 1 a kWhole op's whole call (a barrier), 2 its collective of one lane — then reordered; wave 0 emits as it goes

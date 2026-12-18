@@ -9,6 +9,12 @@
 //   ActE8  (FP8 block, UE8M0 scales — ERNIE / DeepSeek's fp8 activation, G = 128; the same rule at G = 32 for an MXFP8
 //          activation: gemm_act_quant_e8): e = ceil(log2(max(amax, 1e-10) / 448)) as a UE8M0 byte (IEEE division,
 //          exact ceil from the bits); q = e4m3(clamp(x / 2^(e−127), ±448)).
+//   ActMxBc (MXFP8 — Mistral 5's official path, gemm_model().mx_bc): Mistral's vLLM fork @16916ca8
+//          (mistral_large5/nvidia/wide_residual.py:85-112, _rms_norm_store), G = 32 — the bit-ceil of amax · fl(1/448)
+//          as UE8M0 (the hardware's cvt.rp.satfinite.ue8m0x2.f32), q = e4m3(clamp(x · 2^(127 − e), ±448)), e 0 / 254
+//          → q 0 (below). Differs from ActMx (log2f, FLT_MIN floor) only on blocks with amax ≤ 448 · 2^−127 (bf16
+//          inputs): ActMx scales them by 2^127, ActMxBc writes zeros; from ActE8 at G 32 by its 1e-10 amax floor and
+//          its IEEE division.
 // Namespace PLUS_NS::gk. Header only.
 #pragma once
 #include "kernels/gemm/gemm_prim.cuh"
@@ -79,6 +85,22 @@ __device__ __forceinline__ uint32_t quant_e4m3(float x, uint32_t e) {
   return (uint32_t)__nv_cvt_float_to_fp8(q, __NV_SATFINITE, __NV_E4M3);
 }
 
+// ---- ActMxBc -----------------------------------------------------------------------------------------------------------
+// The fork's Triton (wide_residual.py:88-96): b = bits(amax · fl(1/448)); e = exp(b) + (man(b) ≠ 0 and (exp(b) ≠ 0 or
+// man(b) > 2^22)) at most 254 — the round-up of the value to a power of two, a subnormal ≤ 2^−127 to e 0 (2^−127);
+// inv = e = 0 ? 0 : bits((254 − e) << 23) (= 2^(127 − e); e 254 gives the bits 0: 0 too); q = e4m3_rne(clamp(x · inv,
+// ±448)) (Triton's fp_downcast_rounding "rtne"). The multiply and the clamp in that order (enable_fp_fusion False).
+__device__ __forceinline__ uint32_t mxbc_scale(float amax) {
+  const uint32_t b = __float_as_uint(__fmul_rn(amax, kMxInv)), ex = (b >> 23) & 0xFFu, mn = b & 0x7FFFFFu;
+  const uint32_t up = (mn != 0u) && (ex != 0u || mn > 0x400000u);
+  return min(ex + up, 254u);
+}
+__device__ __forceinline__ uint32_t mxbc_q(float x, uint32_t e) {
+  const float inv = e == 0u ? 0.f : __uint_as_float((254u - e) << 23);
+  const float q = fmaxf(fminf(__fmul_rn(x, inv), kQMax), -kQMax);
+  return (uint32_t)__nv_cvt_float_to_fp8(q, __NV_SATFINITE, __NV_E4M3);
+}
+
 // ---- the rules as policies -----------------------------------------------------------------------------------------
 // G: elements a scale; kM0: the amax a group starts from; scale(amax) → S; q(x, S) → the e4m3 byte; stage(p, c, s): the
 // scale into a token's 4 staged bytes of its 128-k group (p), c = the group's first column within the 128 (called by
@@ -105,6 +127,10 @@ struct ActMx {
   __device__ static void store(void* qs, size_t tok, int ldq, int c, S s) {
     static_cast<uint8_t*>(qs)[tok * (ldq >> 5) + (c >> 5)] = uint8_t(s);
   }
+};
+struct ActMxBc : ActMx {  // ActMx's layout (G 32, a byte a group), the fork's scale and quantization
+  __device__ static S scale(float amax) { return mxbc_scale(amax); }
+  __device__ static uint32_t q(float x, S s) { return mxbc_q(x, s); }
 };
 
 }  // namespace gk

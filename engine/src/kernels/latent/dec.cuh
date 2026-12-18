@@ -45,6 +45,15 @@
 // A key row lands at the slot offset of the longer kind (kRS·2 − max(kRowBytes, kRowBytes2)) with its own bytes only;
 // the tile's padding rows (past the valid keys) are zero-filled at the first kind's length and expanded as the first
 // kind. Policies without kRowBytes2 compile to the kernels as they were (every branch below is `if constexpr`).
+//
+// Value / head shapes (optional; Mistral 5's sparse MQA: K and V of 256 in one [K | V] row, 16 query heads) — a policy
+// that also has
+//   kV, kVOff, kHeads                     P·V dims (256 | 512), the row's first V dim, heads a CTA: 32 (two
+//                                         16-head groups, the form above) or 16 (one group: 128 threads that issue,
+//                                         expand and compute in turn — no tensor-core turns; the same chains per row)
+// takes rows of max(kQk, kVOff + kV) values (QK over dims 0 … kQk − 1, P·V over kVOff … kVOff + kV − 1: kV / 4 a warp,
+// kV / 32 n8 tiles), its pairs(P) counting kHeads-head sets. Policies without them: V = dims 0 … 511, 32 heads a CTA,
+// rows of kQk values — the kernels as they were (the shapes below are their constants then).
 #pragma once
 #include <type_traits>
 
@@ -63,6 +72,40 @@ __host__ __device__ constexpr int row_bytes_max() {
   if constexpr (Kinds2<Pol>::value) return Pol::kRowBytes > Pol::kRowBytes2 ? Pol::kRowBytes : Pol::kRowBytes2;
   else return Pol::kRowBytes;
 }
+// the value / head shape members (head comment); absent: V 512 at 0, 32 heads a CTA
+template <class Pol, class = void>
+struct Shape2 : std::false_type {};
+template <class Pol>
+struct Shape2<Pol, std::void_t<decltype(Pol::kV), decltype(Pol::kVOff), decltype(Pol::kHeads)>> : std::true_type {};
+template <class Pol>
+__host__ __device__ constexpr int vdims() {  // P·V dims
+  if constexpr (Shape2<Pol>::value) return Pol::kV;
+  else return 512;
+}
+template <class Pol>
+__host__ __device__ constexpr int voff() {  // the row's first V dim
+  if constexpr (Shape2<Pol>::value) return Pol::kVOff;
+  else return 0;
+}
+template <class Pol>
+__host__ __device__ constexpr int heads_cta() {  // heads a CTA: 32 (two groups) or 16 (one)
+  if constexpr (Shape2<Pol>::value) return Pol::kHeads;
+  else return 32;
+}
+template <class Pol>
+__host__ __device__ constexpr int groups() { return heads_cta<Pol>() / 16; }
+template <class Pol>
+__host__ __device__ constexpr int row_vals() {  // values a key row holds (QK and P·V read)
+  if constexpr (Shape2<Pol>::value) return Pol::kQk > Pol::kVOff + Pol::kV ? Pol::kQk : Pol::kVOff + Pol::kV;
+  else return Pol::kQk;
+}
+template <class Pol>
+__host__ __device__ constexpr bool check_shape() {
+  static_assert(heads_cta<Pol>() == 32 || heads_cta<Pol>() == 16, "kHeads: 32 (two groups) or 16 (one)");
+  static_assert((vdims<Pol>() == 256 || vdims<Pol>() == 512) && voff<Pol>() % 8 == 0,
+                "kV: 256 or 512 (whole groups of 8 n8 tiles a warp), V at an 8-value offset");
+  return true;
+}
 template <class Pol>
 __device__ __forceinline__ int row_bytes_of(int code) {  // a two-kind policy's key row bytes (code < 0: padding)
   return code >= 0 && Pol::kind(code) ? Pol::kRowBytes2 : Pol::kRowBytes;
@@ -77,7 +120,16 @@ constexpr int kSlot = 2 * kSlab + 4;   // a (row, pair, chunk) workspace slot: b
 template <class Pol>
 constexpr int max_chunks() { return (Pol::kMaxList + Pol::kChunk - 1) / Pol::kChunk; }
 template <class Pol>
-constexpr int row_stride() { return Pol::kQk + 8; }  // smem key row (bf16): conflict-free ldmatrix
+constexpr int row_stride() { return row_vals<Pol>() + 8; }  // smem key row (bf16): conflict-free ldmatrix
+template <class Pol>
+constexpr int threads() { return 128 * groups<Pol>(); }  // k_dec: 4 warps a 16-head group
+// a policy's shape constants (the head comment's members), as static members — k_dec reads them as K::…
+template <class Pol>
+struct Sh {
+  static_assert(check_shape<Pol>(), "the value / head shape");
+  static constexpr int NG = groups<Pol>(), HC = heads_cta<Pol>(), NT = threads<Pol>(), NW = NT / 32;
+  static constexpr int VD = vdims<Pol>(), VO = voff<Pol>(), VW = VD / 4, NJ = VD / 32;  // P·V: VW dims a warp, NJ tiles
+};
 
 template <bool XP>
 struct PLo {  // exact_p: p − bf16(p)
@@ -103,12 +155,14 @@ struct Smem : PLo<XP> {
 inline size_t ws_bytes(int units, int chunks) { return (size_t)units * (chunks + 1) * kSlot * sizeof(float); }
 }  // namespace dec
 
-// grid (row, 32-head pair, piece) row-major, 256 threads. ws: the pieces' slots (G > 1; dec::ws_bytes).
+// grid (row, 32-head pair | 16-head set, piece) row-major, dec::threads<Pol>() threads (256 | 128). ws: the pieces'
+// slots (G > 1; dec::ws_bytes).
 template <class Pol, bool XP>
-__global__ void __launch_bounds__(256, 1) k_dec(typename Pol::Params P, int G, float* ws) {
+__global__ void __launch_bounds__(dec::threads<Pol>(), 1) k_dec(typename Pol::Params P, int G, float* ws) {
   using namespace dec;
   using E = typename Pol::Exp;
   constexpr int QH = Pol::kQk / 2, KS = QH / 16, kRS = row_stride<Pol>();
+  using K = Sh<Pol>;  // the shape constants (static members: function-local constants perturb NVVM's code order)
   extern __shared__ __align__(16) uint8_t smraw[];
   Smem<Pol, XP>& S = *reinterpret_cast<Smem<Pol, XP>*>(smraw);
   pdl_launch();  // the fold kernel may become resident; it waits for this grid's completion
@@ -118,7 +172,7 @@ __global__ void __launch_bounds__(256, 1) k_dec(typename Pol::Params P, int G, f
   const int npr = Pol::pairs(P), pc = blockIdx.x % G, rp = blockIdx.x / G, pr = rp % npr, r = rp / npr;
   const int nch = Pol::chunks(P);
   const typename Pol::Row rw = Pol::row(P, r);
-  const int hb = 32 * pr + 16 * grp, hs = 2 * pr + grp;  // the group's first head, its 16-head set
+  const int hb = K::HC * pr + 16 * grp, hs = K::NG * pr + grp;  // the group's first head, its 16-head set
   float* const wrow = ws + (size_t)rp * (nch + 1) * kSlot;
 
   const int nt = wg >> 1, kh = wg & 1;  // QK: heads 8nt … of the group, dims QH·kh …
@@ -133,14 +187,14 @@ __global__ void __launch_bounds__(256, 1) k_dec(typename Pol::Params P, int G, f
 
   {  // compaction of the list in order (every round's entries requested at once); cs[c] = valid entries before chunk c
     const int e1 = Pol::width(P, rw);
-    constexpr int kR = (Pol::kMaxList + 255) / 256;
+    constexpr int kR = (Pol::kMaxList + K::NT - 1) / K::NT;
     int codes[kR];
 #pragma unroll
-    for (int k = 0; k < kR; k++) codes[k] = k * 256 + tid < e1 ? Pol::code(P, rw, r, k * 256 + tid) : -1;
+    for (int k = 0; k < kR; k++) codes[k] = k * K::NT + tid < e1 ? Pol::code(P, rw, r, k * K::NT + tid) : -1;
     int base = 0;
 #pragma unroll
     for (int k = 0; k < kR; k++) {
-      const int bb = k * 256;
+      const int bb = k * K::NT;
       if (bb >= e1) break;
       const int i = bb + tid;
       const int code = codes[k];
@@ -149,7 +203,7 @@ __global__ void __launch_bounds__(256, 1) k_dec(typename Pol::Params P, int G, f
       __syncthreads();
       int pre = base, tot = 0;
 #pragma unroll
-      for (int w = 0; w < 8; w++) pre += w < warp ? S.wcnt[w] : 0, tot += S.wcnt[w];
+      for (int w = 0; w < K::NW; w++) pre += w < warp ? S.wcnt[w] : 0, tot += S.wcnt[w];
       pre += __popc(bal & ((1u << lane) - 1));
       if (code >= 0) S.key[pre] = code;
       if (i < e1 && i % Pol::kChunk == 0) S.cs[i / Pol::kChunk] = pre;
@@ -176,14 +230,14 @@ __global__ void __launch_bounds__(256, 1) k_dec(typename Pol::Params P, int G, f
     return c;
   };
   const int cb = start(pc), ce = start(pc + 1);
-  if (pc > 0 && tid < 32)  // the piece's empty chunks: m = −inf (the fold skips them)
+  if (pc > 0 && tid < 16 * K::NG)  // the piece's empty chunks: m = −inf (the fold skips them)
     for (int c = cb; c < ce; c++)
       if (S.cs[c] == S.cs[c + 1]) wrow[(size_t)(1 + c) * kSlot + (tid >> 4) * kSlab + 16 * kV + (tid & 15)] = -INFINITY;
 
   int cc = cb;
   while (cc < ce && S.cs[cc] == S.cs[cc + 1]) cc++;
   int off = cc < ce ? S.cs[cc] : 0;
-  auto issue = [&](int o, int n, int buf) {  // group 1: the tile's 32 rows (rows ≥ n zero-filled)
+  auto issue = [&](int o, int n, int buf) {  // group K::NG − 1: the tile's 32 rows (rows ≥ n zero-filled)
     if constexpr (Pol::kFp8 && Kinds2<Pol>::value) {  // two kinds: each row's own bytes at the longer kind's offset
       constexpr int RB = row_bytes_max<Pol>(), OFF = kRS * 2 - RB, NP = RB / 16;
       static_assert(Pol::kRowBytes % 16 == 0 && Pol::kRowBytes2 % 16 == 0, "key rows in 16-byte pieces");
@@ -214,7 +268,7 @@ __global__ void __launch_bounds__(256, 1) k_dec(typename Pol::Params P, int G, f
                              : static_cast<const bf16*>(Pol::dummy(P));
         bf16* dst = &S.k[buf][kk][p0];
 #pragma unroll
-        for (int j = 0; j < Pol::kQk / 64; j++) cp_async16(dst + 64 * j, ok ? src + 64 * j : src, ok);
+        for (int j = 0; j < row_vals<Pol>() / 64; j++) cp_async16(dst + 64 * j, ok ? src + 64 * j : src, ok);
       }
     }
     cp_arrive(&S.full[buf]);
@@ -236,19 +290,20 @@ __global__ void __launch_bounds__(256, 1) k_dec(typename Pol::Params P, int G, f
       bar_sync(3, 128);
     }
   };
-  if (cc < ce && grp == 1) issue(off, min(kKT, S.cs[cc + 1] - off), 0);
+  if (cc < ce && grp == K::NG - 1) issue(off, min(kKT, S.cs[cc + 1] - off), 0);
   if constexpr (Pol::kFp8)
     if (cc < ce && grp == 0) expand(0, 0, off, min(kKT, S.cs[cc + 1] - off));
 
-  float o[16][4], ac[16][4];  // P·V: dims 128·wg + 8j + 2t (+1), heads g | g + 8 of the group
+  float o[K::NJ][4], ac[K::NJ][4];  // P·V: dims K::VO + K::VW·wg + 8j + 2t (+1), heads g | g + 8 of the group
 #pragma unroll
-  for (int j = 0; j < 16; j++)
+  for (int j = 0; j < K::NJ; j++)
 #pragma unroll
     for (int e = 0; e < 4; e++) o[j][e] = 0.f, ac[j][e] = 0.f;
   const int sh = wg + 4 * (lane >> 3), sl = lane & 7;  // softmax: head sh, keys sl + 8i
   float m = -INFINITY, l = 0.f, am = -INFINITY, al = 0.f;
   const int bt = 1 + grp, bo = 2 - grp, bg = 3 + grp;  // my turn, the other group's turn, my group
-  if (cc < ce && grp == 1) bar_arrive(1, 256);        // G0 starts
+  if constexpr (K::NG == 2)
+    if (cc < ce && grp == 1) bar_arrive(1, 256);  // G0 starts
 
   for (int ti = 0; cc < ce; ti++) {
     const int buf = ti & 1, n = min(kKT, S.cs[cc + 1] - off);
@@ -259,11 +314,11 @@ __global__ void __launch_bounds__(256, 1) k_dec(typename Pol::Params P, int G, f
       while (ncc < ce && S.cs[ncc] == S.cs[ncc + 1]) ncc++;
       noff = ncc < ce ? S.cs[ncc] : 0;
     }
-    if (grp == 1 && ncc < ce) {
-      if (ti > 0) bar_sync(bg, 128);  // the group's P·V of tile ti − 1 done (G0's came before it)
+    if (grp == K::NG - 1 && ncc < ce) {
+      if (ti > 0) bar_sync(bg, 128);  // the group's P·V of tile ti − 1 done (two groups: G0's came before it)
       issue(noff, min(kKT, S.cs[ncc + 1] - noff), buf ^ 1);
     }
-    bar_sync(bt, 256);  // my turn (QK)
+    if constexpr (K::NG == 2) bar_sync(bt, 256);  // my turn (QK)
     if constexpr (!Pol::kFp8) mb_wait(&S.full[buf], (ti >> 1) & 1);  // (FP8: group 0 expanded it, ordered by the turns)
     {  // Sᵀ partials (dims QH·kh …) of keys 0…31 (two m16 tiles) × heads 8nt …
       float acc[2][4] = {{0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 0.f}};
@@ -292,7 +347,7 @@ __global__ void __launch_bounds__(256, 1) k_dec(typename Pol::Params P, int G, f
         S.s[grp][kh][hh][key + 8] = acc[mt][2], S.s[grp][kh][hh + 1][key + 8] = acc[mt][3];
       }
     }
-    bar_arrive(bo, 256);
+    if constexpr (K::NG == 2) bar_arrive(bo, 256);
     bar_sync(bg, 128);
     {  // online softmax of head sh over the tile (8 lanes a head)
       float sc[4], p[4];
@@ -330,11 +385,12 @@ __global__ void __launch_bounds__(256, 1) k_dec(typename Pol::Params P, int G, f
         m = -INFINITY, l = 0.f;
       }
     }
-    bar_sync(bt, 256);  // my turn again (and the group's P complete)
-    {  // o = o·f + P·V: warp → dims 128·wg …, the group's 16 heads
+    if constexpr (K::NG == 2) bar_sync(bt, 256);  // my turn again (and the group's P complete)
+    else bar_sync(bg, 128);                    // the group's P complete
+    {  // o = o·f + P·V: warp → dims K::VO + K::VW·wg …, the group's 16 heads
       const float f0 = S.f[grp][g], f1 = S.f[grp][g + 8];
 #pragma unroll
-      for (int j = 0; j < 16; j++)
+      for (int j = 0; j < K::NJ; j++)
         o[j][0] = __fmul_rn(o[j][0], f0), o[j][1] = __fmul_rn(o[j][1], f0), o[j][2] = __fmul_rn(o[j][2], f1),
         o[j][3] = __fmul_rn(o[j][3], f1);
       uint32_t pa[2][4], pq[2][4];
@@ -345,38 +401,39 @@ __global__ void __launch_bounds__(256, 1) k_dec(typename Pol::Params P, int G, f
           ldsm_x4(pq[ks][0], pq[ks][1], pq[ks][2], pq[ks][3], &S.pl[grp][lane & 15][16 * ks + (lane >> 4) * 8]);
       }
 #pragma unroll
-      for (int jh = 0; jh < 2; jh++)
+      for (int jh = 0; jh < K::NJ / 8; jh++)
 #pragma unroll
         for (int ks = 0; ks < kKT / 16; ks++)
 #pragma unroll
           for (int j = 8 * jh; j < 8 * jh + 8; j++) {
             uint32_t b0, b1;
-            ldsm_x2_t(b0, b1, &S.k[buf][16 * ks + (lane & 15)][128 * wg + 8 * j]);
+            ldsm_x2_t(b0, b1, &S.k[buf][16 * ks + (lane & 15)][K::VO + K::VW * wg + 8 * j]);
             mma_bf16(o[j], pa[ks][0], pa[ks][1], pa[ks][2], pa[ks][3], b0, b1);
             if constexpr (XP) mma_bf16(o[j], pq[ks][0], pq[ks][1], pq[ks][2], pq[ks][3], b0, b1);
           }
     }
-    if (!(grp == 1 && ncc >= ce)) bar_arrive(bo, 256);
+    if constexpr (K::NG == 2)
+      if (!(grp == 1 && ncc >= ce)) bar_arrive(bo, 256);
     if (lastt) {
       if (pc == 0) {  // fold_o per head (mode 1 for the first chunk, else 0)
         const Fold f0 = {S.fa[grp][g], S.fb[grp][g], S.fm[grp][g]};
         const Fold f1 = {S.fa[grp][g + 8], S.fb[grp][g + 8], S.fm[grp][g + 8]};
 #pragma unroll
-        for (int j = 0; j < 16; j++) {
+        for (int j = 0; j < K::NJ; j++) {
           ac[j][0] = fold_o(ac[j][0], o[j][0], f0), ac[j][1] = fold_o(ac[j][1], o[j][1], f0);
           ac[j][2] = fold_o(ac[j][2], o[j][2], f1), ac[j][3] = fold_o(ac[j][3], o[j][3], f1);
         }
       } else {  // the chunk's partial o
         float* w = wrow + (size_t)(1 + cc) * kSlot + grp * kSlab;
 #pragma unroll
-        for (int j = 0; j < 16; j++) {
-          const int d = 128 * wg + 8 * j + 2 * t;
+        for (int j = 0; j < K::NJ; j++) {
+          const int d = K::VW * wg + 8 * j + 2 * t;
           __stcg(reinterpret_cast<float2*>(w + g * kV + d), make_float2(o[j][0], o[j][1]));
           __stcg(reinterpret_cast<float2*>(w + (g + 8) * kV + d), make_float2(o[j][2], o[j][3]));
         }
       }
 #pragma unroll
-      for (int j = 0; j < 16; j++) o[j][0] = o[j][1] = o[j][2] = o[j][3] = 0.f;
+      for (int j = 0; j < K::NJ; j++) o[j][0] = o[j][1] = o[j][2] = o[j][3] = 0.f;
     }
     // FP8: group 0 expands the next tile while group 1 runs this tile's P·V (other buffer)
     if constexpr (Pol::kFp8)
@@ -389,8 +446,8 @@ __global__ void __launch_bounds__(256, 1) k_dec(typename Pol::Params P, int G, f
     if (sl == 0) Pol::dec_head(P, r, hs, sh, am, al, S.fa[grp][sh], S.fb[grp][sh], S.fm[grp][sh]);
     bar_sync(bg, 128);
 #pragma unroll
-    for (int j = 0; j < 16; j++) {
-      const int d = 128 * wg + 8 * j + 2 * t;
+    for (int j = 0; j < K::NJ; j++) {
+      const int d = K::VW * wg + 8 * j + 2 * t;
 #pragma unroll
       for (int hf = 0; hf < 2; hf++) {
         const int h = g + 8 * hf;
@@ -404,24 +461,26 @@ __global__ void __launch_bounds__(256, 1) k_dec(typename Pol::Params P, int G, f
   if (sl == 0) w[16 * kV + sh] = am, w[16 * kV + 16 + sh] = al;
   if (tid == 0) reinterpret_cast<int*>(wrow)[2 * kSlab] = ce;
 #pragma unroll
-  for (int j = 0; j < 16; j++) {
-    const int d = 128 * wg + 8 * j + 2 * t;
+  for (int j = 0; j < K::NJ; j++) {
+    const int d = K::VW * wg + 8 * j + 2 * t;
     __stcg(reinterpret_cast<float2*>(w + g * kV + d), make_float2(ac[j][0], ac[j][1]));
     __stcg(reinterpret_cast<float2*>(w + (g + 8) * kV + d), make_float2(ac[j][2], ac[j][3]));
   }
 }
 
-// the fold's rest of one (row, head): grid (row · pair) · 32, 128 threads × 4 dims — from piece 0's state, fold_ml over
-// the stored chunks in order, fold_o of each dim in the same order, then the model's output. A programmatic dependent
-// of k_dec (launched with the attribute by the model).
+// the fold's rest of one (row, head): grid (row · pair) · heads_cta (32 | 16), 128 threads × 4 dims (threads past
+// kV / 4 idle) — from piece 0's state, fold_ml over the stored chunks in order, fold_o of each dim in the same order,
+// then the model's output. A programmatic dependent of k_dec (launched with the attribute by the model).
 template <class Pol>
 __global__ void __launch_bounds__(128) k_dec_fold(typename Pol::Params P, float* ws) {
   using namespace dec;
   using E = typename Pol::Exp;
-  constexpr int kMaxCh = max_chunks<Pol>();
+  constexpr int kMaxCh = max_chunks<Pol>(), HC = heads_cta<Pol>(), NG = groups<Pol>();
   pdl_launch();
   pdl_wait();
-  const int tid = threadIdx.x, h32 = blockIdx.x % 32, rp = blockIdx.x / 32, grp = h32 >> 4, h = h32 & 15;
+  const int tid = threadIdx.x, h32 = blockIdx.x % HC, rp = blockIdx.x / HC, grp = h32 >> 4, h = h32 & 15;
+  if constexpr (vdims<Pol>() < 512)
+    if (4 * tid >= vdims<Pol>()) return;
   const int npr = Pol::pairs(P), pr = rp % npr, r = rp / npr, nch = Pol::chunks(P);
   const float* wrow = ws + (size_t)rp * (nch + 1) * kSlot;
   const int ce = __ldcg(reinterpret_cast<const int*>(wrow) + 2 * kSlab);
@@ -451,7 +510,7 @@ __global__ void __launch_bounds__(128) k_dec_fold(typename Pol::Params P, float*
       v.x = fold_o(v.x, x[c].x, fd[c]), v.y = fold_o(v.y, x[c].y, fd[c]);
       v.z = fold_o(v.z, x[c].z, fd[c]), v.w = fold_o(v.w, x[c].w, fd[c]);
     }
-  Pol::fold_out(P, r, 2 * pr + grp, h, 4 * tid, v, fm_, fl_, tid == 0);
+  Pol::fold_out(P, r, NG * pr + grp, h, 4 * tid, v, fm_, fl_, tid == 0);
 }
 
 }  // namespace latent

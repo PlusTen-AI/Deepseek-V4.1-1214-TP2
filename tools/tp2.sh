@@ -77,8 +77,18 @@ head_ip=${hip%% *}
 ok tp2 "rails $HN $(python3 -c 'import json,sys; print(",".join(x["hca"] for x in json.loads(sys.argv[1])))' "$H") · $WN $(python3 -c 'import json,sys; print(",".join(x["hca"] for x in json.loads(sys.argv[1])))' "$W") · head $head_ip"
 ts=$(date +%Y%m%d-%H%M%S); RUN=$WORK/results/runs/tp2-$n-$ts
 C="$N_STEM-tp2-$n"
-common="--label project=$N_PROJECT --user 1000:1000 -e HOME=/tmp -e HF_HOME=/tmp/hf --gpus all --ipc=host --network host --device /dev/infiniband --cap-add IPC_LOCK --ulimit memlock=-1:-1 -v $WORK:/work -v $MODELS:/models:ro -w $SRC${TREE:+ -e ${N_ENV}_EXT_CACHE=/work/dev/$TREE/ext}"
+common="--label project=$N_PROJECT --user 1000:1000 -e HOME=/tmp -e HF_HOME=/tmp/hf --gpus all --ipc=host --network host --device /dev/infiniband --cap-add IPC_LOCK --ulimit memlock=-1:-1 -v $WORK:/work -w $SRC${TREE:+ -e ${N_ENV}_EXT_CACHE=/work/dev/$TREE/ext}"
 pass=""; for v in ${N_ENV}_PATCHES ${N_ENV}_SYNC NCCL_DEBUG CUDA_LAUNCH_BLOCKING; do [ -n "${!v:-}" ] && pass="$pass -e $v=${!v}"; done
+# the checkpoint at /models on both ranks — or, site.local.sh WEIGHTS_ON=head (the files on the head only, as the
+# server's cluster.weights_on "head"): rank 0 mounts it and serves its spans on its CX7 address, rank 1 reads its part
+# over the link (core/weights.cc XX_WEIGHTS_SERVE / _FROM) and mounts the worker's folder of that path only when it
+# exists there with files in it (e.g. the checkpoint's small files — config, index, tokenizer — as the server keeps them
+# for its paths.weights: the tests' tokenizer on rank 1), else nothing (no folder made on the worker)
+mA="-v $MODELS:/models:ro"; mB="$mA"; pA=""; pB=""
+if [ "${WEIGHTS_ON:-both}" = head ]; then
+  on B "test -n \"\$(ls -A $MODELS 2>/dev/null)\"" || mB=""
+  pA="-e ${N_ENV}_WEIGHTS_SERVE=$head_ip:${WEIGHTS_PORT:-29651}"; pB="-e ${N_ENV}_WEIGHTS_FROM=$head_ip:${WEIGHTS_PORT:-29651}"
+fi
 cmd="$(printf '%q ' "$@")"
 # XX_GPU_LOCK=1: A's and B's GPU locks (tools/agent.sh --gpu) are both taken BEFORE either rank starts (A first, then
 # B — one order everywhere), held by a sleep on each node for the whole run and released on exit. Starting rank 1 under
@@ -100,7 +110,7 @@ harg="--head-ip $head_ip"
 # stopped during the run: both ranks' containers removed (rank 1's is detached, rank 0's outlives its ssh)
 trap 'for x in A B; do on $x "docker rm -f $C" >/dev/null 2>&1; done; exit 130' INT TERM
 [ "$(penv TP2_HEAD_ENV)" = 1 ] && { harg=""; pass="$pass -e ${N_ENV}_HEAD_IP=$head_ip"; }
-on B "docker rm -f $C >/dev/null 2>&1; docker run -d --name $C $common $(envs "$W") $pass $N_IMAGE:dev $cmd --rank 1 $harg >/dev/null" \
+on B "docker rm -f $C >/dev/null 2>&1; docker run -d --name $C $common $mB $(envs "$W") $pass $pB $N_IMAGE:dev $cmd --rank 1 $harg >/dev/null" \
   || bad tp2 "rank 1 did not start"
 # rank 1 exiting non-zero (or its container gone) stops rank 0, which would otherwise wait in a collective for a peer
 # that is no longer there — holding the pair (checked every 5 s while rank 0 runs)
@@ -117,7 +127,7 @@ watch_r1() {
 }
 watch_r1 & wp=$!
 trap 'kill $wp 2>/dev/null; for x in A B; do on $x "docker rm -f $C" >/dev/null 2>&1; done; exit 130' INT TERM
-on A "set -o pipefail; mkdir -p $RUN; docker rm -f $C >/dev/null 2>&1; docker run --name $C $common $(envs "$H") $pass $N_IMAGE:dev $cmd --rank 0 $harg 2>&1 | tee $RUN/rank0.log"
+on A "set -o pipefail; mkdir -p $RUN; docker rm -f $C >/dev/null 2>&1; docker run --name $C $common $mA $(envs "$H") $pass $pA $N_IMAGE:dev $cmd --rank 0 $harg 2>&1 | tee $RUN/rank0.log"
 rc=$?
 kill $wp 2>/dev/null; wait $wp 2>/dev/null
 # the ranks' exit codes from their containers (rank 0's pipe status is tee's on a shell without pipefail)

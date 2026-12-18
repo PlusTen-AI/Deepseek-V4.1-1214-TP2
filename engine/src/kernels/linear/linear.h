@@ -80,7 +80,9 @@ Lin lin_make(int fmt, int n, int k, const uint8_t* w, const uint8_t* s, int spli
 // Tests: the P013 copy unpacked on the device to bf16 [n, k] row-major (same unpacking as the decode kernel).
 void lin_pack12_unpack(const Lin& L, bf16* out, cudaStream_t s);
 // NVFP4 copy of a bf16 [n, k] matrix (quantized here; k % 256 == 0), for draft-only weights: decode kernel only (M ≤ 64).
-Lin lin_make_nvfp4(int n, int k, const bf16* w);
+// split: the K splits (summed in fixed order in a cluster, as lin_make's) — 1 (default: as before), 0 = from the shape
+// (lin_make's rule: a matrix of fewer than 32 64-row blocks gets more CTAs), or a count that divides k / 256.
+Lin lin_make_nvfp4(int n, int k, const bf16* w, int split = 1);
 // The same Lin from NVFP4 already quantized (modelopt's stored form: codes [n][k / 2], element 2j the low nibble of
 // byte j; e4m3 scales [n][k / 16]; global scale g — w = e2m1 · e4m3 · g); host pointers. Decode kernel only (M ≤ 64).
 Lin lin_load_nvfp4(int n, int k, const uint8_t* codes, const uint8_t* scales, float g);

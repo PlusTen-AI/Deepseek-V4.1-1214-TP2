@@ -29,6 +29,10 @@ Scenes:
   forced   thinking budget, loop guard and tool_choice forcing: </think> at the budget (plain and draft rounds; the
            engine's spec_last), the call's tokens after it; a thinking loop (a 5-token pattern, one token) is closed
            at its 256th token in plain, draft and draft + copy rounds, the same reply
+  forcedopen  tool_choice forcing for a protocol whose reply opens its own thinking blocks (Scheduler.think_open:
+           Inkling, Mistral 5): a reply that answers without a block starts with the call's opening — its first token
+           replaced, the rest injected (two-token opening) or nothing more (one token), plain and draft rounds (the
+           engine's spec_last / step(INJECT)); the same requests without forcing are the model's own replies
   grammar  P808 tool_grammar (a stand-in matcher): tool_choice forcing with the call's grammar — thinking off (the
            forced opening ends the prompt) and on (after </think>), plain and draft rounds: the reply is exactly the
            grammar's call, each constrained token drawn under its mask (spec_mask right before the draw; a round one
@@ -65,6 +69,8 @@ Scenes:
            and draft rounds
   reclaim  memory below the floor: the engine's mem_reclaim is called (once when the watch turns low, again while a
            request waits) and the waiting request is placed when it brings the memory back (no 503); a [mem] line
+  idlerecl server.memory_idle_reclaim_s: after an idle spell the engine's mem_reclaim once ([mem] reclaim · idle),
+           not while a reply runs, again after the next one; 0 (default): never above the floor; no call: nothing
   hard     server.memory_hard_floor_gib: below the floor but above the hard floor a new request waits (as before); below
            the hard floor the waiting one and new ones end at once with 503 (no memory_wait_seconds; the HTTP front's
            503 names the hard floor), the running reply goes on; [mem] lines both ways, /health's hard_floor_gib,
@@ -144,6 +150,7 @@ from kvguard import KvGuard  # noqa: E402
 from scheduler import MIN_PIECE, Req, Scheduler  # noqa: E402
 
 EOS, THINK_END, MSG = 2, 3, 7  # ids < fake_engine.SPECIAL: never drawn by the model's hash
+THINK = 4                      # a thinking block's opener (Scheduler.think_open — forcedopen scene)
 CALL = [5, 6]                  # a tool call's opening tokens (tool_choice forcing)
 CALL_END = 9                   # a tool call's end token (P808 scene)
 WAIT_S = 20.0
@@ -192,7 +199,7 @@ class Run:
     def __init__(self, slots=2, ctx=8192, chunk=256, block=0, copy=False, pool_gib=1.0, checkpoints=16, every=1024,
                  reserve=512, floor=4.0, decode_chunk=0, eng=None, mirror=None, world=2, poll_s=0.05, wait_s=30.0,
                  align=1, big=0, copy_shared=False, pack=False, inside=False, mtp=False, gather=0, gather_idle=0,
-                 drounds=1, pred=0, hard=0.0):
+                 drounds=1, pred=0, hard=0.0, think_open=None, think_other=(), idle=0.0):
         self.eng = eng or FakeEngine("rank0", mtp=mtp)
         if self.eng.cfg is None:
             logit = max(slots * (block + 1), 64 if copy else 0)
@@ -202,14 +209,14 @@ class Run:
         if block:
             m.draft_init("fake", {})
         m.kv_pool_init(1.0, float(pool_gib), True)
-        self.kv = KvGuard(self.eng, ctx, reserve, floor, world, wait_s=wait_s, hard_gib=hard)
+        self.kv = KvGuard(self.eng, ctx, reserve, floor, world, wait_s=wait_s, hard_gib=hard, idle_s=idle)
         self.kv.poll_s = poll_s
         self.s = Scheduler(m, [EOS], slots, ctx, chunk, think_end=THINK_END, loop_guard=True, block=block, kv=self.kv,
                            checkpoints=checkpoints, checkpoint_every=every, copy=copy, copy_rows=64, copy_match=8,
                            decode_chunk=decode_chunk, msg_start=(MSG,), ckpt_align=align, chunk_big=big,
                            copy_shared=self.eng.cfg["logit_rows"] if copy_shared else 0, pack=pack,
                            ck_inside=inside, gather_ms=gather, gather_idle_ms=gather_idle, decode_rounds=drounds,
-                           prediction=pred)
+                           prediction=pred, think_open=think_open, think_other=think_other)
         self.t = threading.Thread(target=self.s.run, daemon=True, name="sched")
         self.t.start()
 
@@ -440,6 +447,29 @@ class FakeGM:
             else:
                 return False
         return True
+
+
+def scene_forcedopen():
+    """tool_choice forcing with think_open (a reply opens its own thinking blocks): an answer without a block starts
+    with the forced opening"""
+    for block in (0, 4):
+        R = Run(block=block, think_open=THINK, think_other=(CALL[0],))
+        a = R.ask(chat(300, 21), 30, thinking=True).wait()
+        b = R.ask(chat(300, 21), 30, thinking=True, force=list(CALL)).wait()
+        c = R.ask(chat(300, 22), 30, thinking=True, force=CALL[:1]).wait()
+        d = R.ask(chat(300, 22), 30, thinking=True).wait()
+        check(a.out[0] not in (THINK, *CALL) and d.out[0] not in (THINK, *CALL),
+              f"block {block}: unforced replies {a.out[:4]} / {d.out[:4]}")
+        check(b.out[:2] == CALL and len(b.out) == 30 and not b.r.thinking and b.r.force is None,
+              f"block {block}: two-token opening → {b.out[:6]}")
+        check(c.out[0] == CALL[0] and c.out[1] != CALL[1] and len(c.out) == 30 and c.r.force is None,
+              f"block {block}: one-token opening → {c.out[:6]}")
+        if block:
+            check(R.calls("spec_last"), "draft rounds: no spec_last after the replaced first token")
+            check(any(x[0] == iface.INJECT for x in R.calls("step")), "draft rounds: no step(INJECT)")
+        else:
+            check(any(x[0] == iface.INJECT for x in R.calls("fill")), "plain: no fill(INJECT)")
+        R.stop()
 
 
 def scene_grammar():
@@ -1298,6 +1328,51 @@ def scene_mem503():
         R.stop()
 
 
+def scene_idlerecl():
+    """server.memory_idle_reclaim_s: after an idle spell the engine's mem_reclaim once (a [mem] reclaim · idle line), not
+    while a request runs, again after the next request's idle spell; 0 (the default) never above the floor; an engine
+    without the call: nothing"""
+    R = Run(slots=1, idle=0.4)
+    t0 = time.time()
+    while not R.calls("mem_reclaim") and time.time() - t0 < 3.0:  # (the idle spell from the start)
+        time.sleep(0.02)
+    n0 = len(R.calls("mem_reclaim"))
+    check(n0 == 1, f"idle after the start: mem_reclaim ×{n0} (want 1)")
+    R.eng.reclaim = 0.5
+    R.eng.delay = 0.002  # (a reply that runs longer than the idle spell)
+    c = R.ask(chat(300, 61), 400)
+    t1 = time.time()
+    while not c.out and time.time() - t1 < WAIT_S:
+        time.sleep(0.005)
+    time.sleep(0.6)
+    n1 = len(R.calls("mem_reclaim"))
+    check(c.fin is None and n1 == n0, f"while a reply runs: mem_reclaim ×{n1 - n0} (want 0)")
+    c.wait()
+    R.eng.delay = 0.0
+    time.sleep(0.2)
+    check(len(R.calls("mem_reclaim")) == n0, "a reclaim before the idle spell passed")
+    time.sleep(0.6)
+    n2 = len(R.calls("mem_reclaim"))
+    check(n2 == n0 + 1 and R.kv.idle_reclaims == 2, f"after the reply + idle: mem_reclaim ×{n2 - n0} (want 1), "
+                                                     f"idle reclaims {R.kv.idle_reclaims}")
+    time.sleep(0.6)
+    check(len(R.calls("mem_reclaim")) == n2, "a second reclaim in the same idle spell")
+    check(any("[mem] reclaim · idle 0.4 s · freed rank0 +0.50 · rank1 +0.50 GiB" in x and "above the floor" in x
+              for x in LINES), "no [mem] reclaim · idle line with the GiB freed per rank")
+    R.stop()
+    R = Run(slots=1)  # (the default 0: never above the floor)
+    time.sleep(0.5)
+    c = R.ask(chat(200, 62), 20)
+    c.wait()
+    time.sleep(0.5)
+    check(not R.calls("mem_reclaim") and R.kv.idle_reclaims == 0, f"idle 0: mem_reclaim ×{len(R.calls('mem_reclaim'))}")
+    R.stop()
+    R = Run(slots=1, idle=0.2, eng=_NoReclaim("rank0"))  # (a binding without the call)
+    time.sleep(0.6)
+    check(R.kv.reclaims == 0 and R.kv.idle_reclaims == 0 and not R.kv.low, f"no mem_reclaim: reclaims {R.kv.reclaims}")
+    R.stop()
+
+
 class _NoReclaim(FakeEngine):
     """a binding without the optional mem_reclaim"""
 
@@ -2057,9 +2132,9 @@ def scene_engines():
 
 
 SCENES = {"align": scene_align, "big": scene_big, "same": scene_same, "pack": scene_pack, "packrows": scene_packrows, "gather": scene_gather, "inside": scene_inside, "b1": scene_b1, "b2": scene_b2, "e2": scene_e2, "place": scene_place,
-          "forced": scene_forced, "grammar": scene_grammar, "drain": scene_drain, "world3": lambda: scene_world(3),
+          "forced": scene_forced, "forcedopen": scene_forcedopen, "grammar": scene_grammar, "drain": scene_drain, "world3": lambda: scene_world(3),
           "world4": lambda: scene_world(4), "ckdraft": scene_ckdraft, "media": scene_media, "mfree": scene_mfree,
-          "pred": scene_pred, "sse": scene_sse, "lp": scene_lp, "reclaim": scene_reclaim, "hard": scene_hard, "mem503": scene_mem503, "norecl": scene_noreclaim, "ckroom": scene_ckroom,
+          "pred": scene_pred, "sse": scene_sse, "lp": scene_lp, "reclaim": scene_reclaim, "idlerecl": scene_idlerecl, "hard": scene_hard, "mem503": scene_mem503, "norecl": scene_noreclaim, "ckroom": scene_ckroom,
           "stagger4": scene_stagger4, "sharedprefix": scene_sharedprefix, "pool8": scene_pool8,
           "drounds": scene_drounds, "idlefloor": scene_idlefloor, "engines": scene_engines, "more": scene_more}
 XFAIL = {}  # scene → the known bug it shows (one line)

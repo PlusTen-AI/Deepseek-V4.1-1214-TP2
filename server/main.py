@@ -37,6 +37,7 @@ import model  # noqa: E402  (MODEL: the model's hooks, docs/iface.md §2)
 import names  # noqa: E402
 import settings  # noqa: E402
 import stall  # noqa: E402
+import calltrace  # noqa: E402
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--rank", type=int, required=True)
@@ -137,7 +138,8 @@ MEM_FIELD = getattr(model, "MEM_FIELD", "MemAvailable")
 # run, kept), and DIP_GIB, a dip any rank may take for a moment (the rank 0 side's per-request work, the page cache's
 # churn — not measured: the boss's figure, 12-18)
 HARD = float(sv["memory_hard_floor_gib"])
-RANK0_GIB, DIP_GIB = 0.2, 0.5
+# (MODEL, optional: server/model.py RANK0_GIB — the model's measured rank 0 growth after start; default DeepSeek-V4.1's)
+RANK0_GIB, DIP_GIB = float(getattr(model, "RANK0_GIB", 0.2)), 0.5
 if HARD < 0 or (HARD > 0 and HARD >= float(sv["memory_floor_gib"])):
     qlog.fail("serve", f"server.memory_hard_floor_gib {HARD:g}: 0 (none) or below server.memory_floor_gib "
                        f"{sv['memory_floor_gib']:g}")
@@ -291,7 +293,9 @@ if a.rank > 0:
     init_engine(eng, a.rank)
     # (model.INIT_CALLS, draft_init, then kv_pool_init come from rank 0 as its first calls)
     W = stall.start(eng, a.rank, sv["stall_s"])  # server.stall_s: a call without progress logged (0: off)
-    n = link.replay((W.track if W else (lambda x: x))(model.wrap(eng, a.rank, S) if WRAP else eng), calls)
+    n = link.replay((W.track if W else (lambda x: x))(calltrace.wrap(model.wrap(eng, a.rank, S) if WRAP else eng,
+                                                                     sv["call_trace"], f"{LOG}/calls{a.rank}.log")),
+                    calls)
     close_engine(eng, "serve")
     qlog.ok("serve", f"rank {a.rank} stopped · {n:,} engine calls")
     sys.stdout.flush()
@@ -357,8 +361,11 @@ eng = load_engine(0)
 facts = init_engine(eng, 0)
 chat = Chat(a.model, bool(sv["plain_specials"]))
 chat.media_tokens = MEDIA_TOKENS
+if hasattr(chat, "settings"):  # MODEL (optional): a Chat that reads settings of its own (e.g. serve.model.toml [sampling])
+    chat.settings(S)
 W = stall.start(eng, 0, sv["stall_s"], sv["port"])  # server.stall_s: a call without progress logged (0: off)
-m = link.Mirror((W.track if W else (lambda x: x))(model.wrap(eng, 0, S) if WRAP else eng), socks)
+m = link.Mirror((W.track if W else (lambda x: x))(calltrace.wrap(model.wrap(eng, 0, S) if WRAP else eng,
+                                                                 sv["call_trace"], f"{LOG}/calls0.log")), socks)
 for f in model.INIT_CALLS:  # MODEL: extra engine calls after init (both ranks)
     t0 = time.time()
     getattr(m, f)()
@@ -380,7 +387,7 @@ if sv["checkpoint_inside"] and not hasattr(eng, "fill_ckpt"):
 if KV_POOL:  # (the binding's kv_pool_init(reserve_gib, max_gib, warm); positional: the link forwards no keywords)
     m.kv_pool_init(float(sv["memory_free_gib"]), float(sv["kv_pool_gib"]), True)
 kv = KvGuard(eng, sv["context"], sv["output_reserve"], float(sv["memory_floor_gib"]), WORLD, MEM_FIELD,
-             float(sv["memory_wait_seconds"]), str(sv["pool_full"]), HARD)
+             float(sv["memory_wait_seconds"]), str(sv["pool_full"]), HARD, float(sv["memory_idle_reclaim_s"]))
 sched = Scheduler(m, chat.eos, sv["slots"], sv["context"], sv["chunk"], think_end=chat.think_end,
                   loop_guard=S["thinking"]["loop_guard"], block=BLOCK, kv=kv,
                   checkpoints=sv["checkpoints"], checkpoint_every=sv["checkpoint_every"],

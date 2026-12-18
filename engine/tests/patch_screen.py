@@ -21,7 +21,7 @@ tokenized, each slot its own stretch:
   W5    one prefill chunk at LONG, the slot's state restored (P146 ckpt_restore) before each
   W6.1  a draft round of 1 sequence at --ctx (spec_round: verify, accept, commit, the next round's drafts) — before it,
         not timed: the slot restored to --ctx (P146), its first token + drafts (step LAST + spec_begin) and one round;
-        serving sampling (generation_config.json), a seed a slot; the value: ms a token emitted. Needs a drafter
+        serving sampling (the server's defaults, ext.chat), a seed a slot; the value: ms a token emitted. Needs a drafter
   W6.4  the same for 4 sequences (the round after the untimed one drafts as rounds of 4 do)
   W4 – W6 need P146 checkpoints (ckpt_on): off, their patches are listed as not exercised.
 Rides — a patch is measured only on the workloads it rides, from its name and description head:
@@ -253,8 +253,8 @@ def main(argv=None):
         E.ckpt_init(6)  # 0–3: slots 0–3 (shared to 10–13), then 10–13's own · 4: slot 5 at LONG · 5: slot 9's own
 
     # the text: this tree's docs and sources, tokenized (added tokens dropped), a stretch per slot
-    from tokenizers import Tokenizer
-    tok = Tokenizer.from_file(os.path.join(a.model, "tokenizer.json"))
+    ch = ext.chat(a.model)  # the server's tokenizer and serving sampling (MODEL: the model's own Chat when it has one)
+    tok = ch.tok
     files = sorted(os.path.join(dp_, f) for d in ("docs", "server", "engine/tests", "tools")
                    for dp_, _, fs in os.walk(os.path.join(ROOT, d)) for f in fs if f.endswith((".md", ".py")))
     text = "\n\n".join(open(f, encoding="utf-8", errors="replace").read() for f in files)
@@ -298,10 +298,7 @@ def main(argv=None):
     E.sync()
     t_fill = time.time() - t0
 
-    gc = {}
-    if any(w in act for w in ROUNDW):
-        with open(os.path.join(a.model, "generation_config.json")) as f:
-            gc = json.load(f)
+    gc = ch.defaults if any(w in act for w in ROUNDW) else {}
     T, TK, TP = float(gc.get("temperature", 1.0)), int(gc.get("top_k", -1) or 0), float(gc.get("top_p", 1.0))
     TK = max(0, TK)
     V1, V4 = seq[0][CTX:CTX + N1], [seq[b][CTX:CTX + N4] for b in range(4)]

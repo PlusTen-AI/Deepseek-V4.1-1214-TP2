@@ -2,6 +2,10 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.0.4 — 2026-12-19
+- common: the Mistral 5 Nano build's common changes: tool_choice forcing for replies that open their own thinking block, idle memory reclaim and checkpoint_inside settings (off), bench_lite --std, new library shapes and kernels (unused here); output unchanged
+- image `dsv41-plus:1314c9ee` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.0.3 — 2026-12-18
 - weights: the pack is read by `model.safetensors.index.json` as HF loaders do — a sidecar shard the index points keys to
   replaces them (was: the layer file's copy kept); without an index a tensor in two files stops the start; the tables

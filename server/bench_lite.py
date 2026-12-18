@@ -17,9 +17,15 @@ sent (server defaults), seed 1 (1..n at once), answers run to their natural end 
                           no thinking), a fixed C++ prompt, greedy (temperature 0), up to --complete-tokens tokens,
                           1 … 4 at once (--streams); per stream = (completion tokens − 1) / time after its first piece
                           (completion tokens from the usage chunk)
+  prefill               — cold prompts by length (--prefill, e.g. 16384x3,32768,65536,131072: xN = that length N
+                          times, min / median / max), max_tokens 1 → prompt tokens / time to first token; no next turn
   agent                 — the bench's One agent order (bench §5): a cold --read prompt written to its natural end
                           (read = prompt tokens / time to first token, solo decode tok/s at that context), then right
                           after the answer the next turn (same conversation + ≈7K new tokens, max_tokens 1)
+--std = the standard run (boss 12-18), about 5 min: decode by task with thinking at max — code, prose, structured
+(JSON), 1 and 4 at once, an 8K context, each reply measured up to 2048 tokens — and prefill at 16K (3 times) / 32K /
+64K / 128K (--std sets --ctx 8192 --only items,prefill --item-ids coding,prose,json --streams 1,4 --effort max
+--cap 2048 --prefill 16384x3,32768,65536,131072; --items is still needed).
 A server with an API key (server.api_key): the key is read from <XX>_SERVER_API_KEY (or --key-env's variable, else
 serve.local.toml) and sent as the Authorization header — never printed.
 The document is the model's README + chat template repeated (text the model can talk about), with a nonce up front
@@ -40,7 +46,10 @@ ap.add_argument("--ctx", type=int, default=8192, help="approx. prompt tokens for
 ap.add_argument("--streams", default="1,2,3,4", help="decode: streams at once, one case each (comma list)")
 ap.add_argument("--read", type=int, default=131072, help="approx. prompt tokens for the read / next-turn cases")
 ap.add_argument("--cap", type=int, default=8192)
-ap.add_argument("--only", default="decode,read", help="decode, read, agent, together, items, complete (comma list)")
+ap.add_argument("--only", default="decode,read", help="decode, read, prefill, agent, together, items, complete (comma list)")
+ap.add_argument("--prefill", default="16384x3,32768,65536,131072",
+                help="prefill: cold prompt lengths, comma list, xN = repeat that length N times (min / median / max)")
+ap.add_argument("--std", action="store_true", help="the standard run (see the top of this file)")
 ap.add_argument("--complete-tokens", type=int, default=512, help="complete: tokens a reply")
 ap.add_argument("--items", default="", help="items: the bench's decode-items.json (llm bench data/) — its tasks by id")
 ap.add_argument("--item-ids", default="coding,prose", help="items: which tasks (comma list)")
@@ -50,6 +59,9 @@ ap.add_argument("--window", type=float, default=90.0, help="together: seconds fr
 ap.add_argument("--key-env", default="", help="the environment variable holding the server's API key (default: "
                                               "<XX>_SERVER_API_KEY, else serve.local.toml server.api_key)")
 a = ap.parse_args()
+if a.std:  # the standard run (boss 12-18): decode by task at thinking max, prefill by length
+    a.ctx, a.only, a.item_ids, a.streams, a.effort, a.cap = 8192, "items,prefill", "coding,prose,json", "1,4", "max", 2048
+    a.prefill = "16384x3,32768,65536,131072"
 BASE = a.url
 
 
@@ -214,6 +226,22 @@ if "read" in a.only:
     c = (u.get("prompt_tokens_details") or {}).get("cached_tokens", 0)
     say("next turn", f"input {u['prompt_tokens']:,} · reused {c:,} ({100 * c / u['prompt_tokens']:.0f}%) · new tokens "
                      f"{u['prompt_tokens'] - c:,} · first token {o2['first'] - o2['t0']:.2f} s")
+if "prefill" in a.only:
+    for item in [x for x in a.prefill.split(",") if x]:
+        ln, _, reps = item.partition("x")
+        rates, secs, pt = [], [], 0
+        for _ in range(int(reps or 1)):
+            out, d, _ = run(1, int(ln), 1)  # a new nonce each call: every prompt is cold
+            o = out[0]
+            pt = o["usage"]["prompt_tokens"]
+            secs.append(o["first"] - o["t0"])
+            rates.append(pt / secs[-1])
+        if len(rates) == 1:
+            say(f"prefill {int(ln) // 1024}K", f"input {pt:,} · first token {secs[0]:.2f} s → {rates[0]:,.0f} tok/s")
+        else:
+            r = sorted(rates)
+            say(f"prefill {int(ln) // 1024}K ×{len(r)}", f"input {pt:,} · tok/s min {r[0]:,.0f} · median "
+                f"{r[len(r) // 2]:,.0f} · max {r[-1]:,.0f} · spread {100 * (r[-1] - r[0]) / r[len(r) // 2]:.1f}%")
 if "agent" in a.only:
     out, d, msgs = run(1, a.read, a.cap)
     o = out[0]

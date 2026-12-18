@@ -58,6 +58,7 @@ struct Args {
   int ringb;  // bytes of the ring / whole-range area (≥ the partial tile)
   int pfn;    // k32 blocks a warp prefetched into L2 after the wait
   float lim;
+  float rc, rci;  // kEpiRelu2: c, fl(1/c)
   int* cnt;   // gluq_dec: GluQ group tickets [H][cntld] (zero between calls)
   int cntld;
 };
@@ -290,6 +291,7 @@ __global__ void __launch_bounds__(128) k_dec(Args a) {
     } else {
       float o = v;
       if (P_.epi == kEpiAdd) o = __fadd_rn(bf16r(v), __bfloat162float(P_.e[(size_t)tok * P_.lde + r]));
+      else if (P_.epi == kEpiRelu2) o = relu2c(bf16r(v), a.rc, a.rci);
       reinterpret_cast<bf16*>(P_.y)[(size_t)tok * P_.ldy + r] = __float2bfloat16_rn(o);
     }
   }

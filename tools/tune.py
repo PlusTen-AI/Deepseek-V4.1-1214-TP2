@@ -10,8 +10,10 @@ pick merge.
 PLUS_TUNE_CALL(name, lib, fmt, "parts", k, epi, "kinds", w12, split) — lib lin | gemm · fmt bf16 | mxfp8 (lin), fp8b |
 a8 | e8 (gemm; e8: one weight, the e8b kernel — dec ≤ 128 rows, pf above) · parts the weights' rows "n" or "n1+n2…"
 (lin: two = a P114 pair with fp32 out, more = P671 / P670 parts; gemm: weights on one activation) · epi bf16 | f32 |
-gluq (a glu weight) · kinds "dec pf" · w12 (lin, bf16): none,
-dec (12-bit copy for M ≤ 64, the bf16 one above: P770), only (kPack12Only), both (kPack12Both) · split 0 = the shape's."""
+gluq (a glu weight) | relu2 (kEpiRelu2) · kinds "dec pf" · w12 (lin, bf16): none,
+dec (12-bit copy for M ≤ 64, the bf16 one above: P770), only (kPack12Only), both (kPack12Both) · split 0 = the shape's.
+PLUS_TUNE_GEMM(mx_bc, relu2_c) (optional, once) — the model's gemm_model() arithmetic the gemm calls run with: mxfp8_a8
+activations by ActMxBc (1) or ActMx (0), kEpiRelu2's clamp c (0: none) — Mistral 5's kernels/gemm/gemm.cu."""
 import argparse
 import os
 import re
@@ -26,7 +28,7 @@ import ext  # noqa: E402
 TABLE = os.path.join(ROOT, "engine", "src", "model", "tune_table.h")
 MARK = "// rows — tools/tune.py"
 LIN_DEC, LIN_PF, GEMM_DEC, GEMM_PF, GEMM_E8 = range(5)
-EPI = {"bf16": 0, "f32": 1, "gluq": 4}
+EPI = {"bf16": 0, "f32": 1, "gluq": 4, "relu2": 9}
 GFMT = {"fp8b": 2, "a8": 3, "e8": 4}
 GCAND = {(2, False): [0, 3, 9, 10, 12], (2, True): [2, 8], (3, False): [0, 1, 3, 5], (3, True): [0, 1, 3, 5]}
 E8RULE = {"P1000": 10, "P1007": 40, "P1001": 50}  # gemm_path's e8b kernel → its pick (mid / seq: their own tile inside)
@@ -82,6 +84,10 @@ LM = ext.load("tune", ["src/kernels/linear/linear.cu", "src/core/weights.cc", "s
 GM = None
 if any(c["lib"] == "gemm" for c in calls):
     GM = ext.load("gemmlib", ["tests/bind/gemmlib_inst.cu", "src/core/weights.cc"], log="/tmp/build-gemmlib.log")
+    gm = re.search(r"^PLUS_TUNE_GEMM\((.*)\)\s*$", src, re.M)
+    if gm:
+        mx_bc, relu2_c = [x.strip() for x in gm.group(1).split(",")]
+        GM.set_mx(mx_bc not in ("0", "false"), float(relu2_c))
 
 
 class Lin:

@@ -34,6 +34,8 @@
 //   kCount     true: the final merge writes the row's token count
 //   kList      optional (default 512): entries of a candidate list — a power of two 512 … 2048 (list_len)
 //   kPage      optional (default 64): pools a page, the ranks' interleave unit — a power of two ≥ 64 (page_len)
+//   kHeads     optional (default 32): the query heads of score.cuh's e4m3 score kernels (32: two 16-head halves; ≤ 8:
+//              one n8 tile, heads past kHeads zero — Mistral 5's 4) — q8 rows [kHeads][128], head weights [kHeads]
 //   kRatio     optional (default 1): positions an entry of a pooled cache (DeepSeek-V4.1's compressed rows: 2 or 1) —
 //              with kPool 1 and kOwnTail false the rule counts entries: a row at position p has U = (p + 1) / kRatio,
 //              its dense list (kDense, U ≤ kTop) is every entry 0 … U − 1, its final list has no tail (ratio_of)
@@ -83,6 +85,18 @@ template <class R>
 struct PageOf<R, std::void_t<decltype(R::kPage)>> {
   static constexpr int v = R::kPage;
 };
+template <class R, class = void>
+struct HeadsOf {
+  static constexpr int v = 32;
+};
+template <class R>
+struct HeadsOf<R, std::void_t<decltype(R::kHeads)>> {
+  static constexpr int v = R::kHeads;
+};
+template <class R>
+__host__ __device__ constexpr int heads_of() {
+  return HeadsOf<R>::v;
+}
 template <class R, class = void>
 struct RatioOf {
   static constexpr int v = 1;

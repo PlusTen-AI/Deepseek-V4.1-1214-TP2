@@ -60,6 +60,7 @@ struct Args {
   const float* xs;  // activation scales, 4 bytes a token a 128-k group (fp8b fp32, mxfp8_a8 4 × ue8m0): [M][ldxs]
   int ldxs;
   float lim;
+  float rc, rci;  // kEpiRelu2: c, fl(1/c)
 };
 
 // the epilogue of a CTA's tile (both prefill kernels): acc of warp (wrow, wcol) → E[token][row] fp32 in shared
@@ -134,6 +135,10 @@ __device__ __forceinline__ void pf_store(const Args& a, const Part& P_, const fl
       } else {
 #pragma unroll
         for (int i = 0; i < 8; i++) v[i] = E[m * C::ES + j8 + i];
+        if (P_.epi == kEpiRelu2) {
+#pragma unroll
+          for (int i = 0; i < 8; i++) v[i] = relu2c(bf16r(v[i]), a.rc, a.rci);
+        }
       }
       if (P_.epi == kEpiF32) {
         float4* yp = reinterpret_cast<float4*>(reinterpret_cast<float*>(P_.y) + (size_t)tok * P_.ldy + f);

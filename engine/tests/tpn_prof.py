@@ -128,9 +128,8 @@ def _dfl_check(E, M):
     """greedy draft rounds == plain greedy decoding (32 tokens after doc_long) with the second drafter forced and with
     the first forced (the binding's dfl_force: 1 / 0; a reply's first drafts are always the first drafter's), then 12
     sampled rounds of every slot in each mode — they must run; the accepted share and the tokens by slot are printed
-    (the serving sampling: generation_config.json, as the server's defaults)"""
+    (the serving sampling: the server's defaults, ext.chat)"""
     import iface  # noqa: E402  (server/)
-    from chat import Chat  # noqa: E402  (server/)
     say = (lambda x: print(x, flush=True)) if rank == 0 else (lambda x: None)
     if not hasattr(E, "dfl_force") or "pick_rounds_mtp" not in E.spec_stats(False):
         raise SystemExit(f"[dfl-check] no second drafter loaded (the binding's dfl_force; switched on by "
@@ -140,7 +139,7 @@ def _dfl_check(E, M):
     import settings  # noqa: E402  (server/: step_prof's --chunk default, serve.toml server.chunk)
     CH = int(argv[argv.index("--chunk") + 1]) if "--chunk" in argv else settings.defaults(ROOT)[0]["server"]["chunk"]
     S = max(int(x) for x in argv[argv.index("--seqs") + 1].split(",")) if "--seqs" in argv else 1
-    d = Chat(model).defaults
+    d = ext.chat(model).defaults
     temp, tp = float(d.get("temperature", 1.0)), float(d.get("top_p", 1.0))
     tk = max(0, int(d.get("top_k", -1) or 0))
 

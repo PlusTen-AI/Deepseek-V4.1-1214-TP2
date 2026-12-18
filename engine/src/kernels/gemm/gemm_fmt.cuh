@@ -30,6 +30,14 @@ __device__ __forceinline__ float swiglu(float hg, float hu, float lim) {
   const float sl = bf16r(__fdiv_rn(g, __fadd_rn(1.f, expf(-g))));
   return bf16r(__fmul_rn(sl, __fadd_rn(u, 0.f)));
 }
+// Clamped squared ReLU (kEpiRelu2; Mistral's fork mistral_large5/nvidia/mlp.py:32-35, its Triton kernel) on the bf16
+// GEMM output h: c · tanh(h · ci) (ci = fl(1/c); tanhf = libdevice __nv_tanhf, Triton's tldevice.tanh), max(0, ·)
+// with NaN kept (PropagateNan.ALL), squared; the caller rounds to bf16
+__device__ __forceinline__ float relu2c(float h, float c, float ci) {
+  const float cl = __fmul_rn(c, tanhf(__fmul_rn(h, ci)));
+  const float r = cl != cl ? cl : fmaxf(cl, 0.f);
+  return __fmul_rn(r, r);
+}
 
 // FP8 block 128 × 128 with fp32 scales (any value): per 128-k group the unit-scale MMA chain into a stage accumulator
 // from 0, then acc = fma(stage, sw · sa, acc) (b12x block_fp8)
@@ -127,6 +135,11 @@ struct fmt_mxfp8_a8 {
   }
   __device__ static float pscale(float, float) { return 1.f; }
   __device__ static void promote(float& acc, float st, float) { acc += st; }
+};
+// mxfp8_a8 with the activation by ActMxBc (gemm_model().mx_bc: Mistral 5) — where the kernel quantizes (dec WHOLE, the
+// kEpiGluQ store); everything else fmt_mxfp8_a8's (built with PLUS_GEMM_MXBC)
+struct fmt_mxfp8_bc : fmt_mxfp8_a8 {
+  using Act = ActMxBc;
 };
 
 // MXFP4 weights × FP8 activations (W4A8; gemm.h kGemmMx4A8): fp8b's skeleton — the activation per token per 128-k group

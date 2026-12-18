@@ -274,8 +274,10 @@ class Req:
         self.runs = [0] * (LOOP_PERIOD + 1)
         # tool_choice required / named: force = the tokens to put right after </think> (thinking on),
         # prefix_out = the same tokens already appended to the prompt, emitted first (thinking off), stop_tok = end
-        # the reply after this token (named, or parallel_tool_calls false)
+        # the reply after this token (named, or parallel_tool_calls false); force_sub (Scheduler.think_open set): the
+        # reply's answer began outside a thinking block — its first token was replaced by force[0] (_think)
         self.force, self.prefix_out, self.stop_tok, self.inj = None, None, None, None
+        self.force_sub = False
         # P808: the call's grammar matcher (grammar.Matcher: mask() → bytes, accept(tokens) → bool, done) — active once
         # the forced opening is placed (force None); gm_pend: a mask was sent and no draw has used it yet; gm_arm
         # (tool_choice auto, grammar.Arm: trig, new()): no matcher until the model draws trig, then gm = a new one
@@ -294,6 +296,11 @@ class Req:
         # fill was marked: only that piece reads it); else ≤ pf
         self.more_to = 0
         self.ck_plan = []  # P146: planned checkpoint points of this read (last message start, CKPT_TAIL before the end)
+        # P146: the prompt-end checkpoint this many rows before len − 1 (0: at len − 1) — the prompt's last tokens a next
+        # turn renders otherwise (MODEL: chat Rendered.tail, e.g. a thinking-off form a next turn does not repeat; with
+        # tool_choice forced tokens after it, those too): a next turn then restores right before them, not at an earlier
+        # point (_ck_at restores below the common prefix); the last step reads ck_back + 1 rows
+        self.ck_back = 0
         # prompt log-probabilities (the module docstring): lp = the top tokens a row (None: not asked), lp_gen: the
         # reply's first token's too, lp_out = [lp, rank, ids, lps] of the prompt's rows in order (engine prompt_lp)
         self.lp, self.lp_gen, self.lp_out = None, False, None
@@ -464,6 +471,9 @@ class Scheduler:
         # engine's logit rows (each request's copy ≤ them / the round's requests − 1 tokens); 0 = rounds of one only
         self.copy_lr = int(copy_shared) if self.copy else 0
         self.slots = [Slot(i) for i in range(slots)]
+        if self.copy:  # every slot's copy index now (its 4 MiB table): taken at start, not by the slot's first request
+            for s in self.slots:
+                self.copy.index(s)
         # P146 prefix_ckpt: the pool's buffers (server.checkpoints, all slots; 0 = none: a prompt leaving the history
         # part-way reads from 0), the prefill tokens between two chunk-end ones (checkpoint_every), the tokens that open
         # a message (the last message's start is a planned point); free buffers, buffer → its slot, its last use (LRU)
@@ -942,8 +952,8 @@ class Scheduler:
         # again (and a next turn that leaves the history at this prompt's end) restores there and runs that one row
         # (a checkpoint at the prompt's end can't serve it: its last row must run again for its logits)
         end1 = self.ck_n and len(P) >= 2 and c1 == len(P)
-        q = (len(P) - 1) - (len(P) - 1) % A  # (CKPT_ALIGN: the largest aligned point ≤ len(P) − 1; the rows after it run
-        if end1 and q > c0:                  # as the last step — A 1: len(P) − 1)
+        q = self._end_ck(r)  # (CKPT_ALIGN: the largest aligned point ≤ len(P) − 1 − ck_back; the rows after it run
+        if end1 and q > c0:  # as the last step — A 1, ck_back 0: len(P) − 1)
             c1 = q
         # P146: a planned point inside the chunk or at its end: the fill ends there (a point is before the last row) —
         # server.checkpoint_inside: a point strictly inside the fill is saved inside it instead (the engine's fill_ckpt),
@@ -955,6 +965,11 @@ class Scheduler:
         if plan:
             c1, end1 = plan, False
         return c0, c1, end1, plan, ins
+
+    def _end_ck(self, r):
+        """P146: the prompt-end checkpoint's point — len(P) − 1 − r.ck_back, down to CKPT_ALIGN"""
+        e = max(0, len(r.prompt) - 1 - r.ck_back)
+        return e - e % self.align
 
     def _chunk_end(self, r, c0):
         """the end of r's chunk that starts at c0: server.chunk (CHUNK_BIG) rows on, cut at CKPT_ALIGN (_piece's al)"""
@@ -971,7 +986,7 @@ class Scheduler:
         P = r.prompt
         e = r.cend if r.cend is not None and r.cend > c0 else self._chunk_end(r, c0)
         if self.ck_n and len(P) >= 2 and e == len(P):
-            q = (len(P) - 1) - (len(P) - 1) % self.align
+            q = self._end_ck(r)
             if q > c0:
                 e = q
         return min([e] + [d for d in r.ck_plan if c0 < d <= e and d < len(P) - 1])
@@ -1198,6 +1213,9 @@ class Scheduler:
             if self.think_open is not None and r.think_pre:  # between blocks: only a thinking block counts
                 if t == self.think_open:
                     r.think_pre = False
+                elif r.force:  # (tool_choice) the answer would begin here: the call's forced opening in its place
+                    r.thinking, r.force_sub = False, True
+                    return r.force[0]
                 elif t in self.think_other:
                     r.thinking = False
             elif t == self.think_end:
@@ -1240,7 +1258,14 @@ class Scheduler:
                 qlog.warn("grammar", f"#{r.id}: token(s) {rest} outside the call's grammar — this call is not constrained")
             elif not m.done:
                 r.gm = m
-        if r.force and not r.thinking and r.last == self.think_end:  # the call's opening follows </think> at once
+        if r.force and r.force_sub:  # (think_open) the answer's first token is force[0]: the rest of the opening next
+            rest, r.force, r.force_sub = list(r.force[1:]), None, False
+            if rest:
+                r.state, r.inj = "inject", rest
+        elif r.force and r.last == self.think_end and (not r.thinking or self.think_open is not None):
+            # the call's opening follows </think> at once (think_open: the closed block ends the thinking — no other
+            # block before the call)
+            r.thinking = False
             r.state, r.inj, r.force = "inject", list(r.force), None
         self._emit(r, out)
 
@@ -1290,6 +1315,8 @@ class Scheduler:
         gm = self._gm(r)
         if gm and gm_rows < 1:
             return 1
+        if r.force and r.thinking and self.think_open is not None and r.think_pre:
+            return 1  # (tool_choice, think_open) the next token opens a thinking block or becomes the call's opening
         cap = max(1, min(r.max_tokens - r.n_out, self.ctx - len(r.slot.hist)))
         if gm:
             cap = min(cap, gm_rows)
