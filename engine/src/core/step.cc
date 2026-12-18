@@ -87,6 +87,10 @@ size_t GraphCache::nodes() const {
 size_t GraphCache::run(const std::vector<long>& key, int nparts, size_t cap, cudaStream_t s,
                        const std::function<void()>& eager, const std::function<void(int)>& part) {
   auto it = std::find_if(g_.begin(), g_.end(), [&](const Ent& g) { return g.key == key; });
+  if (hold_ && (it == g_.end() || !it->made)) {  // held: no new capture — eagerly, nothing kept
+    eager();
+    return 0;
+  }
   if (it == g_.end() && frozen_) {  // outside the frozen set: eagerly, not kept
     out_++;
     eager();

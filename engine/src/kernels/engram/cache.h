@@ -43,6 +43,11 @@ inline void* big_alloc(size_t bytes) {
 inline void big_free(void* p, size_t bytes) {
   if (p && bytes) munmap(p, bytes);
 }
+// every page of [p, p + bytes) written once, so it is resident now (12-18: the row cache — taken at load, where the [mem]
+// line and the KV pool's sizing see it, instead of filling during serving into the room the pool leaves; ~0.1 s a GiB)
+inline void prefault(void* p, size_t bytes) {
+  if (p && bytes) std::memset(p, 0, bytes);
+}
 
 // Slot indices in an open-addressing table; the keys live with the caller (key_of(slot)).
 struct SlotTable {

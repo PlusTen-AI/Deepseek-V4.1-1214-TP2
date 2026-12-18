@@ -78,6 +78,9 @@ class L2Prefetch {
 // on its next use, as before); clear() then destroys the graphs but keeps the keys (each captured again at its next
 // use). A model runs its serving shapes twice before its KV pool takes the room left, then freezes: no graph memory
 // after start, whatever shapes come.
+// hold(true) (optional — a model turns it on, e.g. below server.memory_hard_floor_gib): no new captures while on — a key
+// without a graph runs eagerly (a new key is not kept, a key seen once is not captured), the graphs held replay; the
+// same kernels either way. Off (default): as above.
 class GraphCache {
  public:
   ~GraphCache() {
@@ -92,6 +95,8 @@ class GraphCache {
   double all_ms() const { return all_ms_; }
   void freeze(bool on) { frozen_ = on; }
   bool frozen() const { return frozen_; }
+  void hold(bool on) { hold_ = on; }
+  bool holding() const { return hold_; }
   size_t keys() const { return g_.size(); }  // keys held
   size_t held() const;                       // … of them with graphs
   size_t nodes() const;                      // nodes of the graphs held
@@ -110,6 +115,7 @@ class GraphCache {
   long tick_ = 0, made_ = 0, out_ = 0;
   double ms_ = 0, all_ms_ = 0;
   bool frozen_ = false;
+  bool hold_ = false;
 };
 // cut points of a graph in parts: "a,b,…" (increasing, 0 < x < n; others dropped)
 std::vector<int> parse_cuts(const std::string& s, int n);

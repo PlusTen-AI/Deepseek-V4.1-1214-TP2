@@ -2,6 +2,12 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.0.2 — 2026-12-18
+- memory: long agent sessions no longer run a node down to the floor and keep it there — at most 128 step graphs are kept (the oldest let go; was 256), the Engram row cache is filled at load, and the start check now also reserves the graphs, the HTTP process and a dip after the KV pool; outputs unchanged, KV pool still 2M tokens
+- common: two memory floors — new requests wait below 3 GiB and get HTTP 503 below 2 GiB at once (`server.memory_floor_gib`, `server.memory_hard_floor_gib`)
+- common: a stall watch (`server.stall_s`, 120 s here) — an engine call without progress is logged once on each rank with where it stands; nothing is stopped
+- image `dsv41-plus:1314c9ee` (the same Dockerfile; the engine is compiled again at the first start)
+
 ## 1.0.1 — 2026-12-18
 - common: the start check waits while a node's memory comes back after the image was sent to the worker (at most 300 s, only while it rises); a start with room never waits; outputs unchanged
 - memory: ~1.2 GiB a node back with the same bits and speed — the mHC chunk loads come in cp.async pieces (P2417, the DSpark drafter's mHC too; the bulk copy raised CUDA's stack limit by 1 GiB), the side streams' workspaces and the Engram decode set sized to the decode rows

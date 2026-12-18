@@ -73,6 +73,7 @@ struct RowCache {
     if (!slots) return;
     bytes = slots * kRowBytes;
     data = static_cast<uint8_t*>(big_alloc(bytes));
+    prefault(data, bytes);  // (resident from load: the start counts it — cache.h)
     idx.init(slots);
   }
   ~RowCache() { big_free(data, bytes); }
@@ -555,6 +556,15 @@ struct Store::Impl {
 Store::Store(const StoreConfig& cfg, const HashMap& map) : impl_(new Impl(cfg, map)) {}
 Store::~Store() = default;
 void Store::submit(const Request& r) { impl_->submit(r); }
+std::string Store::progress() const {
+  const Impl& I = *impl_;
+  char b[200];
+  std::snprintf(b, sizeof b, "Engram store · requests submitted %u · scanned %u · retired %u · reads in flight %u · %s",
+                I.q_tail.load(std::memory_order_relaxed), *reinterpret_cast<const volatile uint32_t*>(&I.q_scan),
+                I.q_head.load(std::memory_order_relaxed), *reinterpret_cast<const volatile uint32_t*>(&I.n_inflight),
+                I.sleeping.load(std::memory_order_relaxed) ? "worker asleep" : "worker awake");
+  return b;
+}
 
 StoreStats Store::stats() const {
   StoreStats s;

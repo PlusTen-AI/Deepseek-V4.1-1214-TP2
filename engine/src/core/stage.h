@@ -36,6 +36,9 @@ void chk_stage(cudaStream_t s, const char* what, int line);  // the stage `what`
 void chk_op(cudaStream_t s, const char* what, int op, bool coll);  // core/program: op `op` (its collective) ends here
 void chk_begin(cudaStream_t s);                              // a step begins (mode 2: the clock starts)
 void chk_layer(int L);                                       // the layer named in a failure (−1: none)
+// The stall watch's crumbs (another thread, no lock): the last op a plan launched (chk_op's: its table index, name, layer,
+// 1 = its collective) — eager and lane plans; a graph launch shows the op its capture launched last
+void stall_crumbs(int* layer, int* op, const char** name, int* coll);
 
 // The load's memory by stage. GB10: one memory — device allocations, pinned host buffers and the heap all come out of
 // MemFree. A stage's own GiB = the drop of MemFree + the page cache (Cached − Shmem: the shard reads' readahead,

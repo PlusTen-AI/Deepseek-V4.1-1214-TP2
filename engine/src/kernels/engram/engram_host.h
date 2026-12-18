@@ -139,6 +139,8 @@ class Store {
   StoreStats stats() const;       // approximate while requests are in flight
   void clear_cache();             // between measurements; call when idle
   std::string describe() const;   // one line: backend, alignment, cache slots, scales, cpu
+  // the stall watch (another thread, racy reads): requests submitted / scanned / retired, reads in flight, asleep
+  std::string progress() const;
   struct Impl;
 
  private:

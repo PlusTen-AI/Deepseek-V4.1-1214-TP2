@@ -755,6 +755,7 @@ struct RdmaAR::Impl {
   uint64_t peer_base = 0;
   std::thread th;
   std::atomic<bool> stop{false};
+  std::atomic<unsigned long long> pseq{0};  // the stall watch: the call the proxy follows (one relaxed store a call)
   // tests (RdmaAR::probe): the GPU phase stamps (device, 8 words) and the proxy's post cost
   unsigned long long* stamp = nullptr;
   bool stamp_on = false;
@@ -893,6 +894,7 @@ struct RdmaAR::Impl {
     unsigned long long seq = 0;
     for (;;) {
       ++seq;
+      pseq.store(seq, std::memory_order_relaxed);
       const int p = int(seq & 1);
       for (int k = 0;; k++) {
         Db* d = &hdr()->db[p][k];
@@ -1158,6 +1160,24 @@ void RdmaAR::tune(int chunk_kb, int copy_blocks, int add_blocks, int ahead, int 
 }
 size_t RdmaAR::max_elems() const { return d_->max_elems; }
 unsigned long long RdmaAR::calls() const { return d_->hseq; }  // P708
+std::string RdmaAR::stall_state() const {
+  const Impl& I = *d_;
+  const Hdr* h = I.hdr();
+  unsigned long long db[2] = {0, 0}, fl[2] = {0, 0};
+  for (int p = 0; p < 2; p++)
+    for (int k = 0; k < kMaxChunks; k++) {
+      db[p] = std::max(db[p], __atomic_load_n(&h->db[p][k].seq, __ATOMIC_RELAXED));
+      fl[p] = std::max(fl[p], __atomic_load_n(&h->flag[p][k].seq, __ATOMIC_RELAXED));
+    }
+  char b[320];
+  std::snprintf(b, sizeof b, "pair · calls issued %llu (host%s) · proxy at call %llu · doorbells rung up to call %llu · "
+                "peer data flags up to call %llu · P707 peer put %llu, own sent %llu",
+                *reinterpret_cast<const volatile unsigned long long*>(&I.hseq), I.captured ? "; graphs replay more" : "",
+                I.pseq.load(std::memory_order_relaxed), std::max(db[0], db[1]), std::max(fl[0], fl[1]),
+                (unsigned long long)__atomic_load_n(&h->zc_ready.seq, __ATOMIC_RELAXED),
+                (unsigned long long)__atomic_load_n(&h->zc_sent.seq, __ATOMIC_RELAXED));
+  return b;
+}
 void RdmaAR::replayed(unsigned long long k) { d_->hseq += k; }
 int RdmaAR::proxy_cpu() const { return d_->cpu; }
 void RdmaAR::probe(bool on) {

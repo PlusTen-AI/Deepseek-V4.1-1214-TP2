@@ -67,6 +67,14 @@ struct EngineCfg {
   double engram_cache_gib = 1.0;  // (serve.model.toml [engram] cache_gib)
   int engram_qd = 128, engram_cpu = -1;
   size_t idx_ws_mib = 512;  // the indexer's workspace (a prefill chunk's score passes take what it allows)
+  // step graphs kept with P531 graph_cache (least recently used out; serve.model.toml [model] graph_cap): each one
+  // ~15 MiB of a rank's memory (the warm-up's 24 graphs took 0.34–0.38 GiB), kept until evicted — the bound on
+  // graph memory after start (a key per rows, sequences, logit rows and 16K position bucket: model.cc pos_bucket)
+  int graph_cap = 128;
+  // the server's memory floors (cfg.extra, server/main.py): the hard floor (server.memory_hard_floor_gib; 0 = none) —
+  // below it on any rank no new step graphs (mem_free: GraphCache::hold), and kv_pool_init's post-load check against it
+  // with the rank 0 HTTP process's growth and a dip
+  double mem_hard_gib = 0, mem_rank0_gib = 0, mem_dip_gib = 0;
   // prompt chunks' EXL3 linears at the official precision (model.py linear 181-198: every quantized linear takes its
   // activation as FP8 — act_quant, block 32, ue8m0): kExl3PrefillF8U (cfg.extra prefill_8bit "fp8", the common key's
   // name; serve.model.toml, default "off"). Development override for one process: env DSV41_PREFILL_8BIT=fp8 | off, read each step
@@ -148,6 +156,13 @@ class Engine {
   int fill_more_rows() const;
   void fill_more(int n) { more_ = n; }
   std::vector<double> mem_free();  // MemAvailable GiB of every rank (a collective)
+  // the stall watch (server/stall.py, another thread while a call made no progress for long): stall_info — the last
+  // steps (kind, rows, sequences, slots and positions, lanes / graph, launched or not, how long ago), the last op a plan
+  // launched, the Engram's wanted / done requests and its store, the transport's call counts: no CUDA call, no lock,
+  // racy reads (a log). stall_streams — cudaStreamQuery of the main and side streams (a CUDA call: last; it may wait
+  // where the stuck call holds the driver)
+  std::string stall_info() const;
+  std::string stall_streams() const;
 
   // Gate taps (engine/tests/gate.py, tools/ref/dsv41_ref.py dump names): rows (step-local) whose per-layer stages are
   // kept, device copies [stage][layer][n][bytes] after each step — tap_names(). A step with taps runs every row of every
@@ -200,7 +215,20 @@ class Engine {
   int ws_attn_ = -1, ws_idx_ = -1, dec_rows_ = 0;
   size_t idx_ws_ = 0;
   Program prog_;
+  // the stall watch's step records (step(): plain stores into a ring of 4, the seq last; stall_info reads them)
+  struct StepRec {
+    long seq = 0;
+    int kind = 0, M = 0, B = 0, R = 0, lanes = 0, graph = 0, launched = 0;
+    int slot[4] = {-1, -1, -1, -1}, pos0[4] = {0, 0, 0, 0}, n[4] = {0, 0, 0, 0};
+    double t = 0;  // steady seconds at its start
+  };
+  StepRec srec_[4];
+  std::atomic<long> sseq_{0};
   GraphCache graphs_;
+  size_t warm_graphs_ = 0;    // graphs the warm-up captured, and the MemAvailable GiB they took (the post-load check's
+  double warm_graph_gib_ = 0;  // size of a graph); the graphs captured when mem_free last wrote its [graphs] line
+  long graphs_said_ = 0;
+  double graph_budget_gib() const;  // what the step graphs may still take: (cap − the warm-up's) × the warm-up's size each
   StepInputs si_;
   Lanes lanes_;
   std::vector<Layer> L_;

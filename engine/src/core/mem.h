@@ -7,6 +7,8 @@
 //   mem_free           iface mem_free: MemAvailable GiB of every rank
 //   kv_pool_init       iface kv_pool_init's sizing (P125) for an engine with the plain rule (an engine with its own rule —
 //                      Qwen's rank-0 room, ERNIE's chunk-overhead drop, Flash's — keeps its own and uses the two above)
+//   post_load_check    after the pool (an engine with server.memory_hard_floor_gib, cfg.extra): every rank's MemAvailable
+//                      less what it still takes after start must stay at or above the hard floor, else the start stops
 //   mem_reclaim        iface mem_reclaim's frame (the model's drop + the binding's also, the device synchronized around)
 //   dzero              a zeroed device allocation (load time)
 // Header only (the engines' model code includes it; nothing to add to a source list).
@@ -17,12 +19,15 @@
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <string>
+#include <utility>
 #include <vector>
 
 #include "core/cache.h"
 #include "core/comm.h"
 #include "core/kv_pool.h"
 #include "core/log.h"
+#include "core/post_load.h"
 
 namespace PLUS_NS {
 
@@ -90,6 +95,28 @@ inline size_t kv_pool_init(Comm& c, Caches& cache, KvPool* pool, double reserve_
            n * double(KvPool::kChunk) / 1073741824.0, ctx > 0 ? double(n) / double(cache.need(ctx)) * ctx / 1e6 : 0.0,
            mem_available_gib());
   return n;
+}
+
+// the post-load check (M, collective; the engine's kv_pool_init after the pool, an engine with a hard floor — the server's
+// memory_hard_floor_gib, cfg.extra — none: hard_gib ≤ 0, nothing): this rank's MemAvailable now less `takes` — what it
+// still takes after start, by name (the model's: e.g. its step graphs up to their cap; the server's: the rank 0 HTTP
+// process, a dip) — must stay at or above hard_gib on every rank, else every rank stops with the numbers (Mia's
+// PoolDoesNotFit). One line a rank either way.
+inline void post_load_check(Comm& c, double hard_gib, const std::vector<std::pair<std::string, double>>& takes,
+                            cudaStream_t s) {
+  if (hard_gib <= 0) return;
+  const double avail = mem_available_gib();
+  const PostLoad p = post_load(avail, takes);  // (core/post_load.h)
+  const auto left = all_ranks(c, float(p.left), s);
+  const auto lo = std::min_element(left.begin(), left.end());
+  if (*lo >= hard_gib) {
+    qlog::ok("mem", "rank%d · after the pool MemAvailable %.2f − (%s) = %.2f GiB ≥ the hard floor %.1f "
+             "(server.memory_hard_floor_gib)", c.rank(), avail, p.what.c_str(), p.left, hard_gib);
+    return;
+  }
+  qlog::fail("mem", "rank%d · after the pool MemAvailable %.2f − (%s) = %.2f GiB; rank %d leaves %.2f, below the hard "
+             "floor %.1f (server.memory_hard_floor_gib) — a smaller server.kv_pool_gib or model.graph_cap, or less "
+             "else on the node", c.rank(), avail, p.what.c_str(), p.left, int(lo - left.begin()), *lo, hard_gib);
 }
 
 // iface mem_reclaim (*opt*; M: every rank at the same call, so the ranks' graph caches stay alike): the device
