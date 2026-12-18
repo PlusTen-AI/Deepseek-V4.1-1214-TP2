@@ -2,6 +2,13 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.0.3 — 2026-12-18
+- weights: the pack is read by `model.safetensors.index.json` as HF loaders do — a sidecar shard the index points keys to
+  replaces them (was: the layer file's copy kept); without an index a tensor in two files stops the start; the tables
+  of the current pack are unchanged byte for byte, so are the outputs
+- the uncensored sidecar `ablit/` in the pack's repo (README, Weights)
+- image `dsv41-plus:1314c9ee` (the same Dockerfile)
+
 ## 1.0.2 — 2026-12-18
 - memory: long agent sessions no longer run a node down to the floor and keep it there — at most 128 step graphs are kept (the oldest let go; was 256), the Engram row cache is filled at load, and the start check now also reserves the graphs, the HTTP process and a dip after the KV pool; outputs unchanged, KV pool still 2M tokens
 - common: two memory floors — new requests wait below 3 GiB and get HTTP 503 below 2 GiB at once (`server.memory_floor_gib`, `server.memory_hard_floor_gib`)

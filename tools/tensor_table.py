@@ -9,6 +9,10 @@
           offsets relative to an unknown header: the column says -1)
   either: [--engram-layout <out.json>]   the Engram's bucket layout (primes, offsets) and each rank's row ranges
 
+The pack's files: model.safetensors.index.json's weight_map, as HF loaders read it — each tensor from the file the index
+names only (a sidecar shard the index re-points some keys to replaces them; their old copies stay unread); no index:
+every *.safetensors of the folder, a name in two files an error.
+
 Writes one row per tensor, sorted by (file, offset):
   name file offset nbytes dtype shape layer block part tp lin
   layer   decoder layer 0 … 39, mtp0 … mtp2 (the DSpark stages), -1 = model-global
@@ -296,17 +300,60 @@ def headers(folder, only=None):
     return out
 
 
+def pack_rows(pack):
+    """the pack's tensors → (rows, note). With model.safetensors.index.json (HF): each tensor from the file its weight_map
+    names and from no other — a sidecar shard the index points some keys to replaces them there, their old copies in
+    the layer files stay unread; a *.safetensors of the folder the index never names is not read; a header tensor the
+    index does not list, or an index entry no header holds, fails. Without an index: every *.safetensors of the folder,
+    a name in two files fails (nothing to choose by)."""
+    ip = os.path.join(pack, "model.safetensors.index.json")
+    wm = json.load(open(ip))["weight_map"] if os.path.exists(ip) else None
+    if wm is None:
+        hs = headers(pack)
+    else:
+        hs = []
+        for f in sorted(set(wm.values())):
+            with open(os.path.join(pack, f), "rb") as fh:
+                n = struct.unpack("<Q", fh.read(8))[0]
+                hs.append((f, json.loads(fh.read(n)), 8 + n))
+    rows, seen, over = [], {}, defaultdict(int)
+    for f, hdr, base in hs:
+        for k, v in hdr.items():
+            if k == "__metadata__":
+                continue
+            if wm is not None:
+                if k not in wm:
+                    raise SystemExit(f"{f}: {k} is not in model.safetensors.index.json")
+                if wm[k] != f:
+                    over[wm[k]] += 1  # the index reads it from another file
+                    continue
+            elif k in seen:
+                raise SystemExit(f"{k} in both {seen[k]} and {f} (no model.safetensors.index.json to choose by)")
+            seen[k] = f
+            a, b = v["data_offsets"]
+            rows.append(dict(name=k, file=f, offset=base + a, nbytes=b - a, dtype=v["dtype"], dims=v["shape"]))
+    if wm is None:
+        return rows, "no index: every *.safetensors"
+    miss = [k for k in wm if k not in seen]
+    if miss:
+        raise SystemExit(f"{len(miss)} index entries not in their shard, e.g. {miss[0]} ({wm[miss[0]]})")
+    named = set(wm.values())
+    unread = sorted(os.path.basename(p) for p in glob.glob(os.path.join(pack, "*.safetensors"))
+                    if os.path.basename(p) not in named)
+    note = "index"
+    if over:
+        note += " · " + ", ".join(f"{n} tensors from {f}" for f, n in sorted(over.items())) + " (their other copies unread)"
+    if unread:
+        note += f" · {len(unread)} file(s) not in the index unread ({unread[0]}…)"
+    return rows, note
+
+
 def real(pack, engram):
     c = json.load(open(os.path.join(pack, "config.json")))
     CFG.update(c["text_config"])
     CFG["W"] = c["quantization_config"]["widths"]
     CFG["vision"] = c.get("vision_config")
-    rows = []
-    for f, hdr, base in headers(pack):
-        for k, v in hdr.items():
-            if k != "__metadata__":
-                a, b = v["data_offsets"]
-                rows.append(dict(name=k, file=f, offset=base + a, nbytes=b - a, dtype=v["dtype"], dims=v["shape"]))
+    rows, note = pack_rows(pack)
     if engram:
         eh = headers(engram, ENGRAM_FILES)
         if len(eh) != 2:
@@ -318,14 +365,13 @@ def real(pack, engram):
                     rows.append(dict(name=k, file=f, offset=base + a, nbytes=b - a, dtype=v["dtype"], dims=v["shape"]))
     for r in rows:
         r["shape"] = "x".join(map(str, r["dims"])) or "-"
-    idx = os.path.join(pack, "model.safetensors.index.json")
-    if os.path.exists(idx):
-        wm = json.load(open(idx))["weight_map"]
-        have = {r["name"]: r["file"] for r in rows}
-        miss = [k for k, f in wm.items() if have.get(k) != f]
-        if miss:
-            raise SystemExit(f"{len(miss)} index entries not in the shards, e.g. {miss[0]}")
-    return rows
+    dup = defaultdict(list)
+    for r in rows:
+        dup[r["name"]].append(r["file"])
+    two = [(k, v) for k, v in dup.items() if len(v) > 1]
+    if two:  # (the engine's table keeps one row a name: weights.cc)
+        raise SystemExit(f"{len(two)} tensors twice, e.g. {two[0][0]} in {' and '.join(two[0][1])}")
+    return rows, note
 
 
 def native_shapes():
@@ -569,9 +615,9 @@ def main():
         what = f"synthetic pack ({os.path.basename(plan)}; offsets -1)"
     else:
         pack, out = args
-        rows = real(pack, engram)
+        rows, note = real(pack, engram)
         orig = native_shapes()
-        what = "pack" + (" + Engram shards" if engram else " (no Engram: --engram)")
+        what = f"pack ({note})" + (" + Engram shards" if engram else " (no Engram: --engram)")
     if CFG["num_attention_heads"] % WORLD or CFG["n_routed_experts"] % WORLD or CFG["o_groups"] % WORLD:
         raise SystemExit(f"world {WORLD}: heads / experts / groups do not split")
     place(rows)
