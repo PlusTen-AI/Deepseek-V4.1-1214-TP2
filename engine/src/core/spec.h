@@ -202,7 +202,7 @@ struct SpecTarget {
 class Spec {
  public:
   // slots, rows (≥ every verify's rows), drafts per round at most, vocabulary, the stream; world: P019's records a row
-  // (the vocabulary parts: 2 or 4)
+  // (the vocabulary parts: 2 or 4; world 1: no records — every verify's full rows, a cands hook unused)
   Spec(int slots, int rows, int ndraft, int vocab, cudaStream_t s, int world = 2);
   // P811's draw arrays and sample_rows_gumbel's workspace (made at the first gumbel draw, or here: a binding's warm-up
   // before the KV pool takes the room left)

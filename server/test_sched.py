@@ -44,6 +44,8 @@ Scenes:
   world3   world 3 through link.hello / Mirror / replay over socketpairs: every worker's engine calls = rank 0's
            mirrored ones, the reads rank 0 makes alone are peeks only; mem_free has 3 values
   world4   the same with 4 ranks (a ring's world)
+  world1   one rank (cluster.world 1, server/main.py's rank-0 path with no workers): link.hello / Mirror over no
+           connections, the same scheduler rounds (copy, checkpoint restore); mem_free has 1 value
   media    a model's media hooks (a stand-in server/media.py): place for every placement (its plan, or None — the slot's
            media state cleared), feed before each chunk of a prompt with media (its slot), idle once a loop pass (work
            left keeps the loop from waiting); a second picture behind the same tokens is not reused past its first row;
@@ -2132,7 +2134,7 @@ def scene_engines():
 
 
 SCENES = {"align": scene_align, "big": scene_big, "same": scene_same, "pack": scene_pack, "packrows": scene_packrows, "gather": scene_gather, "inside": scene_inside, "b1": scene_b1, "b2": scene_b2, "e2": scene_e2, "place": scene_place,
-          "forced": scene_forced, "forcedopen": scene_forcedopen, "grammar": scene_grammar, "drain": scene_drain, "world3": lambda: scene_world(3),
+          "forced": scene_forced, "forcedopen": scene_forcedopen, "grammar": scene_grammar, "drain": scene_drain, "world1": lambda: scene_world(1), "world3": lambda: scene_world(3),
           "world4": lambda: scene_world(4), "ckdraft": scene_ckdraft, "media": scene_media, "mfree": scene_mfree,
           "pred": scene_pred, "sse": scene_sse, "lp": scene_lp, "reclaim": scene_reclaim, "idlerecl": scene_idlerecl, "hard": scene_hard, "mem503": scene_mem503, "norecl": scene_noreclaim, "ckroom": scene_ckroom,
           "stagger4": scene_stagger4, "sharedprefix": scene_sharedprefix, "pool8": scene_pool8,

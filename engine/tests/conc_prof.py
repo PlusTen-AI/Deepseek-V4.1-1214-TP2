@@ -258,12 +258,13 @@ def main(a, say):
     CH = a.chunk
     LR = max(NR * S, 64)  # server/main.py: max(slots × (drafts + 1), …)
     E = ext.load("engine", ext.engine_sources(), log=f"/tmp/build{a.rank}.log", ldflags=ext.ENGINE_LDFLAGS)
-    E.init(ext.init_cfg(M, a.model, a.table, a.rank, a.head_ip, a.port, S, a.ctx + CH, CH, LR))
+    E.init(ext.init_cfg(M, a.model, a.table, a.rank, a.head_ip, a.port, S, a.ctx + CH, CH, LR,
+                        world=getattr(a, "world", 2), links=getattr(a, "links", "")))
     m0 = E.mem_free()
     ext.after_init(E, M)  # MODEL: server/model.py INIT_CALLS, then draft_init(DRAFTER, draft_args)
     m1 = E.mem_free()
-    say(f"[mem] {S} slots, ctx {a.ctx + CH}, logit_rows {LR} · MemFree GiB rank0/rank1 after load "
-        f"{m0[0]:.1f}/{m0[1]:.1f} · after the init calls and draft_init {m1[0]:.1f}/{m1[1]:.1f}")
+    say(f"[mem] {S} slots, ctx {a.ctx + CH}, logit_rows {LR} · MemFree GiB by rank after load "
+        f"{'/'.join(f'{x:.1f}' for x in m0)} · after the init calls and draft_init {'/'.join(f'{x:.1f}' for x in m1)}")
     d, = ext.prompts(a.prompts, ("doc_long",))
     cont, dflt = contents(a.content, a.model, d)  # [(name, request ids, filler ids)]
     T = float(dflt.get("temperature", 1.0))
@@ -358,7 +359,7 @@ def main(a, say):
         E.sync()
         m3 = E.mem_free()
         say(f"[mem] after {S} × {a.ctx}-token prefills ({time.perf_counter() - t0:.0f} s; request {len(code)} tokens) "
-            f"{m3[0]:.1f}/{m3[1]:.1f} GiB · sampling T {T} top_k {tk} top_p {tp}" +
+            f"{'/'.join(f'{x:.1f}' for x in m3)} GiB · sampling T {T} top_k {tk} top_p {tp}" +
             (f" · content {lab} (filler {len(d)} tokens)" if lab else ""))
 
     defaults = {}

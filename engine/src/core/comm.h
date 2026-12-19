@@ -11,6 +11,12 @@
 // scratch copies / the all-reduce — the same bytes and sums. Bootstrap: a rendezvous with rank 0 (rank 0 listens on
 // every address at <port>, a worker connects to its <head_ip> — the head's address it reaches), then the ring's own
 // with the neighbours on their cables (port + 1). Sums: fp32 in rank order, one rounding (core/transport.h).
+// World 1 (one GPU, cluster.world 1): no NCCL, no transport, no bootstrap (head_ip and port unused) — every collective
+// is this rank's own part: the all-reduces, reduce-scatter and barrier leave the buffer as it is (the sum of one
+// partial; no rounding added), the gathers / row exchange / all_to_all copy this rank's part to its place (nothing when
+// it is there already: src = dst + off, the same leading dimension), all_reduce_add_norm is add_rmsnorm on the partial
+// rows, the flat all-gathers a copy when send ≠ recv. No ticket is ever outstanding (*_async runs on s and returns −1),
+// post_dst / zc_ready / zc_ok are false, rdma() false. The patches of the transport (P001 …) change nothing at world 1.
 //
 // P075 ar_lanes — asynchronous collectives: *_async issues the collective on the comm stream (highest priority, so its
 // short kernels get SMs as soon as compute CTAs retire) after the work queued on s so far and returns a ticket;
@@ -97,7 +103,7 @@ class Comm {
   // XX_RDMA_STAGING_MB overrides either
   // channels (P714, world > 2; the caller's patch — core reads no patch for it): 2 = a second ring for the gathers
   // (comm.h above); 1: one ring, as before
-  explicit Comm(const Topo& t, size_t staging = 0, int channels = 1);
+  explicit Comm(const Topo& t, size_t staging = 0, int channels = 1);  // t.world 1: one GPU (above), 2: the pair, > 2: the ring
   Comm(int rank, const std::string& head_ip, int port, size_t staging = 0);  // world 2 (Topo{2, rank, head_ip, port})
   ~Comm();
   int rank() const { return rank_; }
@@ -164,6 +170,7 @@ class Comm {
   void ar_norm(const ArNorm& a, cudaStream_t s);
   void ag_flat(const void* send, void* recv, size_t bytes, ncclDataType_t t, size_t n, cudaStream_t s);
   void ring_gather(const AgPiece* p, int np, int M, cudaStream_t s, bool bg);  // world > 2 (comm.cc)
+  void own_rows(const AgPiece* p, int np, int M, cudaStream_t s);              // world 1: this rank's part placed
   void rendezvous(const std::string& head_ip, int port);                        // world > 2 bootstrap
   bool use_rdma() const;
   int rank_, world_ = 2;

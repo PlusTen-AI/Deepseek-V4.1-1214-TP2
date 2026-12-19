@@ -72,7 +72,8 @@ ap.add_argument("--table", default="/work/cache/table.tsv")
 ap.add_argument("--prompts", default="", help="prompts.json, or a json with prompt_ids (default: the first of "
                 "/work/results/ref/prompts.json, /work/ref/prompts.json that exists)")
 ap.add_argument("--rank", type=int, required=True)
-ap.add_argument("--head-ip", required=True)
+ap.add_argument("--head-ip", default=os.environ.get(names.env("HEAD_IP"), ""),
+                help="the head's address (tools/tp2.sh passes it; not needed at world 1)")
 ap.add_argument("--port", type=int, default=29611)
 ap.add_argument("--chunk", type=int, default=SV["chunk"], help="prefill rows a step (default serve.toml server.chunk)")
 ap.add_argument("--max-rows", type=int, default=0, help="the engine's rows a step (init max_rows; default --chunk) — "
@@ -126,6 +127,13 @@ ap.add_argument("--ab-rounds", type=int, default=3, help="--ab-pf rounds")
 ap.add_argument("--nsys", action="store_true", help="group profile: one nsys window instead (NVTX decode / prefill)")
 ap.add_argument("--full", action="store_true", help="group profile: every stage line (name:line ms calls)")
 a = ap.parse_args()
+# the run's world (ext.run_world: XX_WORLD, else the launcher's workers, else 2) — world ≠ 2 with --table left at its
+# default: this rank's own table (ext.rank_table: tools/tensor_table.py --world W)
+a.world, a.links = ext.run_world()
+if a.world > 1 and not a.head_ip:
+    raise SystemExit(f"no head address: --head-ip or {names.env('HEAD_IP')} (tools/tp2.sh passes it)")
+if a.world != 2 and a.table == ap.get_default("table"):
+    a.table = ext.rank_table(a.model, a.rank, a.world, "prof")
 R0 = a.rank == 0
 ALL = os.environ.get(names.env("PROF_ALL")) == "1"  # XX_PROF_ALL=1: every rank prints its own lines (per-rank stage ms)
 
@@ -164,7 +172,7 @@ DRAFTS = 0 if a.no_draft else M.DRAFTS
 CTX = max([a.ctx_max, a.ctx] + [p + CH for p in PF]) + 64
 E = ext.load("engine", ext.engine_sources(), log=f"/tmp/build{a.rank}.log", ldflags=ext.ENGINE_LDFLAGS)
 E.init(ext.init_cfg(M, a.model, a.table, a.rank, a.head_ip, a.port, a.slots, CTX, max(CH, a.max_rows), 64,
-                    not a.no_draft, a.pool >= 0))
+                    not a.no_draft, a.pool >= 0, world=a.world, links=a.links))
 mf = [("load", E.mem_free())]
 for f in M.INIT_CALLS:  # MODEL: server/model.py (then draft_init, as ext.after_init and the server)
     getattr(E, f)()
@@ -172,11 +180,11 @@ for f in M.INIT_CALLS:  # MODEL: server/model.py (then draft_init, as ext.after_
 if DRAFTS:
     E.draft_init(M.DRAFTER, M.draft_args(None))
     mf.append(("draft_init", E.mem_free()))
-say("[mem] MemFree GiB rank0/rank1 · " + " · ".join(f"after {k} {v[0]:.1f}/{v[1]:.1f}" for k, v in mf))
+say("[mem] MemFree GiB by rank · " + " · ".join(f"after {k} {'/'.join(f'{x:.1f}' for x in v)}" for k, v in mf))
 if a.pool >= 0:  # the server's pool (P125): warm-up of the serving paths, then min MemFree of both nodes − the reserve
     tot = E.kv_pool_init(*settings.pool_args(ROOT, a.pool, a.pool_cap), True)  # (the served cap)
     say(f"[mem] {a.slots} slots × {CTX} positions, KV pool with {a.pool:g} GiB kept free: {tot} chunks = "
-        f"{tot * 2 / 1024:.2f} GiB a rank ≈ {tot * 2 ** 21 / (M.TOKEN_BYTES or 1.0) / 1e6:.2f}M tokens")
+        f"{tot * 2 / 1024:.2f} GiB a rank ≈ {tot * 2 ** 21 / (settings.model_bytes(M, 'TOKEN_BYTES', a.world) or 1.0) / 1e6:.2f}M tokens")
 d, = ext.prompts(a.prompts, ("doc_long",))
 ids = (d * (CTX // len(d) + 2))[:CTX]
 
@@ -286,7 +294,7 @@ else:
     E.reset(0)
     fill_to(a.ctx)
 m3 = E.mem_free()
-say(f"[mem] after a {a.ctx}-token prefill {m3[0]:.1f}/{m3[1]:.1f} GiB")
+say(f"[mem] after a {a.ctx}-token prefill {'/'.join(f'{x:.1f}' for x in m3)} GiB")
 P = a.ctx
 lg = E.step(iface.DECODE, [ids[P]], [P], [0], [0, 1], False, [])  # the source row for the drafting (position P)
 bonus = int(lg[0].argmax())
@@ -355,7 +363,7 @@ if DRAFTS and hasattr(E, "draft_at"):  # MODEL: a drafter that drafts only insid
 if a.pool < 0:  # the KV pool the server would take (P125: its memory_free_gib and kv_pool_gib, or --reserve / --pool-cap)
     a.reserve, cap = settings.pool_args(ROOT, a.reserve, a.pool_cap)
     tot = E.kv_pool_init(a.reserve, cap, False)
-    per = M.TOKEN_BYTES or 1.0  # MODEL: growing cache bytes a token on one rank (server/model.py)
+    per = settings.model_bytes(M, "TOKEN_BYTES", a.world) or 1.0  # MODEL: growing cache bytes a token on one rank (server/model.py)
     say(f"[mem] KV pool with {a.reserve:g} GiB kept free: {tot} chunks = {tot * 2 / 1024:.1f} GiB a rank ≈ "
         f"{tot * 2 ** 21 / per / 1e6:.2f}M tokens ({per:.0f} B a token a rank)")
 E.close()

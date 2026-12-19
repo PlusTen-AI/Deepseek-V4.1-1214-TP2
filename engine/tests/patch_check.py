@@ -4,7 +4,8 @@ logits / tokens of each stage to <out>/<label>.pt and, with --cmp, compares them
   XX_TREE=<t> tools/tp2.sh pc python3 engine/tests/patch_check.py --label base --base
   XX_TREE=<t> tools/tp2.sh pc python3 engine/tests/patch_check.py --label all --cmp /work/results/patch-check/base.pt
   tools/pair.sh ABCD tools/tpn.sh pc python3 engine/tests/patch_check.py --label all     (world > 2)
-World: ext.run_world() — 2 under tools/tp2.sh; under tools/tpn.sh / server/control.py pair the launcher's world and this
+  XX_WORLD=1 tools/agent.sh pc1 --gpu python3 engine/tests/patch_check.py --rank 0 --label base --base   (world 1: one GPU)
+World: ext.run_world() — XX_WORLD when set (world 1: one GPU, no --head-ip), 2 under tools/tp2.sh; under tools/tpn.sh / server/control.py pair the launcher's world and this
 rank's cables (XX_PEER_IPS, XX_LINKS), --head-ip from XX_HEAD_IP, and (--table left at its default) this rank's tensor
 table of its rank folder (ext.rank_table: tools/tensor_table.py --world W).
 --base: every patch of patches.def off (XX_PATCHES set before the engine reads it) except the '+name' entries of
@@ -75,16 +76,16 @@ ap.add_argument("--base", action="store_true")
 ap.add_argument("--cmp", default="")
 ap.add_argument("--out", default="/work/results/patch-check")
 ap.add_argument("--model", default=f"/models/{names.CKPT}")
-ap.add_argument("--table", default=TABLE, help="world > 2, left at this default: this rank's table (ext.rank_table)")
+ap.add_argument("--table", default=TABLE, help="world ≠ 2, left at this default: this rank's table (ext.rank_table)")
 ap.add_argument("--prompts", default="", help="prompts.json (MODEL: tools/ref writes it; default: the first of "
                 "/work/results/ref/prompts.json, /work/ref/prompts.json that exists)")
 if hook("args"):
     H.args(ap)
 a = ap.parse_args()
 a.world = WORLD
-if not a.head_ip:
+if not a.head_ip and WORLD > 1:  # (world 1: no bootstrap)
     raise SystemExit(f"[chk] no --head-ip and no {names.env('HEAD_IP')}")
-if WORLD > 2 and a.table == TABLE:
+if WORLD != 2 and a.table == TABLE:
     a.table = ext.rank_table(a.model, a.rank, WORLD, "pc")
 PATCHES = names.env("PATCHES")
 if a.base:

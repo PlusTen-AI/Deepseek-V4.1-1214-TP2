@@ -66,7 +66,7 @@ while true; do
           st=${l#*|}; st=${st%%|*}; ec=""; [[ $st =~ \(([0-9-]+)\) ]] && ec=${BASH_REMATCH[1]}
           once "left-$nd-${l%%|*}-${st%% *}-$ec" "[watch] LEFTOVER container on $L: $l" ;;
       esac
-      if [[ $l == "$N_STEM-"*'|Up '* ]] && [[ $l != "$N_CONTAINER"* ]] && [[ $l =~ (hour|day) ]]; then
+      if [[ $l == "$N_STEM-"*'|Up '* ]] && [[ $l != "$N_CONTAINER"* ]] && [[ $l != "$N_CONTAINER1"* ]] && [[ $l =~ (hour|day) ]]; then
         once "long-$nd-${l%%|*}-$(date +%H)" "[watch] LONG RUN on $L: $l"
       fi
     done <<<"$snap"

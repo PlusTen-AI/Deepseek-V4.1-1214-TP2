@@ -3,7 +3,7 @@ Settings: serve.toml < serve.model.toml < serve.local.toml < environment < --set
 addresses come from the launcher's probe (XX_HEAD_IP = the head's CX7 address for NCCL / RDMA bootstrap, XX_PEER_IPS =
 the workers' in rank order, for the command link; XX_PEER_IP = the one worker's, world 2; world > 2: XX_HEAD_IP = the
 head's address this rank reaches (the rendezvous), XX_PEER_IPS = the workers' addresses off the cables, XX_LINKS = this
-rank's ring links → init(cfg).links).
+rank's ring links → init(cfg).links; world 1: none of them — one rank, no bootstrap, no command link).
 
 Start: rank 0's HTTP front answers at once (/health 503 "loading"); every rank opens the command link and compares
 settings and sources, loads the engine with the same settings (iface 1 init(cfg), docs/iface.md: the collectives pair
@@ -127,9 +127,16 @@ for x in os.environ.get(names.env("PATCHES"), "").split(","):
 # model.engine_gib (MODEL: its weights + workspaces + a chunk's activations) + its slots' fixed state (model.SLOT_BYTES
 # each) + the caches (model.TOKEN_BYTES a token) — with the pool at least one chunk's prompt (kv_pool_init takes the
 # rest and checks again), else slots × context up front.
-if model.ENGINE_GIB <= 0 or model.TOKEN_BYTES <= 0:
+# (MODEL: TOKEN_BYTES / SLOT_BYTES one number, or {world: number}, or the hooks token_bytes(S) / slot_bytes(S) when a
+# setting decides them — settings.model_bytes; engine_gib takes world= when its signature names it — settings.engine_gib)
+try:
+    TOKEN_BYTES = settings.model_bytes(model, "TOKEN_BYTES", WORLD, S)
+    SLOT_BYTES = settings.model_bytes(model, "SLOT_BYTES", WORLD, S)
+except settings.SettingsError as e:
+    qlog.fail("serve", str(e))
+if model.ENGINE_GIB <= 0 or TOKEN_BYTES <= 0:
     qlog.fail("serve", "MODEL: server/model.py ENGINE_GIB / TOKEN_BYTES (/ SLOT_BYTES) not filled in")
-ENGINE_GIB = model.engine_gib(sv["chunk"])
+ENGINE_GIB = settings.engine_gib(model, sv["chunk"], 0, WORLD)
 MEM_FIELD = getattr(model, "MEM_FIELD", "MemAvailable")
 # server.memory_hard_floor_gib (0 = none): below server.memory_floor_gib; with it the engine also checks each rank after
 # its KV pool (cfg.extra below: the engine's post-load check) against what the rank still takes after start beside the
@@ -152,7 +159,7 @@ def mem_now():
 
 free = mem_now()
 toks = (max(sv["chunk"], 8192) if KV_POOL else sv["slots"] * sv["context"])
-need = (toks * model.TOKEN_BYTES + sv["slots"] * model.SLOT_BYTES) / 2**30
+need = (toks * TOKEN_BYTES + sv["slots"] * SLOT_BYTES) / 2**30
 room = free - ENGINE_GIB - sv["memory_free_gib"]
 # Short while the node gives memory back: a start right after the image went to the worker (docker save | ssh | docker
 # load, ~25 GB) finds a few GiB on both nodes in no /proc/meminfo field (not page cache, no process's, no slab — the
@@ -180,7 +187,7 @@ if need > room:
                         f"about {room:.1f} GiB fit — fewer slots, a smaller context or patches.kv_pool"))
 head = os.environ.get(names.env("HEAD_IP"), "")
 peers = [x for x in os.environ.get(names.env("PEER_IPS"), os.environ.get(names.env("PEER_IP"), "")).split(",") if x]
-if not head or not peers:
+if WORLD > 1 and (not head or not peers):  # (world 1: one rank — no bootstrap, no command link)
     qlog.fail("serve", f"{names.env('HEAD_IP')} / {names.env('PEER_IPS')} not set — start the server with ./start.sh")
 if len(peers) != WORLD - 1:
     qlog.fail("serve", f"{len(peers)} worker address(es) for cluster.world {WORLD} ({names.env('PEER_IPS')})")
@@ -197,6 +204,7 @@ if a.rank == 0:
     qlog.banner([f"plus {settings.version()}{' · ' + commit if commit else ''} · {model.NAME} engine",
                  f"model    {a.model}",
                  f"image    {os.environ.get(names.env('IMAGE'), '?')}",
+                 "cluster  TP1 · one node" if WORLD == 1 else
                  f"cluster  TP{WORLD}{' · ring' if WORLD > 2 else ''} · head {head} ↔ worker{'s' if len(peers) > 1 else ''} "
                  f"{', '.join(peers)}" +
                  (f" · {rails} rail{'s' if rails > 1 else ''}" if rails else "")])

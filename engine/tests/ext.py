@@ -77,20 +77,26 @@ def chat(model):
 
 
 def run_world():
-    """(world, links) of the run a test is started in: 1 + the workers' addresses its launcher passes (XX_PEER_IPS —
-    tools/tpn.sh, server/control.py pair) and this rank's cables (XX_LINKS, world > 2); else (2, "") — tools/tp2.sh
-    passes neither."""
+    """(world, links) of the run a test is started in: XX_WORLD when set (a one-GPU run at world 1: tools/agent.sh passes
+    it from the Mac shell, server/control.py pair at cluster.world 1), else 1 + the workers' addresses its launcher
+    passes (XX_PEER_IPS — tools/tpn.sh, server/control.py pair) and this rank's cables (XX_LINKS, world > 2); else
+    (2, "") — tools/tp2.sh passes neither."""
+    w = os.environ.get(nm.env("WORLD"), "")
+    if w:
+        if not w.isdigit() or int(w) < 1:
+            raise SystemExit(f"{nm.env('WORLD')}={w!r}: a rank count (1, 2, …)")
+        return int(w), os.environ.get(nm.env("LINKS"), "")
     peers = [x for x in os.environ.get(nm.env("PEER_IPS"), "").split(",") if x]
     return (len(peers) + 1 if peers else 2), os.environ.get(nm.env("LINKS"), "")
 
 
 def rank_table(model, rank, world, tag="test"):
-    """This rank's tensor table of `model` as server/control.py makes it (tools/tensor_table.py, --world W when W > 2;
+    """This rank's tensor table of `model` as server/control.py makes it (tools/tensor_table.py, --world W when W ≠ 2;
     each rank from the checkpoint folder on its own node) → /tmp/<short>-<tag>-table-<rank>.tsv (its path)."""
     import subprocess
     out = f"/tmp/{nm.SHORT}-{tag}-table-{rank}.tsv"
     subprocess.run([sys.executable, os.path.join(os.path.dirname(ROOT), "tools", "tensor_table.py"), model, out] +
-                   (["--world", str(world)] if world > 2 else []), check=True, stdout=subprocess.DEVNULL)
+                   (["--world", str(world)] if world != 2 else []), check=True, stdout=subprocess.DEVNULL)
     return out
 
 

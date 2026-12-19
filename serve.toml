@@ -7,9 +7,12 @@
 
 [cluster]
 # Ranks of one engine: the head (rank 0, where ./start.sh runs) and world − 1 workers. The engine runs on the worlds its
-# model lists (server/model.py WORLDS). World 2: one pair of nodes on a direct CX7 cable. World > 2: a ring — each node
-# cabled to the next one in cluster.nodes order and the last one back to the head (no switch); the cables are found at
-# every start, the ranks across the ring are reached through their neighbours.
+# model lists (server/model.py WORLDS). World 1: one node, the whole model on its GPU (no worker, no CX7 link — the
+# worker settings below are not read, so a pair's serve.local.toml serves TP1 with world = 1 alone; ./start-tp1.sh sets
+# it for one run — the container then <…>-tp1-<…>, ./stop.sh stops either world's server). World 2: one pair
+# of nodes on a direct CX7 cable. World > 2: a ring — each node cabled to the next one in cluster.nodes order and the
+# last one back to the head (no switch); the cables are found at every start, the ranks across the ring are reached
+# through their neighbours.
 world = 2
 # The worker node (rank 1) as `ssh` reaches it from the head node: "user@host" or a name from ~/.ssh/config. Required
 # for world 2 (or cluster.nodes).
@@ -42,6 +45,7 @@ link_port = 29650
 # checkpoint at paths.weights, cut beforehand by the model's split tool (rank.json and SHA256SUMS beside the files):
 # ./start.sh check compares each node's folder with its rank.json (its rank, the same source and rules on all), each
 # node makes its tensor table from its own files, and nothing crosses the link while loading. World > 2: "both" or "rank".
+# World 1: "both" and "head" = the files at paths.weights on this node, "rank" = its rank.json part of world 1.
 weights_on = "both"
 # The TCP port of those reads, on the node with the files (its CX7 address); only while weights_on is "head" / "worker".
 weights_port = 29651

@@ -11,6 +11,9 @@
 # the home — the sandbox copied there from the head, the run in its <image>:dev (it must have one: tools/tpn.sh copies
 # the head's), its own <work>/cache/gpu.lock and gpu.share, the same mounts; its --clean takes the same XX_NODE.
 # tools/watch.sh looks at the pair's two nodes only. Use another pair's node only while that pair is locked for you.
+# XX_WORLD=1 (a one-GPU engine run at cluster.world 1, e.g. a model's world-1 gate or patch_check): passed into the
+# container (engine/tests/ext.py run_world reads it); with XX_NODE=A nothing is copied to the worker. site.local.sh
+# MODELS_DRAFT (optional): a drafter checkpoint folder of its own mounted at /draft (read only), as tools/tp2.sh.
 # Output streams here. Sandboxes are removed with: tools/agent.sh <name> --clean (or all: tools/agent.sh all --clean).
 set -uo pipefail
 cd "$(dirname "$0")/.." && . tools/qlog.sh && . tools/dev.sh
@@ -36,17 +39,20 @@ case $node in A|B|"$HN"|"$WN"|any) to=$WORKER tn=$WN ;;
   *) in_nodes "$node" || bad agent "${N_ENV}_NODE=$node: A, B, any or a node of site.local.sh NODES"
      to=$node tn=$node ;; esac
 on A "mkdir -p $D/src" && hsync -a --delete "${SYNC_X[@]}" ./ "$HEAD:$D/src/" || bad agent "copy to $HN failed"
-on A "ssh -n -o BatchMode=yes $to 'mkdir -p $D/src $D/ext' && rsync -a --delete -e 'ssh -o BatchMode=yes' $D/src/ $to:$D/src/" \
-  || bad agent "copy ${HN}→$tn failed"
+# (a run on the head only — XX_NODE=A — copies nothing to another node)
+if [ "$node" != A ] && [ "$node" != "$HN" ]; then
+  on A "ssh -n -o BatchMode=yes $to 'mkdir -p $D/src $D/ext' && rsync -a --delete -e 'ssh -o BatchMode=yes' $D/src/ $to:$D/src/" \
+    || bad agent "copy ${HN}→$tn failed"
+fi
 cmd="$(printf '%q ' "$@")"
 # unlocked runs hold the node's gpu.share lock shared: a server window (integrator) takes it exclusive, and they wait
 [ -z "$lock" ] && lock="flock -s $WORK/cache/gpu.share"
 on A "mkdir -p $D/ext"
 run() {  # run <node> <lock prefix>
-  local pt; pt=$(penv PATCHES)
+  local pt wd; pt=$(penv PATCHES); wd=$(penv WORLD)
   onn "$1" "$2 docker run --rm --name $N_STEM-agent-$n-$$ --label project=$N_PROJECT --user 1000:1000 -e HOME=/tmp \
-  -e HF_HOME=/tmp/hf -e ${N_ENV}_EXT_CACHE=/work/dev/$n/ext ${pt:+-e ${N_ENV}_PATCHES=$pt} --gpus all \
-  -v $WORK:/work -v $MODELS:/models:ro -w /work/dev/$n/src $N_IMAGE:dev $cmd"
+  -e HF_HOME=/tmp/hf -e ${N_ENV}_EXT_CACHE=/work/dev/$n/ext ${pt:+-e ${N_ENV}_PATCHES=$pt} ${wd:+-e ${N_ENV}_WORLD=$wd} --gpus all \
+  -v $WORK:/work -v $MODELS:/models:ro ${MODELS_DRAFT:+-v $MODELS_DRAFT:/draft:ro} -w /work/dev/$n/src $N_IMAGE:dev $cmd"
 }
 if [ "$node" != any ]; then run "$node" "$lock"; exit; fi
 # any: take the first free GPU lock (flock -n exits 75 when the lock is held), B first; poll every 10 s
