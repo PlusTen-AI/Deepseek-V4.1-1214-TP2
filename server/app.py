@@ -224,6 +224,10 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0, guide=None, v
     pred_max = getattr(sched, "pred_max", 0)
     pred_enc = getattr(getattr(chat, "seg", None), "encode_text", None) or getattr(chat, "encode_text", None) or \
         getattr(chat, "encode", None)
+    # MODEL: a force_ids that takes tools= (the request's tools: required's openings, when a call's opening names
+    # its tool)
+    fi = getattr(chat, "force_ids", None)
+    force_tools = fi is not None and "tools" in __import__("inspect").signature(fi).parameters
 
     async def off(fn, *a, **kw):
         """fn(*a, **kw) in the prep thread; the event loop serves the other requests meanwhile (the tokenizer lets go
@@ -607,9 +611,33 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0, guide=None, v
             # after the thinking) — here the call's opening tokens are forced there: required: <tool_calls><tool_call>;
             # named: and the name, as the template writes it (MODEL: a template without a parallel_tool_calls switch: one
             # call is enforced by the stop at </tool_call>)
-            force = chat.force_ids(named) if tc == "named" else chat.force_ids() if tc == "required" else None
+            force = chat.force_ids(named) if tc == "named" else (
+                chat.force_ids(tools=tl) if force_tools else chat.force_ids()) if tc == "required" else None
+            fsel = None
+            if force and isinstance(force[0], (list, tuple)):
+                # MODEL: openings to choose from (e.g. required where a call's opening names its tool: one a tool) —
+                # their common tokens (at least one) are forced, the reply draws the rest among them (Req.fsel)
+                alts = [list(a) for a in force]
+                n = 0
+                while all(len(a) > n for a in alts) and all(a[n] == alts[0][n] for a in alts):
+                    n += 1
+                force, fsel = alts[0][:n], [a[n:] for a in alts]
             if force and not thinking:
-                prompt = prompt + force
+                cut = getattr(rd, "off", 0)
+                if cut:
+                    # MODEL (Rendered.off): the off form's last prompt tokens, whose place the forced opening takes
+                    # — but not the opening's first tokens the prompt then ends with (its message start)
+                    base = prompt[:len(prompt) - cut]
+                    k = next(k for k in range(min(len(base), len(force)), -1, -1)
+                             if list(base[len(base) - k:]) == list(force[:k]))
+                    force = force[k:]
+                    p2 = list(base) + force
+                    if hasattr(prompt, "media"):  # (chat.Prompt: its media plan stays — the cut is after its rows)
+                        p2 = type(prompt)(p2)
+                        p2.media = prompt.media
+                    prompt, n_prompt = p2, len(base)
+                else:
+                    prompt = prompt + force
             # P146: the prompt's last tokens a next turn renders otherwise (MODEL: Rendered.tail, e.g. m5n's thinking-off
             # [THINK][/THINK]; the forced call opening after it) — the prompt-end checkpoint goes before them
             back = getattr(rd, "tail", 0)
@@ -622,19 +650,27 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0, guide=None, v
             if budget is None:
                 budget = think_cfg.get(f"budget_{level}", 0) or None if thinking else None
             extra = {"th": th, "n_prompt": n_prompt, "arr": arr, **({"ck_back": back} if back else {})}
+            if getattr(rd, "no_think", False):
+                # MODEL (Rendered.no_think): thinking off as a reply that writes its own header (e.g. a call's, whose
+                # recipient is the tool) — no thinking in it: budget 0, and a thinking header later in the reply too
+                # becomes the answer's (think_answer), as once the server closed the thinking
+                budget, extra["forced"] = 0, "off"
             pt = pred_texts(b.get("prediction")) if pred_max else []
             if pt:  # decode.prediction: a copy source beside the history (never prompt text: no cache key changes)
                 pr = await off(pred_of, pred_enc, pt, pred_max)
                 if pr is not None:
                     extra["pred"] = pr
-            if force:
-                extra["force"], extra["prefix_out"] = (None, force) if not thinking else (force, None)
-                if guide is not None:  # P808: the rest of the call under its grammar (the matcher took the opening)
+            if force or fsel:
+                extra["force"], extra["prefix_out"] = (None, force or None) if not thinking else (force, None)
+                if fsel:
+                    extra["fsel"] = fsel
+                elif guide is not None:  # P808: the rest of the call under its grammar (the matcher took the opening)
                     extra["gm"] = await off(guide.matcher, tl, named, one_call, force)
             elif guide is not None and tc == "auto" and tl:  # P808: each call the model opens, under the call grammar
                 extra["gm_arm"] = await off(guide.arm, tl)
             if tl and tc != "none" and (tc == "named" or b.get("parallel_tool_calls") is False):
                 extra["stop_tok"] = chat.call_end  # one tool block, then the reply ends
+                extra["one_call"] = True  # (header mode — chat.think_open a sequence: the forced call's message end)
             r, q = submit(prompt, b, "chat", thinking, budget, **extra)
         except (TemplateError, ValueError, KeyError, TypeError) as e:
             return err(400, str(e), getattr(e, "param", None))

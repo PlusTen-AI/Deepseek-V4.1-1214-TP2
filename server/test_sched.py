@@ -33,6 +33,16 @@ Scenes:
            Inkling, Mistral 5): a reply that answers without a block starts with the call's opening — its first token
            replaced, the rest injected (two-token opening) or nothing more (one token), plain and draft rounds (the
            engine's spec_last / step(INJECT)); the same requests without forcing are the model's own replies
+  header   a protocol whose blocks open with a header of several tokens (Scheduler.think_open a token sequence: Muse
+           Glimmer's `<|start|>assistant to=self<|message|>`; a planning model that follows what the server forces):
+           the thinking budget's end inside the body, never inside a header (budget 0: the answer header at once; 1: an
+           empty reasoning message), a reopened reasoning header → the answer's (think_answer), to=self as body text
+           kept, a header written inside an unclosed body ends the thinking, the loop guard; tool_choice forcing —
+           named after the reasoning or where the reply's header leaves the thinking one (its reasoning header too,
+           budget 0), required among two openings (the model's own pick, the first for a token neither takes),
+           thinking off (the opening ended the prompt), one call ending at the call message's end; plain and draft
+           rounds the same replies; the HTTP front: the forced opening in place of the off form (Rendered.off), the
+           openings' common tokens and rests (force_ids with tools=), one call, a stream
   grammar  P808 tool_grammar (a stand-in matcher): tool_choice forcing with the call's grammar — thinking off (the
            forced opening ends the prompt) and on (after </think>), plain and draft rounds: the reply is exactly the
            grammar's call, each constrained token drawn under its mask (spec_mask right before the draw; a round one
@@ -201,7 +211,7 @@ class Run:
     def __init__(self, slots=2, ctx=8192, chunk=256, block=0, copy=False, pool_gib=1.0, checkpoints=16, every=1024,
                  reserve=512, floor=4.0, decode_chunk=0, eng=None, mirror=None, world=2, poll_s=0.05, wait_s=30.0,
                  align=1, big=0, copy_shared=False, pack=False, inside=False, mtp=False, gather=0, gather_idle=0,
-                 drounds=1, pred=0, hard=0.0, think_open=None, think_other=(), idle=0.0):
+                 drounds=1, pred=0, hard=0.0, think_open=None, think_other=(), idle=0.0, think_answer=None):
         self.eng = eng or FakeEngine("rank0", mtp=mtp)
         if self.eng.cfg is None:
             logit = max(slots * (block + 1), 64 if copy else 0)
@@ -218,7 +228,7 @@ class Run:
                            decode_chunk=decode_chunk, msg_start=(MSG,), ckpt_align=align, chunk_big=big,
                            copy_shared=self.eng.cfg["logit_rows"] if copy_shared else 0, pack=pack,
                            ck_inside=inside, gather_ms=gather, gather_idle_ms=gather_idle, decode_rounds=drounds,
-                           prediction=pred, think_open=think_open, think_other=think_other)
+                           prediction=pred, think_open=think_open, think_other=think_other, think_answer=think_answer)
         self.t = threading.Thread(target=self.s.run, daemon=True, name="sched")
         self.t.start()
 
@@ -472,6 +482,211 @@ def scene_forcedopen():
         else:
             check(any(x[0] == iface.INJECT for x in R.calls("fill")), "plain: no fill(INJECT)")
         R.stop()
+
+
+# ---- header mode (Scheduler.think_open a token sequence: Muse Glimmer's `<|start|>assistant to=self<|message|>`) ----
+# message start, "assistant", " to", "=self", "=user", the header's end; GEN: before the prompt's last message start
+S, AS, TO, SF, US, HM, GEN = 10, 11, 12, 13, 14, 15, 8
+HDR, ANS = (S, AS, TO, SF, HM), (S, AS, TO, US, HM)  # the thinking header (think_open), the answer's (think_answer)
+RCPT = {"self": [SF], "user": [US], "A": [21000, 21001], "B": [21002]}  # recipients' tokens (tools A, B)
+BODY = {"A": [22000, 22001, 22002, 22003, 22004, 22005], "B": [22000, 22001, 22006, 22007, 22005]}  # call bodies
+OPEN = {k: [S, AS, TO] + RCPT[k] + [HM] + BODY[k][:3] for k in ("A", "B")}  # a call's forced opening (whole message)
+REASON = text(30, 301)[:12] + [TO, SF] + text(30, 302)[:16]  # (to=self as body text)
+ANSWER = text(10, 303)[:4] + [TO, SF] + text(10, 304)[:4]
+PLANS = {  # the plan's key (the prompt's token before GEN) → messages and bodies by recipient
+    30001: {"msgs": ["self", "user"], "self": REASON, "user": ANSWER},
+    30002: {"msgs": ["self", "self", "user"], "self": REASON, "user": ANSWER},
+    30003: {"msgs": ["self", "user"], "self": REASON[:12] + [TO, US, HM], "user": ANSWER},  # an unclosed body's header
+    30004: {"msgs": ["user"], "user": ANSWER},
+    30005: {"msgs": ["self", "B"], "self": REASON},
+    30006: {"msgs": ["self", "A", "B"], "self": REASON},
+    30007: {"msgs": ["self", "user"], "self": text(5, 305) * 80, "user": ANSWER},  # a thinking loop
+    30008: {"msgs": ["user", "B"], "user": ANSWER},
+}
+
+
+def hdr(rc, first=False):
+    """a message's header as the planning model writes it"""
+    return ([TO] if first else [S, AS, TO]) + RCPT[rc] + [HM]
+
+
+class HdrEngine(FakeEngine):
+    """the fake's model for a header protocol: the reply after the prompt's [GEN, S, AS] is the plan's messages — a
+    header (the first one's message start is the prompt's), the body its header's recipient names (a tool: the call's
+    body), then EOM, or EOS after an answer or the last one — and it goes on from whatever the server forced: a
+    replaced header's recipient, a forced call opening (its body's start), a closed body"""
+
+    def _next(self, s, extra, temp, seed):
+        T = s.toks + list(extra)
+        j = next((i for i in range(len(T) - 3, 0, -1) if T[i] == GEN and T[i + 1:i + 3] == [S, AS]), None)
+        plan = PLANS.get(T[j - 1]) if j is not None else None
+        if plan is None:
+            return super()._next(s, extra, temp, seed)
+        R, msgs = T[j + 3:], plan["msgs"]
+        hm = [i for i, x in enumerate(R) if x == HM]
+        eom = max((i for i, x in enumerate(R) if x == THINK_END), default=-1)
+        if not hm or eom > hm[-1]:  # a header: message len(hm)
+            i, cur = len(hm), R[eom + 1:]
+            if i >= len(msgs):
+                return EOS
+            h = hdr(msgs[i], first=i == 0)
+            return h[len(cur)] if cur == h[:len(cur)] and len(cur) < len(h) else HM
+        i, at = len(hm) - 1, hm[-1]
+        to = max(k for k in range(at) if R[k] == TO) if TO in R[:at] else at
+        rc = next((k for k, v in RCPT.items() if v == R[to + 1:at]), None)
+        body = BODY.get(rc) or plan.get(rc, [])
+        b = R[at + 1:]
+        if b == body[:len(b)] and len(b) < len(body):
+            return body[len(b)]
+        return EOS if rc == "user" or i >= len(msgs) - 1 else THINK_END
+
+
+def scene_header():
+    """header mode (Muse Glimmer: chat.think_open = the reasoning message's whole header): the budget's EOM inside the
+    body, not inside the header (budget 0: the answer header at once; 1: an empty reasoning message), a reopened
+    reasoning header → the answer's, to=self as body text untouched, a header written inside an unclosed body ends the
+    thinking, the loop guard; tool_choice forcing — named after the reasoning / where the reply's header leaves the
+    thinking one, required among two openings (the model's own choice, or the first one for a token no opening
+    takes), thinking off (the opening ended the prompt), one call ending at the call message's EOM; plain and draft
+    rounds the same reply; the HTTP front's forced opening in place of the off form, the openings' split, one call,
+    a stream"""
+    base = chat(120, 31)
+
+    def P(plan, off=()):
+        return base + [plan, GEN, S, AS] + list(off)
+    R1 = hdr("self", True) + REASON + [THINK_END] + hdr("user") + ANSWER
+    n0 = len(REASON)
+    cases = [  # (name, plan, request attrs, the reply, n_think, forced, fin)
+        ("plain", 30001, {}, R1, n0, None, "stop"),
+        ("budget n + 1", 30001, {"budget": n0 + 1}, R1, n0, None, "stop"),
+        ("budget 10", 30001, {"budget": 10}, hdr("self", True) + REASON[:9] + [THINK_END] + hdr("user") + ANSWER,
+         10, "budget", "stop"),
+        ("budget 10 reopen", 30002, {"budget": 10},
+         hdr("self", True) + REASON[:9] + [THINK_END] + list(ANS) + ANSWER, 10, "budget", "stop"),
+        ("budget 1", 30002, {"budget": 1}, hdr("self", True) + [THINK_END] + list(ANS) + ANSWER, 1, "budget", "stop"),
+        ("budget 0", 30002, {"budget": 0}, list(ANS[2:]) + ANSWER, 0, "budget", "stop"),
+        ("unclosed", 30003, {"budget": 12 + 2 + 3},
+         hdr("self", True) + REASON[:12] + [TO, US, HM] + ANSWER, 14, None, "stop"),
+        ("named A", 30001, {"force": OPEN["A"]},
+         hdr("self", True) + REASON + [THINK_END] + OPEN["A"] + BODY["A"][3:], n0, None, "stop"),
+        ("named A at once", 30004, {"force": OPEN["A"]}, [TO] + OPEN["A"][3:] + BODY["A"][3:], 0, None, "stop"),
+        ("named A budget 0", 30001, {"force": OPEN["A"], "budget": 0},  # (its reasoning header → the call's)
+         [TO] + OPEN["A"][3:] + BODY["A"][3:] + [THINK_END] + hdr("user") + ANSWER, 0, None, "stop"),
+        ("required: B", 30005, {"force": [S, AS, TO], "fsel": [OPEN["A"][3:], OPEN["B"][3:]]},
+         hdr("self", True) + REASON + [THINK_END] + OPEN["B"] + BODY["B"][3:], n0, None, "stop"),
+        ("required: none → A", 30001, {"force": [S, AS, TO], "fsel": [OPEN["A"][3:], OPEN["B"][3:]]},
+         hdr("self", True) + REASON + [THINK_END] + OPEN["A"] + BODY["A"][3:], n0, None, "stop"),
+        ("two calls", 30006, {"force": OPEN["A"]}, hdr("self", True) + REASON + [THINK_END] + OPEN["A"] + BODY["A"][3:]
+         + [THINK_END] + hdr("B") + BODY["B"], n0, None, "stop"),
+        ("one call", 30006, {"force": OPEN["A"], "one_call": True},
+         hdr("self", True) + REASON + [THINK_END] + OPEN["A"] + BODY["A"][3:] + [THINK_END], n0, None, "stop"),
+    ]
+    off = [  # thinking off: the forced opening ended the prompt (prefix_out)
+        ("off required", 30004, [TO], {"fsel": [OPEN["A"][3:], OPEN["B"][3:]]}, [TO] + OPEN["A"][3:] + BODY["A"][3:]),
+        ("off required one call", 30008, [TO], {"fsel": [OPEN["A"][3:], OPEN["B"][3:]], "one_call": True},
+         [TO] + OPEN["A"][3:] + BODY["A"][3:] + [THINK_END]),
+        ("off named one call", 30008, OPEN["A"][2:], {"one_call": True}, OPEN["A"][2:] + BODY["A"][3:] + [THINK_END]),
+    ]
+    got = {}
+    for block in (0, 4):
+        R = Run(block=block, think_open=HDR, think_answer=ANS, eng=HdrEngine("rank0"))
+        for name, plan, kw, want, nt, forced, fin in cases:
+            c = R.ask(P(plan), 200, thinking=True, **kw).wait()
+            check(c.out == want and c.fin == fin, f"block {block} {name}: reply differs at {diff(c.out, want)}: "
+                                                  f"{c.out[max(0, diff(c.out, want) - 3):][:8]} (want "
+                                                  f"{want[max(0, diff(c.out, want) - 3):][:8]}) · fin {c.fin}")
+            check(c.r.n_think == nt and c.r.forced == forced, f"block {block} {name}: n_think {c.r.n_think} (want "
+                                                              f"{nt}) · forced {c.r.forced} (want {forced})")
+            got.setdefault(name, c.out)
+        for name, plan, pre, kw, want in off:
+            c = R.ask(P(plan, pre), 200, prefix_out=list(pre), **kw).wait()
+            check(c.out == want and c.fin == "stop", f"block {block} {name}: reply differs at {diff(c.out, want)}: "
+                                                     f"{c.out[:10]} (want {want[:10]}) · fin {c.fin}")
+        c = R.ask(P(30007), 400, thinking=True).wait()  # the loop guard: EOM in place of the 256th thinking token
+        check(c.r.forced == "loop" and c.out.index(THINK_END) == 3 + 255 and c.r.n_think == 256 and
+              c.out[3 + 256:3 + 256 + 5] == hdr("user"), f"block {block} loop: forced {c.r.forced}, n_think "
+                                                         f"{c.r.n_think}, {c.out[3 + 250:3 + 266]}")
+        if block:
+            check(R.calls("spec_last"), "draft rounds: no spec_last after a replaced token")
+            check(any(x[0] == iface.INJECT for x in R.calls("step")), "draft rounds: no step(INJECT)")
+        else:
+            check(any(x[0] == iface.INJECT for x in R.calls("fill")), "plain: no fill(INJECT)")
+        R.stop()
+
+    # the HTTP front: a forced opening in place of the off form (Rendered.off), openings to choose from (force_ids with
+    # tools=), one call, a stream
+    import asyncio
+    import json
+
+    class Parser:  # every token as content "id "
+        def __init__(self, *a, **kw):
+            pass
+
+        def feed(self, toks, final=False):
+            return [("content", f"{t} ") for t in toks]
+
+    class Chat:
+        defaults, call_end = {"temperature": 0.0, "top_k": -1, "top_p": 1.0}, None
+
+        def template_kwargs(self, b):
+            return {}
+
+        def render(self, msgs, tl, thinking, level, kw):
+            return types.SimpleNamespace(reasoning=thinking, media=(), tail=0, off=0 if thinking else 3,
+                                         plan=msgs[0]["content"])
+
+        def encode_chat(self, rd):
+            return P(rd.plan, () if rd.reasoning else (TO, US, HM))
+
+        def force_ids(self, named=None, tools=None):
+            return OPEN[named] if named else [OPEN[t["function"]["name"]] for t in tools]
+
+    tools = [{"type": "function", "function": {"name": k}} for k in ("A", "B")]
+    with _app(Parser) as A:
+        A.thinking_mode = lambda b: (b["think"], None)
+        A.normalize_tools = lambda t: t
+        R = Run(block=4, think_open=HDR, think_answer=ANS, eng=HdrEngine("rank0"))
+        reqs, submit = [], R.s.submit
+        R.s.submit = lambda r: (reqs.append((r, r.force, r.prefix_out, r.fsel)), submit(r))[1]  # (as submitted)
+        app = A.build(Chat(), R.s, "fake/model", 8192)
+
+        async def ask(plan, think, tc, stream=False, **kw):
+            b = {"messages": [{"role": "user", "content": plan}], "tools": tools, "tool_choice": tc, "think": think,
+                 "max_tokens": 200, "temperature": 0, "seed": 1, "stream": stream, **kw}
+            resp = await app.routes["/v1/chat/completions"](_HttpReq(b))
+            if not isinstance(resp, dict) and not stream:
+                raise AssertionError(f"HTTP {resp.status_code}: {resp.body}")
+            if not stream:
+                return resp["choices"][0]["message"]["content"], resp["choices"][0]["finish_reason"]
+            txt, fin = "", None
+            async for line in resp.body:
+                if line.startswith("data: {"):
+                    for ch in json.loads(line[6:])["choices"]:
+                        txt += ch["delta"].get("content") or ""
+                        fin = ch["finish_reason"] or fin
+            return txt, fin
+
+        async def main():
+            return [await ask(30008, False, {"type": "function", "function": {"name": "A"}}),
+                    await ask(30004, False, "required", stream=True),
+                    await ask(30005, True, "required")]
+        res = asyncio.run(main())
+        R.stop()
+    toks = [[int(x) for x in t.split()] for t, _ in res]
+    alts = [OPEN["A"][3:], OPEN["B"][3:]]
+    want = [  # (the prompt, prefix_out, force, fsel at submit, one call, the reply's tokens)
+        (P(30008) + OPEN["A"][2:], OPEN["A"][2:], None, None, True, OPEN["A"][2:] + BODY["A"][3:] + [THINK_END]),
+        (P(30004) + [TO], [TO], None, alts, False, [TO] + OPEN["A"][3:] + BODY["A"][3:]),
+        (P(30005), None, [S, AS, TO], alts, False,
+         hdr("self", True) + REASON + [THINK_END] + OPEN["B"] + BODY["B"][3:])]
+    names = ("named, thinking off", "required, thinking off, streamed", "required, thinking on")
+    for name, (r, f0, p0, s0), (prompt, pre, force, fsel, one, out), got_t, (_, fin) in zip(names, reqs, want, toks,
+                                                                                            res):
+        check(list(r.prompt) == prompt and p0 == pre and f0 == force and s0 == fsel and r.one_call == one and
+              r.n_prompt == len(P(0)) and r.fplaced and r.stop_tok == (THINK_END if one else None),
+              f"HTTP {name}: prompt …{list(r.prompt)[-8:]} · prefix_out {p0} · force {f0} · fsel {s0} · one_call "
+              f"{r.one_call} · n_prompt {r.n_prompt} (want {len(P(0))}) · placed {r.fplaced} · stop {r.stop_tok}")
+        check(got_t == out and fin == "stop", f"HTTP {name}: tokens {got_t[:12]} (want {out[:12]}) · finish {fin}")
 
 
 def scene_grammar():
@@ -2134,7 +2349,7 @@ def scene_engines():
 
 
 SCENES = {"align": scene_align, "big": scene_big, "same": scene_same, "pack": scene_pack, "packrows": scene_packrows, "gather": scene_gather, "inside": scene_inside, "b1": scene_b1, "b2": scene_b2, "e2": scene_e2, "place": scene_place,
-          "forced": scene_forced, "forcedopen": scene_forcedopen, "grammar": scene_grammar, "drain": scene_drain, "world1": lambda: scene_world(1), "world3": lambda: scene_world(3),
+          "forced": scene_forced, "forcedopen": scene_forcedopen, "header": scene_header, "grammar": scene_grammar, "drain": scene_drain, "world1": lambda: scene_world(1), "world3": lambda: scene_world(3),
           "world4": lambda: scene_world(4), "ckdraft": scene_ckdraft, "media": scene_media, "mfree": scene_mfree,
           "pred": scene_pred, "sse": scene_sse, "lp": scene_lp, "reclaim": scene_reclaim, "idlerecl": scene_idlerecl, "hard": scene_hard, "mem503": scene_mem503, "norecl": scene_noreclaim, "ckroom": scene_ckroom,
           "stagger4": scene_stagger4, "sharedprefix": scene_sharedprefix, "pool8": scene_pool8,

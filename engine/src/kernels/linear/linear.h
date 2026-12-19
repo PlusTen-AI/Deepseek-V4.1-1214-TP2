@@ -4,7 +4,8 @@
 // gemm_tune (p004_gemm_tune.cuh) replaces the prefill tiles of split-1 shapes with faster ones, same bits. Patch P670
 // lin_split_pf (p670_lin_parts.cuh) runs the K-split shapes the base prefill kernel does not take (split > 5, before: 64-row
 // passes of the decode kernel) as one tiled launch whose split sums are folded in registers in split order, same bits.
-// Formats: MXFP8 (W8A16: bf16 activations, weights dequantized exactly e4m3·2^(s−127), fp32 accumulate) and bf16.
+// Formats: MXFP8 (W8A16: bf16 activations, weights dequantized exactly e4m3·2^(s−127), fp32 accumulate), bf16, and
+// NVFP4 W4A16 (below).
 // Note: a checkpoint layer labelled MXFP8 is W8A8 (activations MXFP8 too, docs/new-engine.md §1) — this W8A16 path
 // widens it; a new engine runs such layers on a W8A8 format kernel (kernels/gemm) and keeps this one for bf16 weights
 // (and the 12-bit copies), or for a weight-only (W8A16) label.
@@ -25,6 +26,10 @@
 // kInt8, prefill-kind kBf16), never kAuto: kAuto ties the copy to M. The INT8 copy at M > 64: a tiled GEMM
 // (int8_prefill.cuh) whose every output row is bitwise the decode kernel's (same operands, group chains, scaled adds
 // and split sums). K must be a multiple of 128.
+// NVFP4 (W4A16: a checkpoint's W4A16_NVFP4 tensors through lin_upload / lin_load_nvfp4, or lin_make_nvfp4's copy of a
+// bf16 matrix): every M — the decode kernel at M ≤ 64, above it the tiled kernels of linear_prefill.cuh (base) and
+// p004_gemm_tune.cuh (P004 on) with the decode kernel's operands (e2m1 · e4m3 · 2^-8 exact in bf16), chains, split sums
+// and one fp32 scale by g · 2^8 before the output rounding: every row bitwise the decode kernel's.
 // Several checkpoint tensors can be fused along N at upload (vLLM's local output order):
 //   e.g. qkv = q_proj ‖ k_proj ‖ v_proj   ·  gate_up = gate_proj ‖ up_proj   (MODEL: the fusions this model uses)
 // Contract (all kernels in this engine): deterministic and batch-invariant — a row's result never depends on M or on
@@ -42,7 +47,7 @@ constexpr int kMaxRows = 8192;   // M limit of lin_forward
 constexpr int kDecodeRows = 64;  // M ≤ this: skinny decode kernel; above: tiled prefill GEMM (same per-row arithmetic)
 
 struct Lin {
-  int fmt = WMat::BF16;  // WMat::BF16 | WMat::MXFP8 | WMat::NVFP4 (lin_make_nvfp4, decode only)
+  int fmt = WMat::BF16;  // WMat::BF16 | WMat::MXFP8 | WMat::NVFP4 (lin_make_nvfp4 / lin_load_nvfp4 / lin_upload)
   int n = 0, k = 0;
   void* w = nullptr;      // device, kernel layout (owned); null for a 12-bit-only Lin (kPack12Only)
   uint8_t* s = nullptr;   // device scales, kernel layout (MXFP8)
@@ -73,19 +78,24 @@ enum : int { kPack12None = 0, kPack12Both = 1, kPack12Only = 2, kInt8Both = 3, k
 enum class LinCopy : int { kAuto = 0, kBf16 = 1, kInt8 = 2 };
 // Upload this rank's slices of `names` (weights; for MXFP8 the matching `<name>_scale` = `...weight_scale` is used),
 // concatenated along N in the given order. pack12 (bf16 only): also build the P013 12-bit copy (checked bit-exact) or
-// the INT8 copy (quantized per row, so fusions along N are unchanged).
+// the INT8 copy (quantized per row, so fusions along N are unchanged). NVFP4 (a U8 `<name>` — modelopt's codes [n, k/2]
+// — with `<name>_scale` F8_E4M3 [n, k/16] and `<name>_scale_2` F32): one global scale a Lin, so every fused part's
+// `_scale_2` must be the same value (else it fails, naming the part; e.g. a checkpoint whose [q, k, v, gate] share
+// one); K splits from the shape (lin_make's rule); pack12 must be kPack12None.
 Lin lin_upload(const Weights& W, const std::vector<std::string>& names, int pack12 = kPack12None);
 // Same from host row-major bytes: w [n,k] (e4m3 or bf16), s [n,k/32] ue8m0 (MXFP8). split 0 = chosen from the shape.
 Lin lin_make(int fmt, int n, int k, const uint8_t* w, const uint8_t* s, int split = 0, int pack12 = kPack12None);
 // Tests: the P013 copy unpacked on the device to bf16 [n, k] row-major (same unpacking as the decode kernel).
 void lin_pack12_unpack(const Lin& L, bf16* out, cudaStream_t s);
-// NVFP4 copy of a bf16 [n, k] matrix (quantized here; k % 256 == 0), for draft-only weights: decode kernel only (M ≤ 64).
+#define PLUS_LIN_NVFP4_ALL_M 1  // NVFP4 Lins take every M (tests: a binding's guard; lib_check: the feature token)
+// NVFP4 copy of a bf16 [n, k] matrix (quantized here; k % 256 == 0), e.g. for draft-only weights.
 // split: the K splits (summed in fixed order in a cluster, as lin_make's) — 1 (default: as before), 0 = from the shape
 // (lin_make's rule: a matrix of fewer than 32 64-row blocks gets more CTAs), or a count that divides k / 256.
 Lin lin_make_nvfp4(int n, int k, const bf16* w, int split = 1);
 // The same Lin from NVFP4 already quantized (modelopt's stored form: codes [n][k / 2], element 2j the low nibble of
-// byte j; e4m3 scales [n][k / 16]; global scale g — w = e2m1 · e4m3 · g); host pointers. Decode kernel only (M ≤ 64).
-Lin lin_load_nvfp4(int n, int k, const uint8_t* codes, const uint8_t* scales, float g);
+// byte j; e4m3 scales [n][k / 16]; global scale g — w = e2m1 · e4m3 · g); host pointers. split as lin_make_nvfp4's (1:
+// as before; 0 = from the shape).
+Lin lin_load_nvfp4(int n, int k, const uint8_t* codes, const uint8_t* scales, float g, int split = 1);
 void lin_free(Lin& L);
 
 // x [M, k] bf16 row-major, 16-byte aligned; M ≤ kMaxRows. No workspace or global state (split-K partials are reduced
@@ -107,7 +117,8 @@ void lin_forward_f32_pair(const Lin& A, const Lin& B, const bf16* x, float* ya, 
 // lin_split_pf (M > 128, one x shared: the tiled K-split kernel) — else lin_forward for each. Same bits as the latter.
 void lin_forward_parts(const Lin* const* Ls, const bf16* const* xs, bf16* const* ys, int n, int M, cudaStream_t s);
 
-// Tests only: force the P004 gemm_tune tile (-1 = automatic, 0 = 128×128, 1 = 128×64); applies while the patch is on.
+// Tests only: force the P004 gemm_tune tile (-1 = automatic, 0 = 128×128, 1 = 128×64, 2 = 128×64 with 5 stages: NVFP4
+// only); applies while the patch is on.
 void lin_p004_tile(int t);
 // Tests only: force the P098 prefill tile (-1 = automatic, 0 = 128×128, 1 = 128×64).
 void lin_p098_tile(int t);
@@ -115,5 +126,12 @@ void lin_p098_tile(int t);
 void lin_q8_tile(int t);
 // Tests only: P114 / P115 warps a CTA (0 = automatic; 1, 2, 4 forced — same bits).
 void lin_p114_warps(int w);
+// Tests only: P2924 lin_mid (NVFP4, split 1, ≥ 2 tiles an SM, 17 … 256 rows: one wave of balanced CTAs — same bits).
+// lin_mid_cands: its launch shapes for (L, M) as {NT, k32 blocks a stage, stages, CTAs an SM, row groups, column parts,
+// warps a CTA, 1 if the rule's choice}; lin_mid_force: −1 = the rule's choice, ≥ 0 = that candidate (while the patch is
+// on; any M ≥ 1). Tests only: P004's NVFP4 tile forced 2 = Small with 5 stages (lin_p004_tile).
+#define PLUS_LIN_MID 1
+std::vector<std::vector<int>> lin_mid_cands(const Lin& L, int M, bool f32);
+void lin_mid_force(int c);
 
 }  // namespace PLUS_NS

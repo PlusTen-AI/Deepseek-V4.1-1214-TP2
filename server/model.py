@@ -166,6 +166,21 @@ EXTRA_FILES = (
 PREFILL_8BIT = ("fp8",)
 PREFILL_ATTN_FP8 = False
 
+# ./start.sh --ablit (server/control.py): the uncensored variant — paths.weights = <pack>-ablit, the pack folder with the
+# pack repo's ablit/ files over a hard-linked copy (README "Weights"); a paths.weights already ending in it stays.
+# → (settings, what to do when that folder is missing)
+ABLIT_SUFFIX = "-ablit"
+
+
+def ablit_sets(S):
+    w = str(S["paths"]["weights"] or "").rstrip("/")
+    if not w:
+        raise ValueError("--ablit: set paths.weights (the pack's folder) first")
+    src = w[:-len(ABLIT_SUFFIX)] if w.endswith(ABLIT_SUFFIX) else w
+    return ([f"paths.weights={src + ABLIT_SUFFIX}"],
+            f"make it on both nodes: `cp -al {src} {src + ABLIT_SUFFIX}`, then copy the files of the pack repo's ablit/ "
+            "over the copy (README \"Weights\")")
+
 # memory: the start check reads MemAvailable (GB10's CUDA reclaims the page cache), kvguard / /health / mem_free too
 MEM_FIELD = "MemAvailable"
 # memory per rank — what the start check leaves for a rank before its KV pool, measured 12-18 (A–B dev server, served

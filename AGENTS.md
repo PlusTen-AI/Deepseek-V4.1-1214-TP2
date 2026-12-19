@@ -156,6 +156,11 @@ Tell the person:
 
 - **Update:** `git pull --ff-only && ./start.sh restart`. A changed `docker/Dockerfile` means a new image tag, built
   at that start; the old tag stays until the person removes it (`docker image ls dsv41-plus` on both machines).
+- **Uncensored variant** (only if the person asks for it; README "Weights"): on both machines `cp -al <pack folder>
+  <pack folder>-ablit` and copy the files of the pack repo's `ablit/` over the copy; then `./start.sh --ablit` (a
+  llama-swap command line the same) takes `<pack folder>-ablit` with `paths.weights` left on the pack — normal
+  `[ablit] on (--ablit) · paths.weights = …-ablit`. Tell the person that refusals are removed and its use is their
+  responsibility.
 - **Remove:** `./stop.sh`, then on both machines `docker rmi` the `dsv41-plus` tags and delete the repo folder (its
   `.work/` holds the build, caches and logs). Ask before deleting the pack or the `dsv41-orig` folder.
 - **Changing the engine itself** is a different job: read [docs/design.md](docs/design.md),

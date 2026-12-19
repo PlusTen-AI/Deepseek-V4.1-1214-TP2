@@ -40,7 +40,7 @@ cp serve.local.toml.example serve.local.toml   # the worker, its CX7 address, th
 ./stop.sh          # drains, stops both, reports that nothing is left behind
 ```
 
-**Engine: Plus 1.0.6** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
+**Engine: Plus 1.0.7** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
 
 ## Why this engine
 
@@ -135,6 +135,9 @@ only what differs in `serve.local.toml` ([serve.local.toml.example](serve.local.
 | `server.context` | `1048576` | Tokens a request at most (the model's limit) |
 | `server.prefill_8bit` | `"off"` | `"fp8"`: [FP8 prompt chunks](#fp8-prompt-chunks) |
 | `decode.draft` | `true` | Speculative decoding with DSpark (`false`: plain decoding) |
+
+`./start.sh --ablit` serves the [uncensored variant](#weights): `paths.weights` + `-ablit` (the folder made from the
+pack's `ablit/`; the start stops with how to make it when it is missing). `--set` still wins.
 
 API: `/v1/chat/completions` (streaming, thinking, tools, images), `/v1/completions`, `/v1/models`, `/tokenize`,
 `/detokenize`, `/version`, `/health`, `/metrics` (vLLM's names). Thinking is on by default; `reasoning_effort` `none`

@@ -41,6 +41,21 @@
 //                skeleton's 16-B lane words: the same 4-bit codes, 1 B a weight on the device. (GLM-5.3's RedHat
 //                pack: the dense MLPs of layers 0–2. Routed experts stay packed 4-bit: kernels/expert
 //                fmt_mxfp4_a8.cuh, the same arithmetic.)
+//   kGemmNv4A4 : (compiled in when the model's TU defines PLUS_GEMM_NV4 1 before gemm_impl.cuh; its own kernels,
+//                gemm_nv4.cuh) NVFP4 W4A4 as labelled — modelopt `NVFP4` with a static input_scale: e2m1 codes U8
+//                [n, k/2] (the lower k in the low nibble) · e4m3 weight_scale [n, k/16] · fp32 weight_scale_2 · fp32
+//                input_scale. The activation NVFP4 by the official rule with the static global scale gs = 1 /
+//                input_scale (kernels/expert fmt_nvfp4_a4.cuh block_scale / e2m1x2: GLM's verified W4A4 arithmetic),
+//                m16n8k64 kind::mxf4nvf4.block_scale scale_vec::4X with both ue4m3 scales in hardware, the k64 steps in
+//                ascending k straight into one fp32 accumulator from 0, out = acc · α (α = input_scale ·
+//                weight_scale_2; a merged weight: the max of each over its parts — SGLang ModelOptFp4LinearMethod).
+//                Glimmer's dense FFN gate‖up / down. Prefill: k_pf, gemm_model().nv4_pf2 (P2920) k_pf2 or nv4_pf4
+//                (P2921) k_pf4 (the same chains in other schedules: same bits); a dec-kind call of a split-1 weight past
+//                the P2923 rule's rows (gemm_model().nv4_dec_pf) as one prefill launch instead of 128-row dec passes.
+//                Notes beside gemm_nv4.cuh's own rules: dec ==
+//                prefill bitwise where L.split == 1 (every Glimmer shape); several weights in one call run one launch
+//                each (same bits); no in-CTA quantization of a bf16 activation (the call quantizes it first into the
+//                GemmWs, or the producer writes NVFP4: gnv4::q16); `chain` is not read.
 //
 // One arithmetic rule a regime, fixed by (format, n, k) alone (deterministic, batch-invariant):
 //   · weight rows are the MMA's A side (16-row tiles, packed at upload), tokens the B side (n8 tiles);
@@ -75,7 +90,8 @@
 //   ≤ 64 rows, 64 above.
 // - Prefill: 128×128 / 128×64 / 256×64 tiles, 2–4-stage cp.async pipelines, grouped raster, group chaining (chain =
 //   true: the activation before griddepcontrol.wait, the wait before the store), lanes-friendly (no collectives);
-//   MXFP8 W8A8 in ERNIE P1007's inner-loop form (gemm_model().pf_mx2), fp8b in its form (pf_fb2).
+//   MXFP8 W8A8 in ERNIE P1007's inner-loop form (gemm_model().pf_mx2) or, built with PLUS_GEMM_PFMX4, at long K on
+//   256 × 128 warp-specialized tiles (pf_mx4: gemm_pfmx4.cuh), fp8b in its form (pf_fb2).
 // - Tests: common engine/tests/test_gemmlib.py (random weights: rows alone == batched, prefill chunk invariance, e8b
 //   dec == prefill, ms a regime); a model's own (GLM engine/tests/test_gemm.py: its shapes vs torch).
 #pragma once
@@ -87,7 +103,7 @@
 
 namespace PLUS_NS {
 
-enum GemmFmt : int { kGemmFp8b = 2, kGemmMxfp8A8 = 3, kGemmFp8e8 = 4, kGemmMx4A8 = 5 };
+enum GemmFmt : int { kGemmFp8b = 2, kGemmMxfp8A8 = 3, kGemmFp8e8 = 4, kGemmMx4A8 = 5, kGemmNv4A4 = 6 };
 enum GemmKind : int { kGemmDec = 0, kGemmPrefill = 1 };  // the step's kind: verify / draft / decode vs prompt chunk
 enum GemmEpi : int {
   kEpiBf16 = 0,  // y bf16 [M, n] = bf16(v)
@@ -110,6 +126,10 @@ enum GemmEpi : int {
                   // squared (Mistral 5's dense / shared FFN, gemm_fmt.cuh relu2c), c = gemm_model().relu2_c
 };
 #define PLUS_GEMM_API_MXBC 1  // (this contract has kEpiRelu2, GemmModel::mx_bc / relu2_c, gemm_mx8_from_bf16)
+#define PLUS_GEMM_API_NV4 1   // (this contract has kGemmNv4A4, GemmLin::alpha / gs / rgs, GemmOut::qnext, gemm_act_quant_nv4)
+#define PLUS_GEMM_API_NV4PF2 1  // (this contract has GemmModel::nv4_pf2 / nv4_pf4 / nv4_gluq_s and gemm_test_nv4_pf)
+#define PLUS_GEMM_API_NV4DEC 1  // (this contract has GemmModel::nv4_dec_pf and gemm_test_nv4_dec)
+#define PLUS_GEMM_API_PFMX4 1  // (this contract has GemmModel::pf_mx4: prefill tile config 6)
 // e8b: an op on the activation before its quantization (GemmAct::pro, gemm_e8_ops.cuh) — the bytes the act quant would
 // write from the op's own kernel's bf16 output
 enum GemmPro : int {
@@ -134,9 +154,21 @@ struct GemmModel {
   bool gluq_dec = true;  // dec kind kEpiGluQ: the last CTA of each quantization group quantizes the SwiGLU rows (GLM P1015)
                          // — else a gemm_act_quant launch after the GEMM
   bool pf_mx2 = true;    // mxfp8_a8 prefill M > 512: ERNIE P1007's inner-loop form (GLM P1101)
+  bool pf_mx4 = false;   // P2941: mxfp8_a8 prefill M > 512 at k ≥ 4096 on 256 × 128 tiles with the copies and the MMAs
+                         // decoupled (gemm_pfmx4.cuh: a producer warpgroup, full / empty mbarriers — nv4 P2921's form;
+                         // built with PLUS_GEMM_PFMX4 1), before pf_mx2 — same bits
   bool pf_fb = true;     // fp8b prefill M > 512: 2 stages of 128 k, rows swizzled (GLM P1014)
   bool pf_fb2 = true;    // fp8b prefill M > 512, not kEpiGluQ: P1101's form (GLM P1016; before pf_fb)
   bool tune = true;      // P900 tune: the dec token tile and the prefill tile config from the model's table (core/tune.h)
+  bool nv4_pf2 = false;  // P2920: nv4_a4 prefill in GLM P1101's inner-loop form (gemm_nv4.cuh k_pf2, 128 × 128, 2 CTAs
+                         // an SM) instead of k_pf — same bits
+  bool nv4_pf4 = false;  // P2921: nv4_a4 prefill as k_pf4 (256 × 128, a producer warpgroup, full / empty mbarriers),
+                         // before P2920 — same bits
+  bool nv4_gluq_s = false;  // P2922: with P2921, kEpiGluQ through bf16 h rows in shared memory and one q16 a 16-feature
+                            // block (no shuffles) — the same bytes
+  bool nv4_dec_pf = false;  // P2923: nv4_a4 dec-kind calls of a weight without a K split from the rule's rows on as one
+                            // prefill-kernel launch (gemm_impl.cuh nv4_dec_route) instead of 128-row dec passes (each
+                            // reading the weights again) — same bits (split 1: one chain over K either way)
   // e8b schedules (gemm_e8*.cuh; ERNIE's patches; off: the next schedule down, at the bottom the base kernel)
   bool e8_dec = true;       // P1000: M ≤ 32 weights streamed to registers, K splits summed in a cluster
   bool e8_pf = true;        // P1001: M > 32 64 × 128 tiles, the split chains in one CTA
@@ -176,17 +208,26 @@ GemmModel gemm_model();
 //      mx4_a8: w as fp8b's (kPackNat) with each byte an e2m1 code in bits 5:2; s as mxfp8_a8's ue8m0 layout
 //   groups (e8b): block-diagonal over `groups` equal row groups — group j's rows read activation block j (GemmAct gx /
 //        gs; ERNIE's wo_a)
+//   nv4_a4: w [npad/16][k/64][512 B] — 16-row tile T, k64 step kb, lane (g, t) 16 B = row 16T+g code bytes 32kb+4t … |
+//        row 16T+g+8 same | row 16T+g bytes 32kb+16+4t … | row 16T+g+8 same (kPackNat on the byte rows: the m16n8k64
+//        A fragment); s [npad/16][k/64][16 rows][4 B] — row r's ue4m3 scales of k16 blocks 4kb … 4kb+3 as stored;
+//        glu as above; alpha / gs / rgs below
 struct GemmLin {
   int fmt = 0, n = 0, k = 0, npad = 0, split = 1, glu = 0, groups = 1;
   uint8_t* w = nullptr;
   uint8_t* s = nullptr;
+  // kGemmNv4A4: out = acc · α (glu: gate half alpha[0], up half alpha[1]); the activation's global scale gs = 1 /
+  // input_scale and rgs = fp32(1 / gs) (gemm_upload sets them by the official rule; gemm_make leaves 1)
+  float alpha[2] = {1.f, 1.f};
+  float gs = 1.f, rgs = 1.f;
 };
 
 // From host bytes: w e4m3 [n, k] row-major (mx4_a8: e2m1 codes one a byte, bits 5:2); s mxfp8_a8 / mx4_a8 ue8m0
 // [n, k/32], fp8b / e8b fp32 per part: parts (row counts
 // summing to n, each a multiple of 128 but the last) with scales [cdiv(part, 128), k/128] (a fused q_a ‖ kv_a: two
 // parts). glu: rows [gate n/2 ‖ up n/2] (parts as given). split 0: from the shape (the format's split rule: fp8b /
-// mxfp8_a8 ≤ 8, e8b ≤ 16). groups (e8b): GemmLin::groups.
+// mxfp8_a8 ≤ 8, e8b ≤ 16). groups (e8b): GemmLin::groups. nv4_a4: w = e2m1 codes [n, k/2] bytes, s = one ue4m3 [n, k/16]
+// (k % 256 == 0; split rule: 256-k units ≤ 8); alpha / gs / rgs stay 1 (the caller sets them).
 GemmLin gemm_make(int fmt, int n, int k, const uint8_t* w, const std::vector<const void*>& s,
                   const std::vector<int>& parts, int glu = 0, int split = 0, int groups = 1);
 // This rank's slices of `names` ("…weight"; "…weight_scale" or "…weight_scale_inv" beside each: U8 → MXFP8 W8A8, F32 →
@@ -197,6 +238,10 @@ GemmLin gemm_make(int fmt, int n, int k, const uint8_t* w, const std::vector<con
 // A BF16 "…weight" with an F32 "…qscale_weight" [n, k/32] beside it (Mistral 5's MXFP8 trunk: BF16 master weights and
 // power-of-two block scales) → kGemmMxfp8A8 through gemm_mx8_from_bf16, as the official load does (the qscale sliced
 // like its weight: rows for a column split, k/32 columns for a row split).
+// A U8 "…weight" with "…weight_scale" F8_E4M3 [n, k/16], "…weight_scale_2" F32 and "…input_scale" F32 beside it
+// (modelopt NVFP4, the `NVFP4` label) → kGemmNv4A4 with the official factors over the names (SGLang
+// ModelOptFp4LinearMethod.process_weights_after_loading): is = max input_scale, ws2 = max weight_scale_2, α = is · ws2
+// (both halves), gs = 1 / is, rgs = 1 / gs (fp32). Without input_scale (`W4A16_NVFP4`) it fails: kernels/linear.
 GemmLin gemm_upload(const Weights& W, const std::vector<std::string>& names, int glu = 0, int fp8 = kGemmFp8b,
                     int groups = 1);
 // The official load of such a weight (Mistral's fork mistral_large5/nvidia/model.py:133-181 quantize_weight_to_mxfp8):
@@ -214,6 +259,9 @@ void gemm_free(GemmLin& L);
 // e8b with x: pro (GemmPro) an op on x first (pw / pld its operand); xq / xqs / ldxq where x (or the op's result) is
 // quantized when the call does not do it in the CTA (the caller's buffers: a later call may read them; else the
 // GemmWs). gx / gs: a grouped weight's activation block j at q + j·gx bytes, its scales qs + j·gs bytes.
+// nv4_a4: q = e2m1 codes [M, ldq] (k / 2 bytes a row, the lower k in the low nibble), qs = ue4m3 [M, ldqs words] (4
+// bytes a token a k64 step; ldqs 0: ldq / 32), quantized with the weights' gs (every weight of the call the same);
+// x bf16: the call quantizes it into the GemmWs first (gemm_act_quant_nv4).
 struct GemmAct {
   const bf16* x = nullptr;
   int ldx = 0;
@@ -251,6 +299,9 @@ struct GemmOut {
   uint8_t* q = nullptr;  // kEpiGluQ, kEpiQ32, kEpiMulQ, kEpiActQ: e4m3 [M, ldq], qs as GemmAct's
   void* qs = nullptr;
   int ldq = 0;  // (e8b: 0 = ldy)
+  // kGemmNv4A4 kEpiGluQ: the weight that reads q (its gs / rgs quantize h); q codes [M, ldq] (ldq % 16 == 0, ≥ n / 4),
+  // qs ue4m3 [M, ldq / 8] (GemmAct's nv4 layout with the default ldqs)
+  const GemmLin* qnext = nullptr;
 };
 // e8b: a side op of the model's (GemmHooks::aux_rows; ERNIE: the kv RMSNorm y [M, n] = bf16(norm(x)) with weight w)
 // in the same launch as the call's GEMMs (M ≤ 8: an extra unit of the dec launch) or as its activation op's
@@ -265,7 +316,8 @@ struct GemmAux {
 
 // Per-stream scratch, reserved at load whatever the call mix (a call never allocates): the activation quantization of
 // up to max_rows × max_k, the SwiGLU rows of a dec-kind kEpiGluQ (≤ 128 rows × max_d), e8b's split partials (part:
-// ≥ gemm_ws_part of every call; 128-byte aligned).
+// ≥ gemm_ws_part of every call; 128-byte aligned). nv4_a4 quantizes a bf16 activation into q alone: codes [M, k/2] at q,
+// scales [M, k/16] at q + max_rows · max_k / 2.
 struct GemmWs {
   uint8_t* q = nullptr;
   void* qs = nullptr;  // 4 bytes a token a 128-k group
@@ -295,6 +347,10 @@ inline void gemm(int kind, const GemmOut& o, const GemmAct& a, int M, GemmWs& ws
 // format's rule (gemm_act.cuh) — fp8b / mx4_a8 ActF32, qs fp32 [M, ldq / 128]; mxfp8_a8 ActMx, qs ue8m0 [M, ldq / 32] (PDL
 // launch); e8b ActE8, qs UE8M0 bytes [M, ldq / 128] (= gemm_act_quant_e8 at G 128).
 void gemm_act_quant(int fmt, const bf16* x, int ldx, int M, int k, uint8_t* q, int ldq, void* qs, cudaStream_t s);
+// kGemmNv4A4 (gemm_act_quant refuses it: the rule needs the weight's gs): x bf16 [M, L.k] (ldx % 8 == 0) → q codes
+// [M, ldq] (L.k / 2 bytes a row, ldq % 16 == 0) + qs ue4m3 [M, ldqs words] (0: ldq / 32), L's gs / rgs (PDL launch)
+void gemm_act_quant_nv4(const GemmLin& L, const bf16* x, int ldx, int M, uint8_t* q, int ldq, uint8_t* qs, int ldqs,
+                        cudaStream_t s);
 // The UE8M0 rule (ActE8) at G 128 or 32 (an MXFP8 activation by the same rule: ERNIE's MoE latent): q e4m3 [M, ldq],
 // qs UE8M0 bytes [M, ldq / G] (built with PLUS_GEMM_E8)
 void gemm_act_quant_e8(const bf16* x, int ldx, int M, int k, int G, uint8_t* q, int ldq, uint8_t* qs, cudaStream_t s);
@@ -310,5 +366,11 @@ int gemm_test_pf_cfg(int cfg);  // force a prefill tile config (−1: the rule);
 enum GemmTestE8 : int { kTestE8Seq = 0, kTestE8Mid = 1, kTestE8Pfn = 2 };
 int gemm_test_e8(int what, int v);  // e8b: seq's config 0–6 (−1: the rule), mid's token tile 32 / 64 / 128 (0: the rule),
                                     // dec / mid's L2 prefetch depth (k32 blocks); returns the previous value
+int gemm_test_nv4_pf(int f);  // nv4_a4: every prefill call's form (gemm_impl.cuh: 0 k_pf, 1 P2920's, 4 P2921's, 5 + P2922; with
+                              // PLUS_GEMM_NV4_TEST_FORMS the knockouts form + 10 · KO; −1: the rule); returns the previous
+                              // value
+int gemm_test_nv4_dec(int f);  // nv4_a4: every dec-kind call's path (P2923's route: −2 the rule, −1 the dec kernel's 128-row
+                               // passes, ≥ 0 that prefill form — a weight with a K split always the dec kernel); returns the
+                               // previous value
 
 }  // namespace PLUS_NS

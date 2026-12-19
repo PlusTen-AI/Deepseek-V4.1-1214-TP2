@@ -67,6 +67,19 @@ opening tokens follow </think> at once (thinking on) or end the prompt (thinking
 (MODEL: chat.think_open, e.g. a message header before its thinking block) counts only inside its thinking blocks; with
 MODEL: chat.think_answer, a thinking the server closed (or whose budget is spent) is not opened again — the opener of
 another thinking block becomes the answer block's (else the model thinks on in a new block past the budget).
+A protocol whose blocks open with a header of several tokens (MODEL: chat.think_open a token sequence — a thinking
+block's whole header, its last token the header's end, e.g. Muse Glimmer's `<|start|>assistant to=self<|message|>`;
+think_end closes any block): the reply's headers are followed token by token (Req.hk; the reply's first header starts
+where the prompt's end leaves it); only a thinking block's body counts, a header that leaves the thinking header's
+tokens (or a header written inside an unclosed body, as its end token comes) opens a block of another kind and ends the
+thinking; think_answer (a sequence too) takes a thinking header's place from the token where the two part (the rest of
+the answer header forced after it); the budget's and the loop guard's think_end comes inside the body, never inside a
+header. tool_choice forcing there: the call's opening (a whole message, header first) in place of the token where the
+reply's header leaves the thinking header (the rest forced after it), or after think_end closes the thinking body; a
+choice of openings (MODEL: force_ids gives one a tool — required) forces their common tokens, then each drawn token
+must fit one of them (a token that fits none: the first opening's in its place) until one is left, whose rest is forced
+(Req.fsel); one call (named, parallel_tool_calls false: Req.one_call) ends the reply at think_end once the opening is
+placed. think_other is not read there.
 
 Draft rounds (decode.draft; block = the model's drafts a round, server/model.py DRAFTS): the decode step is
 a speculative round over every decoding sequence — the drafts for each (made at the end of the previous round) are
@@ -278,6 +291,15 @@ class Req:
         # reply's answer began outside a thinking block — its first token was replaced by force[0] (_think)
         self.force, self.prefix_out, self.stop_tok, self.inj = None, None, None, None
         self.force_sub = False
+        # (Scheduler.think_hdr set — a header of several tokens) hk: the thinking header's tokens matched in the header
+        # being written (−1: a header of another kind, None: inside a body); hk0: where the prompt's end leaves the
+        # reply's first header; htail: the reply's last tokens (as many as the header); force_rest: tokens to force next
+        # (the rest of a placed opening or of the answer header); fsel: the openings' rests still to choose from
+        # (tool_choice among several openings, drawn token by token once their common tokens are placed); one_call:
+        # one call only (named, parallel_tool_calls false: think_end ends the reply once the opening is placed —
+        # fplaced)
+        self.hk, self.hk0, self.htail, self.force_rest, self.fsel = None, 0, [], None, None
+        self.one_call = self.fplaced = False
         # P808: the call's grammar matcher (grammar.Matcher: mask() → bytes, accept(tokens) → bool, done) — active once
         # the forced opening is placed (force None); gm_pend: a mask was sent and no draw has used it yet; gm_arm
         # (tool_choice auto, grammar.Arm: trig, new()): no matcher until the model draws trig, then gm = a new one
@@ -461,6 +483,16 @@ class Scheduler:
         # MODEL: (with think_open) the answer block's opener, put in place of a thinking block's opener once the
         # server closed the thinking (budget, loop guard) or the budget is spent (None: another block may follow)
         self.think_answer = think_answer if think_open is not None else None
+        # MODEL: think_open a token sequence — a thinking block's whole header (its last token the header's end): the
+        # header mode (_think_hdr); think_answer a sequence too, parting from it at ans_j (None: no answer header)
+        self.think_hdr = tuple(think_open) if isinstance(think_open, (tuple, list)) else None
+        self.ans_j = None
+        if self.think_hdr is not None and self.think_answer is not None:
+            self.think_answer = A = tuple(self.think_answer)
+            j = next((i for i, (x, y) in enumerate(zip(self.think_hdr, A)) if x != y), None)
+            if j is None:  # (one a prefix of the other: no token where the answer header takes over)
+                raise ValueError(f"think_answer {A} does not part from think_open {self.think_hdr}")
+            self.ans_j = j
         self.block = block  # draft tokens per round (0 = plain decoding; the engine's draft_init has run)
         self.peek = getattr(eng, "eng", eng)  # reads that change nothing (the drafts) skip the command link
         # P168 copy drafts (decode.copy, with draft rounds): the matcher (rank 0 only; its drafts go as arguments)
@@ -529,6 +561,8 @@ class Scheduler:
         return self._an
 
     def submit(self, r):
+        if self.think_hdr is not None:
+            self._hdr_init(r)
         self.inbox.put(r)
         k = getattr(r, "arr", None)
         if k is not None:  # (after the put: the loop always sees the request or its arrival)
@@ -1205,6 +1239,8 @@ class Scheduler:
 
     def _think(self, r, t):
         """Thinking budget / loop guard: t, or </think> in its place."""
+        if self.think_hdr is not None:
+            return self._think_hdr(r, t)
         if t == self.think_open and self._no_reopen(r):  # (think_answer) the answer block's opener instead
             if r.thinking:
                 r.thinking, r.forced = False, r.forced or "budget"
@@ -1234,6 +1270,129 @@ class Scheduler:
                     t, r.thinking, r.forced = self.think_end, False, why
         return t
 
+    # ---- header mode (MODEL: chat.think_open a token sequence) -----------------------------------------------------
+    def _hdr_init(self, r):
+        """(submit) where r's reply starts: a thinking reply in the header its prompt's end leaves (hk0 = the longest
+        start of the thinking header the prompt ends with), any other inside a body; a forced opening that ended the
+        prompt (thinking off, no choice left) is placed"""
+        O, p = self.think_hdr, r.prompt
+        if r.thinking:
+            r.hk0 = max(k for k in range(len(O)) if k <= len(p) and list(p[len(p) - k:]) == list(O[:k]))
+            r.hk = r.hk0
+        else:
+            r.hk0, r.hk = 0, None
+        if r.prefix_out and r.fsel is None:
+            r.fplaced = True
+        if r.fplaced and r.one_call and r.stop_tok is None:
+            r.stop_tok = self.think_end
+
+    def _hdr_step(self, r, t):
+        """the header state after t (emitted or forced; nothing replaced here): hk follows the thinking header; its
+        whole header opens a thinking body (a thinking reply), a header that leaves it — or one written inside an
+        unclosed body, as its end token comes — a block of another kind (the thinking ends); think_end closes a body"""
+        O = self.think_hdr
+        r.htail = (r.htail + [t])[-len(O):]
+        k = r.hk
+        if t == self.think_end:  # a body (or a bare header) closed: the next header begins
+            if r.thinking and k is None:
+                r.think_pre = True
+            r.hk = 0
+        elif k is None:
+            if t == O[-1] and r.thinking:  # a header inside an unclosed body: what follows is the kind it names
+                n = len(O) - r.hk0
+                if r.htail[-n:] == list(O[-n:]):
+                    r.think_pre = False
+                else:
+                    r.thinking = False
+        elif k >= 0 and t == O[k]:
+            if k + 1 == len(O):
+                r.hk = None
+                if r.thinking:
+                    r.think_pre = False
+            else:
+                r.hk = k + 1
+        else:  # a header of another kind
+            r.thinking = False
+            r.hk = None if t == O[-1] else -1
+
+    def _think_hdr(self, r, t):
+        """(header mode) t, or the server's token in its place: inside a thinking body the budget's / loop guard's
+        think_end; in a header the answer header from the token where it parts from the thinking header (the server
+        closed the thinking, or its budget is spent: think_answer) or the call's opening from the token where the
+        reply's header leaves the thinking header (tool_choice forcing; its rest is forced next — force_rest); once the
+        forced opening's common tokens are placed, a token among the openings' (fsel)"""
+        O, k = self.think_hdr, r.hk
+        if r.fsel is not None and r.force is None:
+            t = self._fsel_take(r, t)
+        elif k is None:
+            if r.thinking and not r.think_pre and t != self.think_end and t != O[-1]:
+                r.n_think += 1
+                r.think_tok(t)
+                why = ("budget" if r.budget is not None and r.n_think >= r.budget else
+                       "loop" if self.loop_guard and r.looping() else None)
+                if why and t not in self.eos:
+                    t, r.forced = self.think_end, why  # (the step below: the body closed, the thinking ends)
+                    r.thinking = False
+                    r.think_pre = True
+        elif k >= 0 and t != self.think_end:
+            reopen = t == O[k] and k == self.ans_j and self._no_reopen(r)  # (a thinking header it may not write)
+            F = r.force
+            if (t != O[k] or reopen) and F is not None and list(F[:k]) == list(O[:k]) and \
+                    (k < len(F) or r.fsel is not None):
+                # the answer would begin here: the forced opening in its place (one that does not fit the header so far:
+                # after the next think_end)
+                r.force = None
+                if k < len(F):
+                    t, r.force_rest = F[k], list(F[k + 1:])
+                    r.fplaced = r.fsel is None
+                elif r.fsel is not None:  # (the common tokens are written already: the choice starts at t)
+                    t = self._fsel_take(r, t)
+            elif reopen:
+                if r.thinking:
+                    r.forced = r.forced or "budget"
+                t, r.force_rest = self.think_answer[k], list(self.think_answer[k + 1:])
+        self._hdr_step(r, t)
+        return t
+
+    def _fsel_take(self, r, t):
+        """(tool_choice among several openings, their common tokens placed) t if some opening's rest goes on with it,
+        else the first one's token; the openings that fit stay — their common tokens next are forced (all of the last
+        one left: placed)"""
+        alts = r.fsel
+        if not any(a[0] == t for a in alts):
+            t = alts[0][0]
+        alts = [a[1:] for a in alts if a[0] == t]
+        if alts and all(alts):
+            c = alts[0] if len(alts) == 1 else []
+            if len(alts) > 1:
+                while len(c) < min(map(len, alts)) and all(a[len(c)] == alts[0][len(c)] for a in alts):
+                    c.append(alts[0][len(c)])
+            if c:
+                r.force_rest = list(c)
+                alts = [a[len(c):] for a in alts]
+        if not alts or not all(alts):  # one opening placed in full
+            r.fsel, r.fplaced = None, True
+        else:
+            r.fsel = alts
+        return t
+
+    def _take_hdr(self, r):
+        """(header mode, _take) the tokens forced next: the rest of a placed opening / of the answer header, or a forced
+        opening after think_end (a body closed: the thinking's, or one of another kind when the reply's header could
+        not take the opening)"""
+        if r.force_rest is not None:
+            rest, r.force_rest = r.force_rest, None
+        elif r.force and r.last == self.think_end:
+            rest, r.force = list(r.force), None
+            r.thinking = False
+            r.fplaced = r.fsel is None
+        else:
+            return
+        if rest:
+            r.state, r.inj = "inject", rest
+            for x in rest:
+                self._hdr_step(r, x)
+
     def _deliver(self, r, t):
         """A new token t (not run yet): thinking budget / loop guard, tool_choice forcing, then out."""
         self._take(r, [t])
@@ -1258,6 +1417,12 @@ class Scheduler:
                 qlog.warn("grammar", f"#{r.id}: token(s) {rest} outside the call's grammar — this call is not constrained")
             elif not m.done:
                 r.gm = m
+        if self.think_hdr is not None:  # (header mode) the tokens forced next; one call: think_end ends the reply
+            self._take_hdr(r)
+            self._emit(r, out)
+            if r.fplaced and r.one_call and r.stop_tok is None:
+                r.stop_tok = self.think_end
+            return
         if r.force and r.force_sub:  # (think_open) the answer's first token is force[0]: the rest of the opening next
             rest, r.force, r.force_sub = list(r.force[1:]), None, False
             if rest:
@@ -1315,6 +1480,10 @@ class Scheduler:
         gm = self._gm(r)
         if gm and gm_rows < 1:
             return 1
+        hdr = self.think_hdr is not None
+        if hdr and ((r.fsel is not None and r.force is None) or
+                    (r.hk is not None and (r.force is not None or self._no_reopen(r)))):
+            return 1  # (header mode) a token drawn among the openings, or a header token the server may replace
         if r.force and r.thinking and self.think_open is not None and r.think_pre:
             return 1  # (tool_choice, think_open) the next token opens a thinking block or becomes the call's opening
         cap = max(1, min(r.max_tokens - r.n_out, self.ctx - len(r.slot.hist)))
@@ -1327,6 +1496,9 @@ class Scheduler:
                 cap = min(cap, r.loop_room())
         end = self.think_end if r.force and r.thinking else None
         reopen = self.think_open if self._no_reopen(r) else None  # (a draft that would be replaced: the round's last)
+        if hdr:  # (header mode: the next header's tokens may be replaced — each its own round, above)
+            end = self.think_end if r.force or self._no_reopen(r) else None
+            reopen = None
         trig = r.gm_arm.trig if r.gm_arm is not None and r.gm is None else None  # P808 auto: a call's opening
         gend = r.gm.end if gm else None  # P808: the call's end (auto: free text after it)
         for i, d in enumerate(drafts[:cap - 1]):

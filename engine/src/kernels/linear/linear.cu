@@ -20,12 +20,19 @@
 // INT8 copy (int8_copy.cuh; kInt8Both / kInt8Only, a model setting): format kInt8 here at M ≤ 64 — per k32 group an fp32
 // MMA chain from 0, then acc = fma(chain, scale, acc); M > 64 (LinCopy::kInt8 / lin_forward_q8*, or kAuto on an INT8-only
 // Lin) the tiled int8_prefill.cuh (same bits). Which copy: the call's LinCopy (linear.h).
+// NVFP4 (W4A16: e2m1 · e4m3 per 16 k · fp32 global g; lin_make_nvfp4 / lin_load_nvfp4 / lin_upload of a checkpoint's
+// NVFP4 tensors): the A operands are e2m1 · s · 2^-8, exact in bf16 (fmt_nvfp4.cuh sc_fp4_cvt + dq_fp4), and the fp32 sum
+// (after the split sum) is scaled once by gs = g · 2^8, then rounded. M ≤ 64 here; M > 64 the same operands, chains,
+// split sums and final scale in linear_prefill.cuh / p004_gemm_tune.cuh (or 64-row passes of this kernel): same bits.
+// P2924 lin_mid (p2924_lin_mid.cuh): NVFP4 split-1 Lins of ≥ 2 tiles an SM at 25 … 128 rows as one wave of balanced
+// CTAs (this kernel's per-warp work, x staged once a CTA for all its tiles): same bits.
 #include <cooperative_groups.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <thread>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 
@@ -46,7 +53,7 @@ constexpr int kWarps = 4, kThreads = 128, kRows = 64, kMaxSplit = 8;  // CTA = 4
 template <int FMT> struct Fmt;
 template <> struct Fmt<WMat::MXFP8> { static constexpr int TB = 512, SB = 16, CK = 4; };
 template <> struct Fmt<WMat::BF16> { static constexpr int TB = 1024, SB = 0, CK = 2; };
-template <> struct Fmt<WMat::NVFP4> { static constexpr int TB = 256, SB = 32, CK = 8; };  // lin_make_nvfp4 (decode only)
+template <> struct Fmt<WMat::NVFP4> { static constexpr int TB = 256, SB = 32, CK = 8; };  // lin_make_nvfp4 / lin_load_nvfp4
 constexpr int kPack12 = 3;  // P013: the 12-bit copy of a bf16 Lin (L.pk), decode kernel only
 template <> struct Fmt<kPack12> { static constexpr int TB = 768, SB = 0, CK = 4; };  // CK 2 if needed (pick)
 constexpr int kInt8 = 4;  // the INT8 copy of a bf16 Lin (L.q8, L.q8s; int8_copy.cuh)
@@ -383,6 +390,7 @@ void launch(const Lin& L, const bf16* x, void* y, int M, cudaStream_t s) {
 #include "kernels/linear/int8_prefill.cuh"  // the INT8 copy's large-M path (i8p::forward, same bits)
 #include "kernels/linear/p114_lin_pair.cuh"  // P114 lin_pair / P115 lin_small / P772 lin_small64: small decode grids (same bits)
 #include "kernels/linear/p670_lin_parts.cuh"  // P670 lin_split_pf: large-M K-split shapes / same-input parts (same bits)
+#include "kernels/linear/p2924_lin_mid.cuh"  // P2924 lin_mid: NVFP4 at 17 … 256 rows, one balanced wave (same bits)
 
 // Scheduling per M (measured on GB10): 48 KB per CTA (2 per SM) by default; for M > 16 with 97–144 CTAs, half-size
 // chunks in 32 KB so 3 CTAs fit per SM and the grid is resident in one wave (qkvz, qkv at M = 64: +7–18 %).
@@ -436,6 +444,7 @@ void init_kernels() {
     i8p::init();
     p114::init();
     p670::init();
+    mid::init();
     return true;
   }();
   (void)done;
@@ -474,9 +483,17 @@ template <bool F32>
 void forward(const Lin& L, const bf16* x, void* y, int M, cudaStream_t s, LinCopy c = LinCopy::kAuto) {
   if (M <= 0) return;
   if (M > kMaxRows) qlog::fail("linear", "M %d > %d", M, kMaxRows);
-  if (L.fmt == WMat::NVFP4 && c != LinCopy::kInt8) {  // draft copies only: decode kernel, M ≤ 64
-    if (M > kDecodeRows) qlog::fail("linear", "NVFP4 weights need M ≤ %d (M %d)", kDecodeRows, M);
-    return dispatch<WMat::NVFP4, F32>(L, x, y, M, s);
+  if (L.fmt == WMat::NVFP4 && c != LinCopy::kInt8) {  // W4A16 NVFP4: one copy, every M the same bits
+    if (patch::on(patch::lin_mid) && mid::forward<F32>(L, x, y, M, s)) return;  // P2924 (17 … 256 rows, same bits)
+    if (M <= kDecodeRows) return dispatch<WMat::NVFP4, F32>(L, x, y, M, s);
+    if (p004::takes(L, M) && patch::on(patch::gemm_tune)) return p004::forward<WMat::NVFP4, F32>(L, x, y, M, s);  // P004
+    if (big::supports(L) && (M > 2 * kDecodeRows || big::ctas(L, M) >= 48))
+      return big::forward<WMat::NVFP4, F32>(L, x, y, M, s);  // the base prefill kernels (split ≤ 5)
+    const size_t es = F32 ? 4 : 2;  // 65..128 rows on a sparse grid, or split > 5: 64-row passes of the decode kernel
+    for (int m0 = 0; m0 < M; m0 += kDecodeRows)
+      dispatch<WMat::NVFP4, F32>(L, x + size_t(m0) * L.k, static_cast<uint8_t*>(y) + size_t(m0) * L.n * es,
+                                 std::min(kDecodeRows, M - m0), s);
+    return;
   }
   if (c == LinCopy::kInt8 || (c == LinCopy::kAuto && L.q8 && (M <= kDecodeRows || !L.w)))
     return forward_q8<F32>(L, x, y, M, s);  // the INT8 copy (kAuto with two copies: M ≤ 64)
@@ -606,8 +623,13 @@ void lin_pack12_unpack(const Lin& L, bf16* out, cudaStream_t s) {
   CUDA_CHECK(cudaGetLastError());
 }
 
+namespace {
+Lin upload_nvfp4(const Weights& W, const std::vector<std::string>& names, int pack12);
+}  // namespace
+
 Lin lin_upload(const Weights& W, const std::vector<std::string>& names, int pack12) {
   if (names.empty()) qlog::fail("linear", "tensor list is empty");
+  if (W.info(names[0]).dtype == "U8") return upload_nvfp4(W, names, pack12);  // NVFP4 (codes U8 + e4m3 + fp32 global)
   std::vector<uint8_t> wb, sb;
   int fmt = -1, n = 0, k = -1;
   for (const auto& name : names) {
@@ -635,9 +657,11 @@ Lin lin_upload(const Weights& W, const std::vector<std::string>& names, int pack
 // row 16T+g+8, each a word of the codes of k 32kb+8t … +7 in nibble order [k6,k4,k2,k0,k7,k5,k3,k1]; scales 32 B,
 // group j (k 32kb+16j …) at 16j: byte 2g = row 16T+g, 2g+1 = row 16T+g+8.
 namespace {
-// the NVFP4 kernel layout of codes (one e2m1 nibble a byte, [npad][k]) and e4m3 scales ([npad][k / 16]), uploaded into L
-void nvfp4_upload(Lin& L, const std::vector<uint8_t>& code, const std::vector<uint8_t>& sc) {
-  const int k = L.k, KB = k / 32, tiles = L.npad / 16, G = k / 16;
+// the NVFP4 kernel layout, uploaded into L, from code(row, k) (one e2m1 nibble) and sc(row, group) (e4m3 byte) over the
+// npad rows (padding rows: code 0, scale 1)
+template <class Code, class Sc>
+void nvfp4_upload(Lin& L, Code code, Sc sc) {
+  const int k = L.k, KB = k / 32, tiles = L.npad / 16;
   // scales: 32 B a (16-row tile, k32 block) — npad · k / 16 bytes, all the kernel reads (it was npad · KB · 32: 16×)
   std::vector<uint8_t> pw(size_t(L.npad) * k / 2), ps(size_t(tiles) * KB * 32);
   static constexpr int ord[8] = {6, 4, 2, 0, 7, 5, 3, 1};
@@ -647,17 +671,17 @@ void nvfp4_upload(Lin& L, const std::vector<uint8_t>& code, const std::vector<ui
       for (int lane = 0; lane < 32; lane++) {
         const int gg = lane >> 2, t = lane & 3;
         for (int h = 0; h < 2; h++) {
-          const uint8_t* c = code.data() + size_t(16 * T + gg + 8 * h) * k + kb * 32 + 8 * t;
+          const int r = 16 * T + gg + 8 * h, k0 = kb * 32 + 8 * t;
           uint32_t word = 0;
-          for (int i = 0; i < 8; i++) word |= uint32_t(c[ord[i]]) << (4 * i);
+          for (int i = 0; i < 8; i++) word |= uint32_t(code(r, k0 + ord[i])) << (4 * i);
           std::memcpy(blk + lane * 8 + 4 * h, &word, 4);
         }
       }
       uint8_t* sd = ps.data() + (size_t(T) * KB + kb) * 32;
       for (int j = 0; j < 2; j++)
         for (int gg = 0; gg < 8; gg++) {
-          sd[16 * j + 2 * gg] = sc[size_t(16 * T + gg) * G + 2 * kb + j];
-          sd[16 * j + 2 * gg + 1] = sc[size_t(16 * T + gg + 8) * G + 2 * kb + j];
+          sd[16 * j + 2 * gg] = sc(16 * T + gg, 2 * kb + j);
+          sd[16 * j + 2 * gg + 1] = sc(16 * T + gg + 8, 2 * kb + j);
         }
     }
   });
@@ -666,20 +690,59 @@ void nvfp4_upload(Lin& L, const std::vector<uint8_t>& code, const std::vector<ui
   CUDA_CHECK(cudaMalloc(&L.s, ps.size()));
   CUDA_CHECK(cudaMemcpy(L.s, ps.data(), ps.size(), cudaMemcpyHostToDevice));
 }
-Lin nvfp4_shell(int n, int k) {
+// split: > 0 that count (it must divide k / 256, ≤ 8), 0 = from the shape (lin_make's rule)
+Lin nvfp4_shell(int n, int k, int split) {
   if (n <= 0 || k <= 0 || k % (32 * Fmt<WMat::NVFP4>::CK)) qlog::fail("linear", "NVFP4 shape %d×%d not supported", n, k);
   init_kernels();
   Lin L;
-  L.fmt = WMat::NVFP4, L.n = n, L.k = k, L.npad = cdiv(n, kRows) * kRows, L.split = 1;
+  L.fmt = WMat::NVFP4, L.n = n, L.k = k, L.npad = cdiv(n, kRows) * kRows;
+  const int chunks = k / 32 / Fmt<WMat::NVFP4>::CK;
+  L.split = split > 0 ? split : pick_split(WMat::NVFP4, L.npad, k);
+  if (L.split > kMaxSplit || chunks % L.split) qlog::fail("linear", "NVFP4 split %d not possible (chunks %d)", L.split, chunks);
   return L;
+}
+// the stored form (codes [n][k / 2], element 2j the low nibble of byte j; e4m3 scales [n][k / 16]) → L
+void nvfp4_stored(Lin& L, const uint8_t* codes, const uint8_t* scales) {
+  const int n = L.n, k = L.k, G = k / 16;
+  nvfp4_upload(
+      L, [&](int r, int kk) -> uint8_t { return r < n ? (codes[size_t(r) * (k / 2) + kk / 2] >> (4 * (kk & 1))) & 15 : 0; },
+      [&](int r, int j) -> uint8_t { return r < n ? scales[size_t(r) * G + j] : 0x38; });
+}
+
+// checkpoint NVFP4 tensors (modelopt: <w> U8 codes [n, k / 2], <w>_scale F8_E4M3 [n, k / 16], <w>_scale_2 F32 global),
+// this rank's slices fused along N in the given order — one global scale a Lin: every part's must be the same value
+Lin upload_nvfp4(const Weights& W, const std::vector<std::string>& names, int pack12) {
+  if (pack12 != kPack12None) qlog::fail("linear", "%s: NVFP4 takes no second copy (mode %d)", names[0].c_str(), pack12);
+  std::vector<uint8_t> cb, sb;
+  int n = 0, k = -1;
+  float g = 0.f;
+  for (const auto& name : names) {
+    const auto& ti = W.info(name);
+    if (ti.dtype != "U8") qlog::fail("linear", "%s: format %s mixed with NVFP4", name.c_str(), ti.dtype.c_str());
+    if (W.info(name + "_scale").dtype != "F8_E4M3" || W.info(name + "_scale_2").dtype != "F32")
+      qlog::fail("linear", "%s: NVFP4 needs %s_scale F8_E4M3 and %s_scale_2 F32", name.c_str(), name.c_str(), name.c_str());
+    std::vector<int64_t> sh, ss;
+    auto c = W.slice(name, &sh);
+    auto s = W.slice(name + "_scale", &ss);
+    auto gb = W.slice(name + "_scale_2");
+    if (sh.size() != 2 || (k >= 0 && sh[1] * 2 != k)) qlog::fail("linear", "%s: shape mismatch", name.c_str());
+    if (ss.size() != 2 || ss[0] != sh[0] || ss[1] * 8 != sh[1]) qlog::fail("linear", "%s_scale: shape mismatch", name.c_str());
+    if (gb.size() != 4) qlog::fail("linear", "%s_scale_2: %zu bytes (one fp32)", name.c_str(), gb.size());
+    float gi;
+    std::memcpy(&gi, gb.data(), 4);
+    if (k >= 0 && std::memcmp(&gi, &g, 4))
+      qlog::fail("linear", "%s_scale_2 %.9g differs from %s's %.9g: a fused NVFP4 Lin has one global scale", name.c_str(),
+                 double(gi), names[0].c_str(), double(g));
+    g = gi, k = int(sh[1]) * 2, n += int(sh[0]);
+    cb.insert(cb.end(), c.begin(), c.end());
+    sb.insert(sb.end(), s.begin(), s.end());
+  }
+  return lin_load_nvfp4(n, k, cb.data(), sb.data(), g, 0);
 }
 }  // namespace
 
 Lin lin_make_nvfp4(int n, int k, const bf16* w, int split) {
-  Lin L = nvfp4_shell(n, k);
-  const int chunks = k / 32 / Fmt<WMat::NVFP4>::CK;
-  L.split = split > 0 ? split : pick_split(WMat::NVFP4, L.npad, k);
-  if (L.split > kMaxSplit || chunks % L.split) qlog::fail("linear", "NVFP4 split %d not possible (chunks %d)", L.split, chunks);
+  Lin L = nvfp4_shell(n, k, split > 0 ? split : 0);
   const int G = k / 16;
   float amax = 0.f;
   for (size_t i = 0; i < size_t(n) * k; i++) amax = std::max(amax, std::fabs(__bfloat162float(w[i])));
@@ -703,24 +766,17 @@ Lin lin_make_nvfp4(int n, int k, const bf16* w, int split) {
       for (int e = 0; e < 16; e++) code[size_t(r) * k + 16 * j + e] = e2m1(__bfloat162float(x[e]) / (sf * g));
     }
   });
-  nvfp4_upload(L, code, sc);
+  nvfp4_upload(
+      L, [&](int r, int kk) { return code[size_t(r) * k + kk]; }, [&](int r, int j) { return sc[size_t(r) * G + j]; });
   return L;
 }
 
 // NVFP4 from its stored form (modelopt: codes [n][k / 2], element 2j the low nibble of byte j; e4m3 scales [n][k / 16];
 // global scale g): the same layout as lin_make_nvfp4's
-Lin lin_load_nvfp4(int n, int k, const uint8_t* codes, const uint8_t* scales, float g) {
-  Lin L = nvfp4_shell(n, k);
+Lin lin_load_nvfp4(int n, int k, const uint8_t* codes, const uint8_t* scales, float g, int split) {
+  Lin L = nvfp4_shell(n, k, split);
   L.gs = g * 256.f;
-  const int G = k / 16;
-  std::vector<uint8_t> code(size_t(L.npad) * k, 0), sc(size_t(L.npad) * G, 0x38);  // padding rows: zeros, scale 1
-  parallel_for(n, [&](int r) {
-    const uint8_t* c = codes + size_t(r) * (k / 2);
-    uint8_t* d = code.data() + size_t(r) * k;
-    for (int j = 0; j < k / 2; j++) d[2 * j] = c[j] & 15, d[2 * j + 1] = c[j] >> 4;
-    std::memcpy(sc.data() + size_t(r) * G, scales + size_t(r) * G, G);
-  });
-  nvfp4_upload(L, code, sc);
+  nvfp4_stored(L, codes, scales);
   return L;
 }
 
@@ -766,6 +822,19 @@ void lin_forward_parts(const Lin* const* Ls, const bf16* const* xs, bf16* const*
   for (int i = 0; i < n; i++) forward<false>(*Ls[i], xs[i], ys[i], M, s);
 }
 void lin_p004_tile(int t) { p004::g_force = t; }
+void lin_mid_force(int c) { mid::g_force = c; }
+std::vector<std::vector<int>> lin_mid_cands(const Lin& L, int M, bool f32) {
+  init_kernels();
+  std::vector<std::vector<int>> out;
+  const auto cs = mid::cands(L, M, f32, patch::on(patch::lin_pdl));
+  const bool take = M >= mid::kMinRows && M <= mid::kMaxRowsTake && (L.npad / 16 >= mid::kSmallTiles * mid::g_sms || M >= 64);
+  const int b = cs.empty() || !take ? -1 : mid::choose(cs);
+  for (int i = 0; i < int(cs.size()); i++) {
+    const auto& c = cs[i];
+    out.push_back({c.nt, c.ck, c.st, c.q, c.groups, c.nc, c.w, i == b ? 1 : 0});
+  }
+  return out;
+}
 void lin_p098_tile(int t) { p098::g_force = t; }
 void lin_q8_tile(int t) { i8p::g_force = t; }
 void lin_p114_warps(int w) { p114::g_warps = w; }
