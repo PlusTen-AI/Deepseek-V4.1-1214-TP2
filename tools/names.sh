@@ -11,4 +11,6 @@ for _v in N_SHORT N_ENV N_PROJECT N_SERVED N_CKPT N_IMAGE N_CONTAINER; do
   [ -n "${!_v}" ] || { echo "$_PT: no $(printf %s "${_v#N_}" | tr A-Z a-z) = \"…\" line" >&2; exit 1; }
 done
 N_STEM=$(_pn stem); N_STEM=${N_STEM:-$N_SHORT}
+# the server's container at cluster.world 1 (./start-tp1.sh): its -tp<N>- read as -tp1- (server/names.py container)
+N_CONTAINER1=$(printf '%s' "$N_CONTAINER" | sed -E 's/-tp[0-9]+-/-tp1-/')
 penv() { local v="${N_ENV}_$1"; printf '%s' "${!v:-}"; }

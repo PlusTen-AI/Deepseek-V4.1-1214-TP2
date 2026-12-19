@@ -35,6 +35,14 @@ void init(int rank, const std::string& ip, int port) {
   CUDA_CHECK(cudaEventCreate(&E0));
   CUDA_CHECK(cudaEventCreate(&E1));
 }
+// any world through the Topo constructor (test_comm.py --parts w1: world 1, no transport, no bootstrap)
+void init_world(int world, int rank, const std::string& ip, int port) {
+  PLUS_NS::Topo t;
+  t.world = world, t.rank = rank, t.head_ip = ip, t.port = port;
+  C = std::make_unique<PLUS_NS::Comm>(t);
+  CUDA_CHECK(cudaEventCreate(&E0));
+  CUDA_CHECK(cudaEventCreate(&E1));
+}
 void close_all() {
   CUDA_CHECK(cudaDeviceSynchronize());
   C.reset();
@@ -236,6 +244,7 @@ std::vector<double> time_pre(int64_t pre_bytes, int iters, int reps) {
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("init", &init);
+  m.def("init_world", &init_world);
   m.def("close", &close_all);
   m.def("set_patch", &set_patch);
   m.def("patch_on", &patch_on);

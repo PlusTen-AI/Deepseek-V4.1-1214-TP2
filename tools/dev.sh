@@ -26,7 +26,7 @@ on() { case $1 in
     B|"$WN") to_head "ssh -n -o BatchMode=yes $WORKER $(printf %q "$2")" ;;
     *) echo "on A|B <cmd> (or $HN|$WN)" >&2; return 2 ;;
   esac; }
-pass_env() { local v e=""; for v in ${N_ENV}_CONTAINER ${N_ENV}_COMMIT ${N_ENV}_PATCHES ${N_ENV}_SYNC ${N_ENV}_RDMA_INIT \
+pass_env() { local v e=""; for v in ${N_ENV}_CONTAINER ${N_ENV}_CLUSTER_WORLD ${N_ENV}_COMMIT ${N_ENV}_PATCHES ${N_ENV}_SYNC ${N_ENV}_RDMA_INIT \
   ${N_ENV}_RDMA_TIMEOUT_S CUDA_LAUNCH_BLOCKING NCCL_DEBUG; do
   [ -n "${!v:-}" ] && e="$e $v=$(printf %q "${!v}")"; done; echo "$e"; }
 # Run: tools/dev.sh start|restart|stop|status|logs [args] — drives ./start.sh on the head as the development server

@@ -3,6 +3,7 @@ control, the tests and the build read them here; the shell tools read the same f
 them from the build (engine/tests/ext.py: -DPLUS_NS / -DPLUS_ENVP, engine/src/core/names.h). Stdlib only, no side
 effects but reading that file (Python >= 3.11: tomllib)."""
 import os
+import re
 import tomllib
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -35,3 +36,12 @@ BUILD_SKIP = tuple(_N.get("build_skip", ()))
 def env(key):
     """The environment variable's name: env("PATCHES") → "<env>_PATCHES"."""
     return f"{ENV}_{key}"
+
+
+def container(world, base=None):
+    """The server's container at cluster.world `world`: plus.toml `container` (or base, e.g. XX_CONTAINER's
+    <container>-dev) with its `-tp<N>-` read as `-tp1-` at world 1 (m5n-tp2-plus → m5n-tp1-plus, m5n-tp2-plus-dev →
+    m5n-tp1-plus-dev), so a node tells a one-node server from a pair's rank by its name (./start-tp1.sh, ./stop.sh);
+    every other world keeps the name as it is (tools/names.sh N_CONTAINER1: the same rule)."""
+    n = base or CONTAINER
+    return re.sub(r"-tp\d+-", "-tp1-", n, count=1) if world == 1 else n

@@ -184,15 +184,18 @@ Comm::Comm(int rank, const std::string& head_ip, int port, size_t staging)
 Comm::Comm(const Topo& t, size_t staging, int channels) : rank_(t.rank), world_(t.world) {
   const int rank = t.rank, port = t.port;
   const std::string& head_ip = t.head_ip;
-  if (world_ < 2 || rank < 0 || rank >= world_) qlog::fail("comm", "rank %d of world %d", rank, world_);
-  if (head_ip.empty()) qlog::fail("comm", "no head address (EngineCfg.head_ip; tests: " PLUS_ENV("HEAD_IP") ")");
+  if (world_ < 1 || rank < 0 || rank >= world_) qlog::fail("comm", "rank %d of world %d", rank, world_);
+  if (world_ > 1 && head_ip.empty())  // (world 1: no bootstrap)
+    qlog::fail("comm", "no head address (EngineCfg.head_ip; tests: " PLUS_ENV("HEAD_IP") ")");
   // world > 2: no NCCL (a ring has no path between ranks across it, so NCCL cannot connect them) — the ring is every
   // collective's transport (P001 rdma_ar must be on), and the bootstrap is a plain rendezvous (rendezvous())
   if (world_ > 2 && !patch::on(patch::rdma_ar))
     qlog::fail("comm", "world %d needs P001 rdma_ar (the ring transport; there is no NCCL beyond 2 ranks)", world_);
   auto t0 = std::chrono::steady_clock::now();
   double ms = 0;
-  if (world_ > 2) {
+  if (world_ == 1) {  // one GPU: no NCCL, no transport — every collective this rank's own part (comm.h)
+    qlog::ok("comm", "rank0 · TP1 · one GPU — no NCCL, no transport (the collectives pass through)");
+  } else if (world_ > 2) {
     rendezvous(head_ip, port);
     ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     qlog::ok("comm", "rank%d · TP%d · no NCCL (the ring) · rendezvous %s:%d · %.0f ms", rank, world_,
@@ -259,8 +262,8 @@ Comm::Comm(const Topo& t, size_t staging, int channels) : rank_(t.rank), world_(
     tr_pool_.resize(size_t(std::max(1024, n ? std::atoi(n) : 32768)));
     for (auto& e : tr_pool_) CUDA_CHECK(cudaEventCreate(&e));
   }
-  if (patch::on(patch::rdma_ar) || std::getenv(PLUS_ENV("RDMA_INIT"))) {  // XX_RDMA_INIT=1: tests switch P001 per call
-    // (world > 2: the ring, always — checked above)
+  if (world_ > 1 && (patch::on(patch::rdma_ar) || std::getenv(PLUS_ENV("RDMA_INIT")))) {  // XX_RDMA_INIT=1: tests
+    // switch P001 per call (world > 2: the ring, always — checked above; world 1: no transport)
     // staging per call (pinned, 4 buffers; larger calls are split in calls of this size, the pipeline draining at each
     // boundary): 8 MiB, or with P079 ar_staging the caller's `staging` elements (0: 32 MiB) — a 4096-row chunk's lane
     // all-reduces (e.g. two 32 MiB activations) in one call each; XX_RDMA_STAGING_MB overrides
@@ -336,14 +339,17 @@ void* Comm::scratch(size_t need) {
 bool Comm::use_rdma() const { return rd_ && (world_ > 2 || patch::on(patch::rdma_ar)); }  // world > 2: no NCCL
 
 void Comm::ar_bf16(bf16* buf, size_t n, cudaStream_t s) {
+  if (world_ == 1) return;  // (the sum of one partial: the buffer as it is)
   if (use_rdma()) return rd_->all_reduce_bf16(buf, n, s);
   NCCL_CHECK(ncclAllReduce(buf, buf, n, ncclBfloat16, ncclSum, nc_, s));
 }
 void Comm::ar_f32(float* buf, size_t n, cudaStream_t s) {
+  if (world_ == 1) return;
   if (use_rdma()) return rd_->all_reduce_f32(buf, n, s);
   NCCL_CHECK(ncclAllReduce(buf, buf, n, ncclFloat32, ncclSum, nc_, s));
 }
 void Comm::rs_bf16(bf16* buf, size_t n, cudaStream_t s) {  // P261: NCCL — the all-reduce itself (same bits)
+  if (world_ == 1) return;  // (buf [1·n]: this rank's part is the sum)
   if (world_ > 2 && ((2 * n) % 16 || reinterpret_cast<uintptr_t>(buf) % 16))  // the ring's reduce-scatter takes
     return rd_->all_reduce_bf16(buf, size_t(world_) * n, s);  // 16-byte parts: else the all-reduce (same sums)
   if (use_rdma()) return rd_->reduce_scatter_bf16(buf, n, s);
@@ -351,6 +357,7 @@ void Comm::rs_bf16(bf16* buf, size_t n, cudaStream_t s) {  // P261: NCCL — the
 }
 void Comm::ag_rows(const AgPiece* p, int np, int M, cudaStream_t s, bool bg) {
   if (M <= 0) return;
+  if (world_ == 1) return own_rows(p, np, M, s);
   if (world_ > 2) return ring_gather(p, np, M, s, bg);
   if (use_rdma() && (patch::on(patch::rdma_gather) || rows_rdma_)) return rd_->all_gather(p, np, M, s, bg);  // P716
   // NCCL: this rank's pieces packed as rows of W bytes into scratch[rank], all-gather, then both parts placed
@@ -411,6 +418,17 @@ void Comm::ring_gather(const AgPiece* p, int np, int M, cudaStream_t s, bool bg)
     pre += q.width;
   }
 }
+// world 1 (comm.h): each piece's rows src → dst + off (rank 0's place), skipped when they are there already (the same
+// address and leading dimension: an in-place gather). The same bytes as a gather of one rank.
+void Comm::own_rows(const AgPiece* p, int np, int M, cudaStream_t s) {
+  if (np < 1 || np > kAgMaxPieces) qlog::fail("comm", "all_gather_rows: %d pieces", np);
+  for (int j = 0; j < np; j++) {
+    const AgPiece& q = p[j];
+    char* d = static_cast<char*>(q.dst) + q.off;
+    if (d == static_cast<const char*>(q.src) && q.src_ld == q.dst_ld) continue;
+    CUDA_CHECK(cudaMemcpy2DAsync(d, q.dst_ld, q.src, q.src_ld, q.width, M, cudaMemcpyDeviceToDevice, s));
+  }
+}
 // P710 exchange_rows (comm.h): the ring's row exchange when it takes the pieces as they are (ring_gather's rule: every
 // address, stride, offset and width a multiple of 16, a row within the staging); else — world 2, the scratch form —
 // the all-gather of the same rows (every row complete: a superset of the rows a rank reads)
@@ -435,6 +453,14 @@ void Comm::xg_rows(const AgPiece* p, int np, int M, cudaStream_t s, bool bg) {
 void Comm::a2a(const A2aPiece* p, int np, int M, cudaStream_t s, bool bg) {
   if (M <= 0) return;
   if (np < 1 || np > kA2aMaxPieces) qlog::fail("comm", "all_to_all: %d pieces", np);
+  if (world_ == 1) {  // this rank's own part (part 0) into its slot, unless it is there already
+    for (int j = 0; j < np; j++) {
+      const A2aPiece& q = p[j];
+      if (q.src == q.dst && q.src_ld == q.dst_ld) continue;
+      CUDA_CHECK(cudaMemcpy2DAsync(q.dst, q.dst_ld, q.src, q.src_ld, q.width, M, cudaMemcpyDeviceToDevice, s));
+    }
+    return;
+  }
   if (world_ > 2) {
     if (!rd_ || !gx()->has_all_to_all()) qlog::fail("comm", "all_to_all: world %d without a transport that has it", world_);
     return gx()->all_to_all(p, np, M, s, bg);
@@ -460,6 +486,10 @@ void Comm::a2a(const A2aPiece* p, int np, int M, cudaStream_t s, bool bg) {
 // add_rmsnorm on the sum (the same bits: the sum's rounding is the all-reduce's)
 void Comm::ar_norm(const ArNorm& a, cudaStream_t s) {
   if (a.M <= 0) return;
+  if (world_ == 1) {  // the partial rows are the sum: add_rmsnorm on them (no copy)
+    if (!a.part) qlog::fail("comm", "all_reduce_add_norm: no posted partials at world 1");
+    return add_rmsnorm(a, s);
+  }
   if (world_ > 2) {
     if (!rd_ || !rd_->has_add_norm())
       qlog::fail("comm", "all_reduce_add_norm: world %d without a transport that has it", world_);
@@ -478,6 +508,10 @@ void Comm::ar_norm(const ArNorm& a, cudaStream_t s) {
 // recv = [rank0 | … | rank world − 1] of `bytes` each: over RDMA as rows (≤ 1 MiB each when it divides evenly; 16-byte aligned, or
 // 8 for ≤ 16 KiB), else NCCL
 void Comm::ag_flat(const void* send, void* recv, size_t bytes, ncclDataType_t t, size_t n, cudaStream_t s) {
+  if (world_ == 1) {  // recv = [rank 0] = send
+    if (send != recv) CUDA_CHECK(cudaMemcpyAsync(recv, send, bytes, cudaMemcpyDeviceToDevice, s));
+    return;
+  }
   const uint64_t al = reinterpret_cast<uintptr_t>(send) | reinterpret_cast<uintptr_t>(recv) | bytes;
   if (use_rdma() && (world_ > 2 || patch::on(patch::rdma_gather)) && (!(al & 15) || (!(al & 7) && bytes <= (16 << 10)))) {
     size_t w = bytes;
@@ -503,7 +537,7 @@ void Comm::issue(cudaStream_t s, const std::function<void(cudaStream_t)>& f, cha
   join(issue_async(s, f, kind, bytes, ch), s);
 }
 int Comm::issue_async(cudaStream_t s, const std::function<void(cudaStream_t)>& f, char kind, size_t bytes, int ch) {
-  if (!n_open_ && !patch::on(patch::ar_lanes)) {  // patch off: the plain collective on s
+  if (world_ == 1 || (!n_open_ && !patch::on(patch::ar_lanes))) {  // patch off (world 1: always): the plain call on s
     f(s);
     return -1;
   }

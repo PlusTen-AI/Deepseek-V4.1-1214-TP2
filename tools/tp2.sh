@@ -85,6 +85,10 @@ pass=""; for v in ${N_ENV}_PATCHES ${N_ENV}_SYNC NCCL_DEBUG CUDA_LAUNCH_BLOCKING
 # exists there with files in it (e.g. the checkpoint's small files — config, index, tokenizer — as the server keeps them
 # for its paths.weights: the tests' tokenizer on rank 1), else nothing (no folder made on the worker)
 mA="-v $MODELS:/models:ro"; mB="$mA"; pA=""; pB=""
+# site.local.sh MODELS_DRAFT (optional; empty = none, the command line as before): a drafter checkpoint in its own folder
+# beside the model's (e.g. a separate assistant drafter) at /draft (read only) on both ranks — the server's own way is
+# server/model.py EXTRA_FILES (GLM's DFlash2)
+[ -n "${MODELS_DRAFT:-}" ] && { mA="$mA -v $MODELS_DRAFT:/draft:ro"; mB="$mB -v $MODELS_DRAFT:/draft:ro"; }
 if [ "${WEIGHTS_ON:-both}" = head ]; then
   on B "test -n \"\$(ls -A $MODELS 2>/dev/null)\"" || mB=""
   pA="-e ${N_ENV}_WEIGHTS_SERVE=$head_ip:${WEIGHTS_PORT:-29651}"; pB="-e ${N_ENV}_WEIGHTS_FROM=$head_ip:${WEIGHTS_PORT:-29651}"

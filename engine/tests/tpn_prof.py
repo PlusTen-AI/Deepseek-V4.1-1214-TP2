@@ -213,7 +213,7 @@ def after_init(E, M, draft=True):
         mf = E.mem_free()  # a collective (every rank's MemAvailable): every rank calls it, not only the one that prints
         if rank == 0:
             print(f"[tpnp] world {W} · KV pool {n} chunks · {n * 2 / 1024:.2f} GiB a rank ≈ "
-                  f"{n * 2 ** 21 / (M.TOKEN_BYTES or 1.0) / 1e6:.2f}M tokens · MemAvailable by rank "
+                  f"{n * 2 ** 21 / (settings.model_bytes(M, 'TOKEN_BYTES', W) or 1.0) / 1e6:.2f}M tokens · MemAvailable by rank "
                   f"{['%.1f' % x for x in mf]} GiB", flush=True)
     if dfl_check:
         _dfl_check(E, M)

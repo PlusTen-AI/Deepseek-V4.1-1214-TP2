@@ -15,6 +15,8 @@ HEAD_CX=10.0.0.1
 WORK=/home/user/work/$N_PROJECT   # the project's work folder on both nodes (N_*: plus.toml, tools/names.sh)
 MODELS=/home/user/models          # the weights' parent folder
 CKPT=$N_CKPT                     # the checkpoint folder under MODELS
+# MODELS_DRAFT=/home/user/models/<drafter>   # (optional) a drafter checkpoint in a folder of its own: tools/agent.sh /
+                                 # tp2.sh mount it at /draft (read only); empty = no second mount
 # WEIGHTS_ON=head                 # (optional) the checkpoint on the head only: tools/tp2.sh mounts it on rank 0, rank 1
                                  # reads its part over CX7 (the server's cluster.weights_on "head"); WEIGHTS_PORT 29651
 GUARD_SWAP=""                # optional: a model proxy whose /running must be empty before GPU work

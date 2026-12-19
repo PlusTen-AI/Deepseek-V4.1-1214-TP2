@@ -13,6 +13,9 @@ Parts:
   bw       large all-reduces (8 / 50 / 134 MB): GB/s with the large-call tuning variants (--variants chunkKB/copy/add/
            ahead/xfer), the transport alone (xfer = 1) and NCCL; the staging size per call is XX_RDMA_STAGING_MB (--env)
   overlap  a prefill-size all-reduce on the comm stream (P075) under a compute-bound GEMM loop on the compute stream
+  w1       world 1 alone (one GPU, no --head-ip; tools/agent.sh): Comm(Topo{world 1}) — all-reduces (bf16, fp32, async)
+           leave the buffer as it is, row-piece all-gathers put this rank's part at off and leave the rest, an in-place
+           gather changes nothing, the flat all-gather copies — bitwise; exit 1 when one differs
 Rank 0 prints one line per measurement."""
 import argparse
 import os
@@ -27,7 +30,7 @@ import ext  # noqa: E402
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--rank", type=int, required=True)
-ap.add_argument("--head-ip", required=True)
+ap.add_argument("--head-ip", default="", help="the head's address (tools/tp2.sh passes it; --parts w1: none)")
 ap.add_argument("--port", type=int, default=29651)
 ap.add_argument("--parts", default="bits,lat,bw,overlap")
 ap.add_argument("--iters", type=int, default=200)
@@ -52,10 +55,69 @@ def say(*x):
 
 m = ext.load("commtest", ["src/core/comm.cc", "src/kernels/comm/rdma_ar.cu", "src/model/patches.cc", "tests/comm_k.cu"],
              log=f"/tmp/comm_build{a.rank}.log", ldflags=["-lnccl", "-libverbs"])
+dev = "cuda"
+if PARTS == {"w1"}:  # world 1 (comm.h): every collective this rank's own part — bitwise, no peer
+    import gc  # noqa: E402
+    m.init_world(1, 0, "", 0)
+    for p in ("rdma_ar", "rdma_gather", "ar_pdl", "ar_lanes"):  # the served defaults: change nothing at world 1
+        m.set_patch(p, True)
+    bad = []
+
+    def gen1(n, j, dt):
+        g = torch.Generator(device=dev).manual_seed(104729 * n + j)
+        return (torch.randn(n, generator=g, device=dev) * torch.exp2(
+            torch.randint(-12, 12, (n,), generator=g, device=dev).float())).to(dt)
+
+    def eq(x, y):
+        return torch.equal(x.view(torch.uint8), y.view(torch.uint8))
+    for dt, n in ((torch.bfloat16, 4096), (torch.bfloat16, 999), (torch.float32, 8192), (torch.float32, 1001)):
+        x = gen1(n, 1, dt)
+        t = x.clone()
+        m.ar(t)
+        tk = m.ar_async(t)
+        m.join(tk)
+        torch.cuda.synchronize()
+        if not eq(t, x):
+            bad.append(f"all-reduce {dt} n={n}")
+    for M, widths in ((1, (512, 2048, 1024)), (64, (2048, 2048, 512)), (300, (4096, 1024, 2048))):
+        for async_ in (False, True):
+            src = [gen1(M * w // 4, 3 + j, torch.float32).view(torch.uint8).view(M, w) for j, w in enumerate(widths)]
+            wa, wb = 2 * widths[0] + 32, 2 * widths[1] + 16 + 2 * widths[2]
+            A = torch.full((M, wa), 0xA5, dtype=torch.uint8, device=dev)
+            B = torch.full((M, wb), 0x5A, dtype=torch.uint8, device=dev)
+            offs = [16, 0, 2 * widths[1] + 16]
+            m.join(m.ag([src[0], src[1], src[2]], [A, B, B], offs, [widths[0], widths[1], widths[2]], M, async_))
+            torch.cuda.synchronize()
+            EA, EB = torch.full_like(A, 0xA5), torch.full_like(B, 0x5A)
+            EA[:, 16:16 + widths[0]] = src[0]
+            EB[:, :widths[1]] = src[1]
+            EB[:, offs[2]:offs[2] + widths[2]] = src[2]
+            if not (eq(A, EA) and eq(B, EB)):
+                bad.append(f"all-gather rows M={M} {'async' if async_ else 'plain'}")
+        D = gen1(M * 4096 // 4, 9, torch.float32).view(torch.uint8).view(M, 4096)  # in place: rank 0's part is there
+        D0 = D.clone()
+        m.ag([D[:, 1024:2048]], [D], [1024], [1024], M, False)
+        torch.cuda.synchronize()
+        if not eq(D, D0):
+            bad.append(f"in-place all-gather M={M}")
+    for dt in (torch.bfloat16, torch.float32):
+        s1, r1 = gen1(1536, 11, dt), torch.zeros(1536, dtype=dt, device=dev)
+        m.ag_flat(s1, r1)
+        torch.cuda.synchronize()
+        if not eq(r1, s1):
+            bad.append(f"flat all-gather {dt}")
+    m.barrier()
+    m.close()
+    gc.collect()
+    for b in bad:
+        print(f"[w1] FAIL {b}", flush=True)
+    print(f"[comm] world 1 · {'OK' if not bad else f'{len(bad)} failures'}", flush=True)
+    sys.exit(1 if bad else 0)
+if not a.head_ip:
+    raise SystemExit("--head-ip: the head's address (tools/tp2.sh passes it)")
 m.init(a.rank, a.head_ip, a.port)
 for p in ("rdma_ar", "rdma_gather", "ar_pdl", "ar_lanes") + tuple(filter(None, a.patches.split(","))):
     m.set_patch(p, True)
-dev = "cuda"
 
 
 def gen(n, r, j, dt):

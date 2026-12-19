@@ -1,7 +1,8 @@
 """Settings and link probe. Stdlib only: runs on the host (./start.sh, Python >= 3.11) and in the container.
 
 Settings: serve.toml (every common setting with its default, in git) < serve.model.toml (the model's defaults and
-its own keys, in git) < serve.local.toml (these machines, not in git) < environment XX_<SECTION>_<KEY> < command line
+its own keys, in git; its optional [world.<N>.<section>] tables: defaults of cluster.world N only, e.g. fewer slots on
+one node — the effective world's are laid over the model's own, under every layer below) < serve.local.toml (these machines, not in git) < environment XX_<SECTION>_<KEY> < command line
 `--set section.key=value`. Unknown sections or keys are errors. serve.model.toml's [alias] table ("old.key" =
 "new.key") keeps old keys working in serve.local.toml, the environment and --set (a new key may be a patch:
 "patches.<name>", for an old server switch that is a patch now). Every [paths] value: ~ expanded.
@@ -103,13 +104,49 @@ def _toml(path, where):
             raise SettingsError(f"{where}: {e}") from None
 
 
-def defaults(root=REPO):
-    """(every setting's default for this model, its aliases): serve.toml < serve.model.toml. A model key or section
-    that serve.toml lacks is the model's own; one it has keeps its type. aliases: {"old.key": ("sec", "key")}."""
+def _typed_default(d, sec, k, v, where):
+    """v for default d[k] (sec.k): a whole number where the default is a float becomes it; another type stops."""
+    if k in d and type(d[k]) is float and type(v) is int:
+        v = float(v)  # (a whole number where the default is a float: the same value)
+    if k in d and type(v) is not type(d[k]):
+        raise SettingsError(f"{where}: {sec}.{k} must be a {type(d[k]).__name__}, got {v!r}")
+    return v
+
+
+def world_defaults(root=REPO, s=None):
+    """serve.model.toml's [world.<N>.<section>] tables → {N: {section: {key: value}}}: the defaults of cluster.world N
+    only (laid over the model's own defaults when N is the effective world — load(); defaults(world=N)). Every key must be
+    a setting serve.toml / serve.model.toml has, of its type; no [patches] (patches.def), no cluster.world. {} when the
+    file has none (every engine so far)."""
+    mp = os.path.join(root, "serve.model.toml")
+    raw = (_toml(mp, "serve.model.toml") if os.path.exists(mp) else {}).get("world", {})
+    s = defaults(root)[0] if s is None else s
+    out = {}
+    if not isinstance(raw, dict):
+        raise SettingsError("serve.model.toml: [world] takes [world.<N>.<section>] tables")
+    for w, secs in raw.items():
+        if not str(w).isdigit() or int(w) < 1 or not isinstance(secs, dict):
+            raise SettingsError(f"serve.model.toml: [world.{w}] (a rank count ≥ 1, then a section: [world.1.server])")
+        o = out.setdefault(int(w), {})
+        for sec, kv in secs.items():
+            if not isinstance(kv, dict) or sec not in s or sec == "patches":
+                raise SettingsError(f"serve.model.toml: [world.{w}.{sec}] — a known section (not patches)")
+            for k, v in kv.items():
+                if k not in s[sec] or (sec, k) == ("cluster", "world"):
+                    raise SettingsError(f"serve.model.toml: [world.{w}.{sec}] {k}: not a setting of [{sec}]")
+                o.setdefault(sec, {})[k] = _typed_default(s[sec], sec, k, v, f"serve.model.toml [world.{w}]")
+    return out
+
+
+def defaults(root=REPO, world=None):
+    """(every setting's default for this model, its aliases): serve.toml < serve.model.toml (< its [world.<world>]
+    tables when world is given: world_defaults). A model key or section that serve.toml lacks is the model's own; one it
+    has keeps its type. aliases: {"old.key": ("sec", "key")}."""
     s = _toml(os.path.join(root, "serve.toml"), "serve.toml")
     mp = os.path.join(root, "serve.model.toml")
     m = _toml(mp, "serve.model.toml") if os.path.exists(mp) else {}
     raw = m.pop("alias", {})
+    m.pop("world", None)  # (the per-world tables: world_defaults)
     for sec, kv in m.items():
         if not isinstance(kv, dict):
             raise SettingsError(f"serve.model.toml: {sec} is not a section")
@@ -117,11 +154,7 @@ def defaults(root=REPO):
             raise SettingsError("serve.model.toml: [patches] — a patch's default is engine/src/model/patches.def")
         d = s.setdefault(sec, {})
         for k, v in kv.items():
-            if k in d and type(d[k]) is float and type(v) is int:
-                v = float(v)  # (a whole number where the default is a float: the same value)
-            if k in d and type(v) is not type(d[k]):
-                raise SettingsError(f"serve.model.toml: {sec}.{k} must be a {type(d[k]).__name__}, got {v!r}")
-            d[k] = v
+            d[k] = _typed_default(d, sec, k, v, "serve.model.toml")
     alias = {}
     for old, new in raw.items():
         if not isinstance(new, str) or new.count(".") != 1 or old.count(".") != 1:
@@ -132,6 +165,9 @@ def defaults(root=REPO):
         if sec != "patches" and (sec not in s or k not in s[sec]):
             raise SettingsError(f"serve.model.toml: [alias] {old} → unknown setting {new}")
         alias[old] = (sec, k)
+    if world is not None:
+        for sec, kv in world_defaults(root, s).get(int(world), {}).items():
+            s[sec].update(kv)
     return s, alias
 
 
@@ -140,6 +176,7 @@ def load(root=REPO, overrides=(), env=None):
     env = os.environ if env is None else env
     s, alias = defaults(root)
     known = patch_names(root)
+    given = set()  # (section, key) the layers above serve.model.toml set: a [world.<N>] default stays under them
 
     def merge(src, where):
         for sec, kv in src.items():
@@ -165,6 +202,7 @@ def load(root=REPO, overrides=(), env=None):
                     if type(v) is not type(s[sec2][k2]):
                         raise SettingsError(f"{where}: {sec}.{k} must be a {type(s[sec2][k2]).__name__}, got {v!r}")
                     s[sec2][k2] = v
+                    given.add((sec2, k2))
 
     local = os.path.join(root, "serve.local.toml")
     if os.path.exists(local):
@@ -172,6 +210,7 @@ def load(root=REPO, overrides=(), env=None):
     ep = env_prefix(root)
     for (sec, k), e, name in env_values(s, alias, ep, env):
         s[sec][k] = _typed(s[sec].get(k, True), e, name)  # (patches: an alias's old name, a bool)
+        given.add((sec, k))
     for o in overrides:
         if "=" not in o or "." not in o.split("=", 1)[0]:
             raise SettingsError(f"--set {o}: expected section.key=value")
@@ -181,8 +220,14 @@ def load(root=REPO, overrides=(), env=None):
             merge({sec: {k: _typed(True, raw, f"--set {o}")}}, "--set")
         elif sec in s and k in s[sec]:
             s[sec][k] = _typed(s[sec][k], raw, f"--set {o}")
+            given.add((sec, k))
         else:
             raise SettingsError(f"--set {o}: unknown setting {key}")
+    # serve.model.toml [world.<N>.<section>] of the effective world: its defaults where no layer above set the key
+    for sec, kv in world_defaults(root, s).get(s["cluster"]["world"], {}).items():
+        for k, v in kv.items():
+            if (sec, k) not in given:
+                s[sec][k] = v
     sv = s["server"]
     if not 1 <= sv["slots"] <= 16:
         raise SettingsError(f"server.slots must be 1 … 16 (the engine's verify step: ≤ 128 rows), got {sv['slots']}")
@@ -197,14 +242,19 @@ def load(root=REPO, overrides=(), env=None):
     if sv["pool_full"] not in ("end", "preempt"):
         raise SettingsError(f'server.pool_full must be "end" or "preempt", got {sv["pool_full"]!r}')
     c = s["cluster"]
-    if c["world"] < 2:
-        raise SettingsError(f"cluster.world must be ≥ 2, got {c['world']}")
-    if c["nodes"] and c["worker"]:
+    if c["world"] < 1:
+        raise SettingsError(f"cluster.world must be ≥ 1, got {c['world']}")
+    if c["world"] == 1 and c["weights_on"] == "worker":
+        raise SettingsError('cluster.weights_on "worker" at cluster.world 1 (one node, no worker): "both", "head" or '
+                            '"rank"')
+    # world 1 (one node, TP1): cluster.worker / worker_addr / nodes / node_addrs are not read (workers() is empty), so a
+    # pair's serve.local.toml serves TP1 by cluster.world = 1 alone (XX_CLUSTER_WORLD=1, --set) — ./start.sh check says so
+    if c["world"] > 1 and c["nodes"] and c["worker"]:
         raise SettingsError("cluster.nodes and cluster.worker are both set — one of them (worker: world 2 only)")
-    if c["nodes"] and len(c["nodes"]) != c["world"] - 1:
+    if c["world"] > 1 and c["nodes"] and len(c["nodes"]) != c["world"] - 1:
         raise SettingsError(f"cluster.nodes: {len(c['nodes'])} worker(s) for cluster.world {c['world']} "
                             f"(world − 1 = {c['world'] - 1})")
-    if c["node_addrs"] and len(c["node_addrs"]) != len(c["nodes"]):
+    if c["world"] > 1 and c["node_addrs"] and len(c["node_addrs"]) != len(c["nodes"]):
         raise SettingsError(f"cluster.node_addrs: {len(c['node_addrs'])} address(es) for {len(c['nodes'])} "
                             "cluster.nodes (one address a worker)")
     # (world > 2 without cluster.nodes loads, as world 2 without cluster.worker does — a model's default world may be 4
@@ -227,6 +277,37 @@ def pool_args(root=REPO, reserve=None, cap=None):
     sv = load(root)["server"]
     return (float(sv["memory_free_gib"]) if reserve is None else float(reserve),
             float(sv["kv_pool_gib"]) if cap is None else float(cap))
+
+
+def per_world(v, world, what="value"):
+    """A model's per-rank figure (server/model.py TOKEN_BYTES, SLOT_BYTES): one number for every world, or {world:
+    number} for an engine whose share a rank depends on the world (e.g. world 1 holds every position and head)."""
+    if isinstance(v, dict):
+        if world not in v:
+            raise SettingsError(f"server/model.py {what}: no value for world {world} (it has {sorted(v)})")
+        return v[world]
+    return v
+
+
+def model_bytes(model, name, world, S=None, root=REPO):
+    """server/model.py's per-rank figure `name` ("TOKEN_BYTES" / "SLOT_BYTES"): the model's hook of that name in lower
+    case — token_bytes(S) / slot_bytes(S), S the effective settings (a figure a setting decides, e.g. the KV cache's dtype
+    by --set or the environment as well as the files) — when it has one, else the constant through per_world (one
+    number, or {world: number}). S None (a test): load(root) at that world (the files and the environment)."""
+    f = getattr(model, name.lower(), None)
+    if callable(f):
+        return f(S if S is not None else load(root, [f"cluster.world={world}"]))
+    return per_world(getattr(model, name), world, name)
+
+
+def engine_gib(model, chunk, rank=0, world=2):
+    """server/model.py engine_gib(chunk[, rank][, world]) — the world passed only to a hook whose signature names it
+    (a model with one world is called as it always was)."""
+    import inspect
+    f = model.engine_gib
+    ps = inspect.signature(f).parameters
+    kw = {"world": world} if "world" in ps else {}
+    return f(chunk, rank, **kw) if rank else f(chunk, **kw)  # (rank 0: as server/main.py always called it)
 
 
 def env_values(s, alias, ep, env):
@@ -278,7 +359,9 @@ def patches_env(s, root=REPO, overrides=(), env=None):
 
 def worker_addrs(s):
     """The (first) worker's CX7 address(es): cluster.worker_addr, else the host part of cluster.worker (cluster.nodes:
-    its first entry's address)."""
+    its first entry's address). [] at world 1 (no worker)."""
+    if s["cluster"]["world"] == 1:
+        return []
     if s["cluster"]["nodes"]:
         return list(workers(s)[0][1])
     a = list(s["cluster"]["worker_addr"])
@@ -290,8 +373,10 @@ def worker_addrs(s):
 def workers(s):
     """The worker ranks 1 … world − 1 in rank order as [(ssh target, [CX7 addresses])]: cluster.nodes / node_addrs
     (an address a worker; empty = the host part of its nodes entry), or for world 2 cluster.worker / worker_addr. []
-    while none is set."""
+    while none is set, and at world 1 (one node: the worker settings are not read)."""
     c = s["cluster"]
+    if c["world"] == 1:
+        return []
     if c["nodes"]:
         addrs = list(c["node_addrs"]) or [n.rsplit("@", 1)[-1] for n in c["nodes"]]
         return [(n, [a]) for n, a in zip(c["nodes"], addrs)]

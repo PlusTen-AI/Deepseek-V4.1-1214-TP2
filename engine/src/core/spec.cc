@@ -28,7 +28,9 @@ T* dmalloc(size_t n) {
 
 Spec::Spec(int slots, int rows, int ndraft, int vocab, cudaStream_t s, int world)
     : S_(slots), LR_(rows), ND_(ndraft), V_(vocab), W_(world), s_(s) {
-  if (W_ != 2 && W_ != 4) qlog::fail("spec", "world %d (P019 records: 2 or 4)", W_);
+  // (P019 records: world 2 or 4; world 1 has none — its sampling and acceptance take the full rows, a model offers no
+  // cands hook there)
+  if (W_ != 1 && W_ != 2 && W_ != 4) qlog::fail("spec", "world %d (1, 2 or 4)", W_);
   const size_t LR = LR_;
   q_ = dmalloc<float>(LR * V_), s_prob_ = dmalloc<float>(LR), a_qminp_ = dmalloc<float>(LR);
   a_qtopp_ = dmalloc<float>(LR), a_qtopk_ = dmalloc<int>(LR);
@@ -208,7 +210,7 @@ std::vector<std::vector<int>> Spec::round(const SpecTarget& tg, const std::vecto
   std::vector<uint64_t> sd, ct;
   std::vector<PenSeq> pen(B);
   std::vector<long> end(B);
-  bool sampled = false, penal = false, anyq = false, sp = bool(tg.cands);
+  bool sampled = false, penal = false, anyq = false, sp = bool(tg.cands) && W_ > 1;  // (world 1: full rows)
   std::vector<char> qp(B);
   std::vector<float> qmp(B);  // spec_accept's q_min_p: the drafts' own (prob drafts), else the sequence's
   std::vector<float> qtp(B);  // … q_top_p / q_top_k: the same
@@ -442,7 +444,7 @@ std::vector<int> Spec::copy(const SpecTarget& tg, SpecSeq& q, const std::vector<
   tg.reserve({q.slot}, {long(q.pos) + M});  // (throws: the round did not happen)
   CUDA_CHECK(cudaEventRecord(ev_[0], s_));
   const bool gd = gumbel && q.temp > 0.f;  // P811: the Gumbel draws (full rows)
-  const bool pen = q.penal(), sp = tg.cands && sparse_ok(q.temp, q.top_k, q.top_p, V) && !gd;
+  const bool pen = q.penal(), sp = tg.cands && W_ > 1 && sparse_ok(q.temp, q.top_k, q.top_p, V) && !gd;
   std::vector<float> tmp(M, q.temp), tpp(M, q.top_p), mpp(M, q.min_p);
   std::vector<int> tpk(M, q.top_k), drawn(M);
   std::vector<uint64_t> sd(M, q.seed ^ xr_first), ct(M);

@@ -54,8 +54,12 @@ import settings  # noqa: E402  (server/)
 a.reserve, a.cap = settings.pool_args(os.path.dirname(os.path.dirname(HERE)), a.reserve, a.cap)  # the server's pool
 G = 1024 ** 3
 prev = {}
-TOKEN_B = M.TOKEN_BYTES or 1.0  # MODEL: growing cache bytes a token on one rank (server/model.py)
-SLOT_B = M.SLOT_BYTES             # MODEL: fixed cache bytes a slot on one rank
+# the run's world as ext.run_world gives it (XX_WORLD, else 1 + the launcher's workers, else 2; not imported: the table
+# mode runs without torch) — TOKEN_BYTES / SLOT_BYTES may be per world (settings.per_world)
+_peers = [x for x in os.environ.get(names.env("PEER_IPS"), "").split(",") if x]
+WORLD = int(os.environ.get(names.env("WORLD")) or (len(_peers) + 1 if _peers else 2))
+TOKEN_B = settings.model_bytes(M, "TOKEN_BYTES", WORLD) or 1.0  # MODEL: growing cache bytes a token on one rank
+SLOT_B = settings.model_bytes(M, "SLOT_BYTES", WORLD)             # MODEL: fixed cache bytes a slot on one rank
 GROUPS = M.MEM_GROUPS            # MODEL: [(label, (tensor_table blocks, …)), …]
 
 
