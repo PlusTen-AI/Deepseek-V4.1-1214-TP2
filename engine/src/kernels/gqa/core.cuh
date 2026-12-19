@@ -35,8 +35,13 @@
 //                                the fold's epilogue: L2 prefetches before the wait (PRE), its loads, its y
 // A.pv bits (runtime, uniform; each the same bits as without it): 1 PRE (decode-kind with PDL: launch_dependents at
 // entry, the tiles older than the step's first row before griddepcontrol.wait), 4 no L2 prefetches (kDecPf), 8 a tile's
-// row addresses from one page lookup (full layers, page_rows ≥ TN). REL (template, needs kRel): a tile's rel words loaded
-// before the tile's barrier.
+// row addresses from one page lookup (full layers, page_rows ≥ TN), 64 the decode-kind item order row tile before chunk
+// (below). REL (template, needs kRel): a tile's rel words loaded before the tile's barrier.
+// Decode-kind item order (which CTA takes which item; an item's arithmetic is its own: any order, the same bits): the
+// base runs a sequence's items KV head fastest, then the chunk, then the row tile — with more items than CTAs (TP1's two
+// KV heads, a verify of 2+ row tiles) a chunk's second row tile comes a wave later and reads the chunk from DRAM again;
+// pv 64 runs KV head, then row tile, then chunk — a chunk's row tiles on neighbouring CTAs at about the same time (the
+// second reads from L2). The same items.
 #pragma once
 #include <cuda_runtime.h>
 
@@ -144,6 +149,9 @@ __global__ void __launch_bounds__(NW * 32, core_per_sm(NW, PF)) core_k(typename 
     int c = 0, g, rt;
     if (PF) {  // the longest row tiles (most keys) first
       g = rem % kKvH, rt = (kG * n + RT - 1) / RT - 1 - rem / kKvH;
+    } else if (pv & 64) {  // a chunk's row tiles (and KV heads) on neighbouring CTAs (the chunk's rows read once)
+      const int nrt = (kG * n + RT - 1) / RT;
+      g = rem % kKvH, rt = (rem / kKvH) % nrt, c = rem / kKvH / nrt;
     } else {  // the KV heads of a chunk on neighbouring CTAs (the same rows at about the same time)
       g = rem % kKvH, c = (rem / kKvH) % nch, rt = rem / kKvH / nch;
     }

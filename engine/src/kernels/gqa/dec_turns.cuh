@@ -1,0 +1,404 @@
+// dec_turns.cuh — the GQA library's decode-kind turns kernel: core_k<Pol, 8, 32, KF, false, PDL> (core.cuh, the 8-warp
+// decode-kind core: 128 (token, head) rows an item, 32-key tiles) as two groups of 4 warps with one turn a tile each —
+// pf_turns.cuh's schedule (Ergo's P2911 made a policy form) on the decode-kind items: a group's turn u is its P·V of
+// tile u − 1 then its QK of tile u (64 MMAs a warp), so its softmax of tile u runs under the other group's turn (the
+// 8-warp core runs all 8 warps in step: QK, then every warp's softmax with the tensor cores idle, then P·V — at long
+// context it ran at about half the mma.sync rate; glim-u2 12-19). Any policy without the relative bias, rows bf16
+// (KF = kFmtBf16: read in place) or FP8 e4m3 (kFmtFp8: converted to bf16 rows), local from Pol (kLocalBf16) or
+// Args::local; no L2 prefetch ahead (kDecPf: not used here). Muse Glimmer's P2929 attn_dec_turns (global layers, 8-warp
+// row tiles); this file adds a path, it changes none.
+// NS = 2 (P2930 attn_dec_pair): a turn takes two consecutive 32-key tiles — P·V of the previous pair's tiles, then QK
+// of this pair's (128 MMAs a warp, as the prefill turns kernel's 64-key turn) — loaded and converted as one 64-key block
+// (96 KiB of shared memory, pf_turns.cuh's sizes); per row the tiles' arithmetic stays the base's: softmax(2v) scales O
+// right after the turn that added P·V(2v − 1), softmax(2v + 1)'s α is kept and applied in the next turn between P·V(2v)
+// and P·V(2v + 1) (O·α(u) immediately before P·V(u), as core_k).
+//
+// Bitwise contract — every partial (m, l, o) is core_k's decode-kind one: the same items (sequence, row tile of 128
+// rows, KV head, chunk) in the same order (pv 64 as core_k), the same 32-key tiles ta … tb of the chunk with the same
+// zero-filled keys, each warp's 16 rows with the same q fragments, the same QK chain (k-steps in order), masked scores,
+// online softmax, bf16(P)·V chain; per row the order stays QK(u), softmax(u) (O·α), P·V(u), QK(u + 1) … Exact
+// shortcut: O·α skipped when every α of a warp is 1 (O·1 == O). The partials go where core_k writes them (fold_k folds
+// them unchanged). Scheduling only:
+//  - turns G0 v, G1 v for v = 0 … nv (nv = ⌈ntl / NS⌉ turn blocks of NS tiles; turn 0: QK only; turn nv: P·V only),
+//    named barriers 1 | 2;
+//  - group 0 loads (and converts) the K rows, group 1 the V rows, each thread exactly the pieces it loaded (cp.async);
+//  - FP8 rows: raw stages K 0, 1 | V 0, 1 and the converted bf16 blocks double-buffered (block v in buffer v & 1);
+//    bf16 rows (read in place): three stages each. 48 KiB (NS 1) / 96 KiB (NS 2) of shared memory both; 1 CTA an SM.
+//  - persistent items (it += gridDim.x, core_k's loop); between two items every pending copy is drained and the CTA
+//    syncs (the stages and buffers are reused).
+// pv bits (runtime, uniform): 8 a tile's row addresses from one page lookup (non-local layers, page_rows ≥ 32: P2902's
+// form), 64 the decode-kind item order of core.cuh. PDL: launch_dependents + griddepcontrol.wait at entry (p380::enter;
+// core_k's PRE early loads are not done here).
+// Args needs what core_k reads for a decode-kind item: R, q, ldq, kv (pages, ring, ring_stride), kvw, local, po, pml, pv.
+#pragma once
+#include <cuda_runtime.h>
+
+#include "kernels/gqa/core.cuh"
+#include "kernels/gqa/pf_turns.cuh"
+
+namespace PLUS_NS {
+namespace gqa {
+namespace dtn {
+
+using pft::bar_arrive;
+using pft::bar_sync;
+
+constexpr int NW = 8, TN = 32, NT = TN / 8, KT = TN / 16, RT = NW * 16;
+constexpr int kTileB = TN * 256;  // a tile's bf16 K (or V): 32 rows of 16 swizzled 16-B chunks
+
+// NS tiles a turn: a block of TB = NS · 32 keys loaded, converted and buffered as one
+template <int KF, int NS>
+struct Smem {
+  static_assert(KF == kFmtBf16 || KF == kFmtFp8, "bf16 or FP8 rows");
+  static_assert(NS == 1 || NS == 2, "one or two tiles a turn");
+  static constexpr bool SL = KF == kFmtBf16;               // read in place
+  static constexpr int TB = NS * TN, kBlkB = TB * 256;      // keys a block, its bf16 K (or V) bytes
+  static constexpr int kRaw = SL ? kBlkB : TB * 128;        // a stage: the bf16 block, or the raw e4m3 rows
+  static constexpr int kNRaw = SL ? 3 : 2;                  // stages a tensor (K, V)
+  static constexpr int kConv = 2 * kNRaw * kRaw;            // FP8: the converted blocks K 0, 1 | V 0, 1 from here
+  static constexpr int bytes = kConv + (SL ? 0 : 4 * kBlkB);  // NS 1: 49,152 both; NS 2: 98,304 both
+};
+
+template <class Pol, int KF, bool PDL, int NS>
+__global__ void __launch_bounds__(NW * 32, 1) dturns_k(typename Pol::Args A) {
+  static_assert(!Pol::kRel, "the turns kernel has no relative bias");
+  using SM = Smem<KF, NS>;
+  constexpr bool SL = SM::SL;
+  constexpr int TB = SM::TB;
+  constexpr int kG = Pol::kG, kKvH = Pol::kKvH, kHd = 128, kQH = kG * kKvH, HB = SL ? 256 : 128, PPH = HB / 16;
+  constexpr int TPU = Pol::kTile / TN;
+  static_assert(Pol::kTile % TN == 0, "a chunk unit is whole tiles");
+  extern __shared__ __align__(128) uint8_t sm[];
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g8 = lane >> 2, t4 = lane & 3;
+  const int grp = warp >> 2, gt = tid & 127;
+  const int me = 1 + grp, other = 2 - grp;  // named barriers: this group's turn, the other group's turn
+  if constexpr (PDL) p380::enter();
+  const auto& R = A.R;
+  const bool local = Pol::kLocalBf16 ? SL : bool(A.local);
+  const int RB = Pol::template row_bytes<KF>(A);
+  const int pv = A.pv;
+
+  for (int it = blockIdx.x;; it += gridDim.x) {
+    // ---- the item: sequence b, row tile rt, KV head g, chunk c (core_k's decode-kind enumeration and order) ----
+    int b, rem = it, r0 = 0, n = 0, p0 = 0, tpc = 1, clo = 0, nch = 1;
+    bool found = false;
+    for (b = 0; b < R.B; ++b) {
+      r0 = R.seq[b], n = R.seq[b + 1] - r0;
+      if (n <= 0) continue;
+      p0 = R.pos[r0];
+      if (p0 < 0) continue;
+      const int pend = p0 + n - 1;
+      tpc = dec_tpc<Pol>(local, pend), clo = dec_clo<Pol>(local, p0, tpc);
+      nch = (pend / Pol::kTile) / tpc - clo + 1;
+      const int items = (kG * n + RT - 1) / RT * kKvH * nch;
+      if (rem < items) {
+        found = true;
+        break;
+      }
+      rem -= items;
+    }
+    if (!found) break;
+    const int slot = R.slot[r0], nrt = (kG * n + RT - 1) / RT;
+    int c, g, rt;
+    if (pv & 64) {
+      g = rem % kKvH, rt = (rem / kKvH) % nrt, c = rem / kKvH / nrt;
+    } else {
+      g = rem % kKvH, c = (rem / kKvH) % nch, rt = rem / kKvH / nch;
+    }
+    const int RT0 = rt * RT, RTe = min(RT0 + RT, kG * n);
+    const int Pf = p0 + RT0 / kG, Pl = p0 + (RTe - 1) / kG;
+    const int lo = local ? max(0, Pf - (Pol::kWindow - 1)) : 0, hi = Pl;
+    const int ca = clo + c;  // chunk ca: keys of 64-key units ca·tpc … (ca + 1)·tpc − 1
+    const int ta = max(lo / TN, ca * tpc * TPU), tb = min(hi / TN, (ca + 1) * tpc * TPU - 1);
+    const int ntl = max(0, tb - ta + 1);  // (0: no key of the chunk for these rows — core_k writes the empty partial)
+    const int nv = (ntl + NS - 1) / NS;   // turn blocks: tiles ta + NS·v … ta + NS·v + NS − 1
+
+    // ---- this warp's rows (core_k's) ----
+    const int wr0 = RT0 + 16 * warp;
+    const bool wact = wr0 < RTe;
+    const int wrl = min(wr0 + 15, RTe - 1);
+    const int twf = p0 + wr0 / kG, twl = p0 + wrl / kG;
+    const int rowA = wr0 + g8, rowB = rowA + 8;
+    const bool vA = wact && rowA < RTe, vB = wact && rowB < RTe;
+    const int tA = vA ? p0 + rowA / kG : twf, tB = vB ? p0 + rowB / kG : twf;
+    float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.f, 0.f}, O[16][4];
+#pragma unroll
+    for (int i = 0; i < 16; ++i) O[i][0] = O[i][1] = O[i][2] = O[i][3] = 0.f;
+
+    auto raw = [&](int isv, int i) { return sm + (isv * SM::kNRaw + i % SM::kNRaw) * SM::kRaw; };
+    auto conv = [&](int isv, int i) { return sm + SM::kConv + (2 * isv + (i & 1)) * SM::kBlkB; };
+    // a piece's place in a stage: bf16 the swizzled rows (read in place), FP8 the raw rows (converted later)
+    auto dst = [&](uint8_t* base, int key, int c16) {
+      return SL ? base + key * 256 + ((c16 ^ (key & 7)) << 4) : base + key * 128 + c16 * 16;
+    };
+    // block i's (tiles ta + NS·i …) K (isv 0, group 0) or V (isv 1, group 1) rows of KV head g → its stage (core_k's
+    // addresses and zero fill for keys outside [lo, hi]); this thread's 16-B pieces p = gt + 128k (HB / 16 a key)
+    auto load = [&](int isv, int i) {
+      if (i >= nv) return;
+      const int j0 = (ta + NS * i) * TN;
+      uint8_t* base = raw(isv, i);
+      const PageView& P = A.kv.pages;
+      const int hoff = (isv ? kKvH * HB : 0) + g * HB;
+      const bool pa = (pv & 8) && !local && P.page_rows >= TB;
+      const uint8_t *pg0 = nullptr, *pg1 = nullptr;
+      int off0 = 0, prw = 0;
+      if (pa) {  // the tile's keys lie on page j0 / page_rows and maybe the next one (P2902's lookup)
+        prw = P.page_rows;
+        const int g0 = j0 / prw;
+        off0 = j0 - g0 * prw;
+        pg0 = P.table[slot * P.pages + g0];
+        if (off0 + TB > prw && g0 + 1 < P.pages) pg1 = P.table[slot * P.pages + g0 + 1];
+      }
+      auto rowp = [&](int key) {  // key j0 + key's row (in [lo, hi])
+        const int j = j0 + key;
+        if (A.kvw && j >= p0) return A.kvw + (long)(r0 + j - p0) * RB;
+        if (pa) {
+          const int e = off0 + key;
+          return e < prw ? pg0 + (long)e * RB : pg1 + (long)(e - prw) * RB;
+        }
+        if (!local) return P.at(slot, j);
+        return static_cast<const uint8_t*>(A.kv.ring + slot * A.kv.ring_stride + (long long)(j % Pol::kRing) * RB);
+      };
+#pragma unroll
+      for (int k = 0; k < TB * PPH / 128; ++k) {
+        const int p = gt + 128 * k, key = p / PPH, c16 = p % PPH, j = j0 + key;
+        const bool ok = j >= lo && j <= hi;
+        const uint8_t* src = ok ? rowp(key) + hoff + c16 * 16 : reinterpret_cast<const uint8_t*>(A.q);
+        gk::cp16(dst(base, key, c16), src, ok);
+      }
+    };
+    // FP8 rows: the pieces this thread loaded of block i → bf16, core_k's swizzled rows (exact), buffer i & 1
+    auto convert = [&](int isv, int i) {
+      if (SL || i >= nv) return;
+      const uint8_t* src = raw(isv, i);
+      uint8_t* dstb = conv(isv, i);
+#pragma unroll
+      for (int k = 0; k < TB * 8 / 128; ++k) {
+        const int p = gt + 128 * k, key = p >> 3, c16 = p & 7;
+        const uint4 v = *reinterpret_cast<const uint4*>(src + key * 128 + c16 * 16);
+        const uint2 a = fp8x4_bf16(v.x), bq = fp8x4_bf16(v.y), cq = fp8x4_bf16(v.z), dq = fp8x4_bf16(v.w);
+        uint8_t* row = dstb + key * 256;
+        *reinterpret_cast<uint4*>(row + (((2 * c16) ^ (key & 7)) << 4)) = make_uint4(a.x, a.y, bq.x, bq.y);
+        *reinterpret_cast<uint4*>(row + (((2 * c16 + 1) ^ (key & 7)) << 4)) = make_uint4(cq.x, cq.y, dq.x, dq.y);
+      }
+    };
+    auto act_of = [&](int i) {  // a tile where none of the warp's rows sees a key is an exact no-op (core_k skips it)
+      const int j0 = (ta + i) * TN;
+      return wact && j0 <= twl && (!local || j0 + TN - 1 >= twf - (Pol::kWindow - 1));
+    };
+
+    load(grp, 0);
+    gk::cp_commit();
+    load(grp, 1);
+    gk::cp_commit();
+    if (grp == 1) bar_arrive(1, 256);  // group 0 takes the first turn
+    uint32_t qa[8][4];
+    {
+      const bf16* qA = A.q + (long)(r0 + rowA / kG) * A.ldq + (g * kG + rowA % kG) * kHd;
+      const bf16* qB = A.q + (long)(r0 + rowB / kG) * A.ldq + (g * kG + rowB % kG) * kHd;
+#pragma unroll
+      for (int ks = 0; ks < 8; ++ks) {
+        const int d = ks * 16 + 2 * t4;
+        qa[ks][0] = vA ? *reinterpret_cast<const uint32_t*>(qA + d) : 0u;
+        qa[ks][1] = vB ? *reinterpret_cast<const uint32_t*>(qB + d) : 0u;
+        qa[ks][2] = vA ? *reinterpret_cast<const uint32_t*>(qA + d + 8) : 0u;
+        qa[ks][3] = vB ? *reinterpret_cast<const uint32_t*>(qB + d + 8) : 0u;
+      }
+    }
+    gk::cp_wait<1>();  // tile 0's pieces of this thread
+    if constexpr (!SL) {
+      convert(grp, 0);
+      load(grp, 2);  // into raw stage 0: its pieces read just now by this thread
+      gk::cp_commit();
+    }
+
+    uint32_t pfr[NS][KT][4];  // bf16(P) of the previous block's tiles (A fragments of P·V)
+    bool actp[NS];            // the previous block's tiles' act
+    float ald[2] = {1.f, 1.f};  // NS 2: the previous block's second tile's α, applied before its P·V
+    bool apd = false;           // … when some α of the warp is not 1 (O·1 == O: skipped, exact)
+#pragma unroll
+    for (int t = 0; t < NS; ++t) actp[t] = false;
+    for (int v = 0; v <= nv; ++v) {
+      bool act[NS];
+#pragma unroll
+      for (int t = 0; t < NS; ++t) act[t] = v < nv && NS * v + t < ntl && act_of(NS * v + t);
+      const uint8_t* Kb = SL ? raw(0, v) : conv(0, v);
+      const uint8_t* Vb = SL ? raw(1, max(v - 1, 0)) : conv(1, max(v - 1, 0));
+      float S[NS][NT][4];
+#pragma unroll
+      for (int t = 0; t < NS; ++t)
+#pragma unroll
+        for (int j = 0; j < NT; ++j) S[t][j][0] = S[t][j][1] = S[t][j][2] = S[t][j][3] = 0.f;
+
+      // ---- this group's turn: O += bf16(P) · V of the previous block's tiles, then S = q · Kᵀ of this block's ----
+      bar_sync(me, 256);
+#pragma unroll
+      for (int t = 0; t < NS; ++t) {
+        if (!actp[t]) continue;
+        if (t > 0 && apd) {  // softmax(tile t)'s α, kept from the last softmax: O·α right before P·V of that tile
+#pragma unroll
+          for (int x = 0; x < 16; ++x) {
+            O[x][0] *= ald[0], O[x][1] *= ald[0], O[x][2] *= ald[1], O[x][3] *= ald[1];
+          }
+        }
+        const uint8_t* Vt = Vb + t * kTileB;
+#pragma unroll
+        for (int kk = 0; kk < KT; ++kk) {
+#pragma unroll
+          for (int np = 0; np < 8; ++np) {
+            const int mi = lane >> 3, key = 16 * kk + 8 * (mi & 1) + (lane & 7), dc = 2 * np + (mi >> 1);
+            uint32_t b0, b1, b2, b3;
+            ldsm_x4_t(b0, b1, b2, b3, Vt + key * 256 + ((dc ^ (key & 7)) << 4));
+            gk::mma_bf16(O[2 * np], pfr[t][kk][0], pfr[t][kk][1], pfr[t][kk][2], pfr[t][kk][3], b0, b1);
+            gk::mma_bf16(O[2 * np + 1], pfr[t][kk][0], pfr[t][kk][1], pfr[t][kk][2], pfr[t][kk][3], b2, b3);
+          }
+        }
+      }
+#pragma unroll
+      for (int t = 0; t < NS; ++t) {
+        if (!act[t]) continue;
+        const uint8_t* Kt = Kb + t * kTileB;
+#pragma unroll
+        for (int ks = 0; ks < 8; ++ks) {
+#pragma unroll
+          for (int jp = 0; jp < KT; ++jp) {
+            const int mi = lane >> 3, nt = 2 * jp + (mi >> 1), kc = 2 * ks + (mi & 1), key = nt * 8 + (lane & 7);
+            uint32_t b0, b1, b2, b3;
+            gk::ldsm_x4(b0, b1, b2, b3, Kt + key * 256 + ((kc ^ (key & 7)) << 4));
+            gk::mma_bf16(S[t][2 * jp], qa[ks][0], qa[ks][1], qa[ks][2], qa[ks][3], b0, b1);
+            gk::mma_bf16(S[t][2 * jp + 1], qa[ks][0], qa[ks][1], qa[ks][2], qa[ks][3], b2, b3);
+          }
+        }
+      }
+      if (grp == 0 || v < nv) bar_arrive(other, 256);  // (group 1's last one has no taker)
+      if (v == nv) break;
+
+      // ---- softmax of this block's tiles in order (under the other group's turn; core_k's no-bias form) ----
+      apd = false;
+#pragma unroll
+      for (int t = 0; t < NS; ++t) {
+        if (!act[t]) continue;
+        const int j0 = (ta + NS * v + t) * TN;
+        float mt[2] = {-INFINITY, -INFINITY};
+        const bool inner = wrl - wr0 == 15 && j0 + TN - 1 <= twf && (!local || j0 >= twl - (Pol::kWindow - 1));
+        if (inner) {
+#pragma unroll
+          for (int jn = 0; jn < NT; ++jn) {
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+              S[t][jn][e] = __fmul_rn(S[t][jn][e], kC1);
+              mt[e >> 1] = fmaxf(mt[e >> 1], S[t][jn][e]);
+            }
+          }
+        } else {
+#pragma unroll
+          for (int jn = 0; jn < NT; ++jn) {
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+              const int hr = e >> 1, j = j0 + 8 * jn + 2 * t4 + (e & 1), tt = hr ? tB : tA;
+              const bool vis = (hr ? vB : vA) && j <= tt && (!local || j >= tt - (Pol::kWindow - 1));
+              S[t][jn][e] = vis ? __fmul_rn(S[t][jn][e], kC1) : -INFINITY;
+              mt[hr] = fmaxf(mt[hr], S[t][jn][e]);
+            }
+          }
+        }
+        float alpha[2];
+#pragma unroll
+        for (int hr = 0; hr < 2; ++hr) {
+          mt[hr] = fmaxf(mt[hr], __shfl_xor_sync(0xffffffffu, mt[hr], 1));
+          mt[hr] = fmaxf(mt[hr], __shfl_xor_sync(0xffffffffu, mt[hr], 2));
+          const float mn = fmaxf(m[hr], mt[hr]), ms = mn == -INFINITY ? 0.f : mn;
+          alpha[hr] = ex2a(m[hr] - ms);
+          m[hr] = mn, mt[hr] = ms;
+        }
+        float rs[2] = {0.f, 0.f};
+#pragma unroll
+        for (int jn = 0; jn < NT; ++jn) {
+#pragma unroll
+          for (int e = 0; e < 4; ++e) {
+            S[t][jn][e] = ex2a(S[t][jn][e] - mt[e >> 1]);
+            rs[e >> 1] += S[t][jn][e];
+          }
+        }
+#pragma unroll
+        for (int hr = 0; hr < 2; ++hr) {
+          rs[hr] += __shfl_xor_sync(0xffffffffu, rs[hr], 1);
+          rs[hr] += __shfl_xor_sync(0xffffffffu, rs[hr], 2);
+          l[hr] = __fadd_rn(__fmul_rn(l[hr], alpha[hr]), rs[hr]);
+        }
+        // O·α (skipped when every α of the warp is 1: O·1 == O exactly) — the first tile's now (O holds P·V of every
+        // earlier tile), a later tile's in the next turn right before its P·V
+        const bool any = __any_sync(0xffffffffu, alpha[0] != 1.f || alpha[1] != 1.f);
+        if (t == 0) {
+          if (any) {
+#pragma unroll
+            for (int x = 0; x < 16; ++x) {
+              O[x][0] *= alpha[0], O[x][1] *= alpha[0], O[x][2] *= alpha[1], O[x][3] *= alpha[1];
+            }
+          }
+        } else {
+          ald[0] = alpha[0], ald[1] = alpha[1], apd = any;
+        }
+#pragma unroll
+        for (int kk = 0; kk < KT; ++kk) {
+          pfr[t][kk][0] = gk::pack_bf16x2(S[t][2 * kk][0], S[t][2 * kk][1]);
+          pfr[t][kk][1] = gk::pack_bf16x2(S[t][2 * kk][2], S[t][2 * kk][3]);
+          pfr[t][kk][2] = gk::pack_bf16x2(S[t][2 * kk + 1][0], S[t][2 * kk + 1][1]);
+          pfr[t][kk][3] = gk::pack_bf16x2(S[t][2 * kk + 1][2], S[t][2 * kk + 1][3]);
+        }
+      }
+#pragma unroll
+      for (int t = 0; t < NS; ++t) actp[t] = act[t];
+
+      // ---- the next blocks' operands (under the other group's turn) ----
+      // V (group 1): block v − 1's buffer / stage was read by group 0's turn v and by the group's own warps in turn v —
+      // the group barrier. K (group 0): block v − 1 was read by both groups' turns ≤ v − 1.
+      if (grp == 1) bar_sync(3, 128);
+      if constexpr (SL) {
+        load(grp, v + 2);  // into the stage of block v − 1
+        gk::cp_commit();
+        gk::cp_wait<1>();  // block v + 1's pieces of this thread
+      } else {
+        gk::cp_wait<1>();     // block v + 1's pieces of this thread (block v + 2's may be in flight)
+        convert(grp, v + 1);  // into the buffer of block v − 1
+        load(grp, v + 3);     // into raw stage (v + 1) & 1: its pieces read just now by this thread
+        gk::cp_commit();
+      }
+    }
+    gk::cp_wait<0>();
+
+    // ---- out: this chunk's partials (core_k's decode-kind out step) ----
+#pragma unroll
+    for (int hr = 0; hr < 2; ++hr) {
+      const bool v = hr ? vB : vA;
+      if (!v) continue;
+      const int row = hr ? rowB : rowA, srow = r0 + row / kG, qh = g * kG + row % kG;
+      const long idx = ((long)c * R.M + srow) * kQH + qh;
+      float* op = A.po + idx * kHd;
+#pragma unroll
+      for (int dt = 0; dt < 16; ++dt)
+        *reinterpret_cast<float2*>(op + 8 * dt + 2 * t4) = make_float2(O[dt][2 * hr], O[dt][2 * hr + 1]);
+      if (t4 == 0) *reinterpret_cast<float2*>(A.pml + idx * 2) = make_float2(m[hr], l[hr]);
+    }
+    __syncthreads();  // the next item's loads and conversions reuse the stages and buffers
+  }
+}
+
+template <class Pol, int KF, bool PDL, int NS = 1>
+void launch(const typename Pol::Args& a, int grid, cudaStream_t s) {
+  constexpr int smem = Smem<KF, NS>::bytes;
+  static_assert(smem <= kSmemBlock, "48 / 96 KiB a CTA");
+  auto k = dturns_k<Pol, KF, PDL, NS>;
+  static bool set = false;
+  if (!set) {
+    CUDA_CHECK(cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+    set = true;
+  }
+  if constexpr (PDL) p380::launch(k, dim3(grid), dim3(NW * 32), smem, s, a);
+  else k<<<grid, NW * 32, smem, s>>>(a);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+}  // namespace dtn
+}  // namespace gqa
+}  // namespace PLUS_NS

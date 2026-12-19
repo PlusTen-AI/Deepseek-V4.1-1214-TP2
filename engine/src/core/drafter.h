@@ -27,10 +27,15 @@
 // value with its load / ctx / layer / chain step in drafter.cc — the frame (inputs, graphs, the chain loop, sampling,
 // P684, agree) stays.
 // Weights: every matrix NVFP4 W4A16 (kernels/linear lin_load_nvfp4: the decode kernel; context rows in 64-row passes —
-// the same per-row bits at any M); norms bf16, the confidence head fp32. One global scale a Lin: q, k, v and o, gate ‖ up
+// the same per-row bits at any M; Init::whole_m: every call at its whole M instead); norms bf16, the confidence head fp32. One global scale a Lin: q, k, v and o, gate ‖ up
 // and down of a layer are Lins of their own (gate ‖ up fused), the context K (every layer's k_proj rows) and V Lins fuse
 // across layers — their tensors carry one global scale (the decode kernel's e4m3 group scales are read as stored, so
-// parts with other global scales cannot share a Lin). TP (world W, rank r): q heads / W, kv heads /
+// parts with other global scales cannot share a Lin). Context K / V whose layers carry different global scales (a
+// modelopt export scales each layer on its own — Muse Glimmer's assistant) are not fused: each layer's context k / v
+// rows through that layer's own k / v Lin, one ctx_kv call a layer (the same values: the same weights). DFlash2's parts
+// a checkpoint keeps in BF16 (a modelopt pack's exclude list — the convs' kernel_projection, hidden_projection, the two
+// codebooks) stay BF16 as stored: a bf16 Lin (kernels/linear lin_make, same 64-row passes) and bf16 tables (take_rows);
+// NVFP4 ones as before. TP (world W, rank r): q heads / W, kv heads /
 // W, o input rows, MLP inter / W → bf16 all-reduces (the comm's rank-order fp32 sums); fc output rows / W → a row
 // gather; markov_w2 and the head's logits: the vocabulary part [r · V / W, +V / W); markov_w1 (a table: B rows a step)
 // replicated. The Markov chain on every rank: greedy — each rank's (max, id) gathered; drawn — the bf16 rows gathered
@@ -93,7 +98,7 @@ enum class Backbone : int { kQwen3 = 0 };
 // head. The target head on the block's draft rows → each rank's top candidates gathered and merged (kSelTop a row:
 // larger logit first, ties to the lower id; unary u = bf16 of the logit) → hp = hidden_projection(row) → scores
 // S[t][p][c] = bf16(u_c + bf16(Σ_r bf16(A[prev_p][r] · hp[r]) · B[c][r])) (A / B: the predecessor / successor codebook
-// rows, 4-bit tables) → one walk from the anchor: greedy — the largest S (ties: the lower token id); drawn —
+// rows, 4-bit or bf16 tables as stored) → one walk from the anchor: greedy — the largest S (ties: the lower token id); drawn —
 // softmax(S / T) over the candidates (temperature only), the q row (−inf off the candidates) kept for the accept.
 // With Config::conv_group the layers carry DFlash2's two-tap grouped dynamic convs (kernels/dsk/dfl2.h conv2): x =
 // norm(res) → coef = kernel_projection(x) → conv(x; side 0) → the sublayer → (its all-reduce) → conv(·; side 1) → the
@@ -164,6 +169,11 @@ struct Switches {
   bool greedy = false;
   // P684's rule for this drafter (null: Spec::rule) — an engine with two drafters gives each its own thresholds
   const SpecRule* rule = nullptr;
+  // the model's SpecTarget::lengths picks each sequence's verify rows (the 12-13 drafter rule over the whole round —
+  // e.g. models/muse-glimmer-1.5 model/dfl_len.h): every draft kept (no P684 cut, no `fixed` count here — adapt is
+  // ignored) and every greedy sequence's q probabilities computed at any call size (greedy_conf_rows: P809's value).
+  // A block drafter makes all its drafts in one forward, so only the verify rows are a choice
+  bool lengths = false;
 };
 
 class Drafter {
@@ -172,13 +182,23 @@ class Drafter {
     Config cfg;
     int rank = 0, world = 1;
     PComm* comm = nullptr;  // world > 1: the collectives (the engine's CommP)
-    int slots = 1;          // sequences a draft call at most (block · slots ≤ 64)
+    int slots = 1;          // sequences a draft call at most (block · slots ≤ max_rows)
+    // block rows a draft call at most (block · slots ≤ it). 64 (the default) — one pass of the decode kernels; more
+    // (e.g. DFlash2's block 16 × 8 or 16 slots) — every linear runs in 64-row passes (the same per-row bits; whole_m:
+    // at the whole M), the
+    // head hook gets all block · B rows (the model's head must take them), the per-row buffers grow with it
+    int max_rows = 64;
     int ctx_rows = 8192;    // rows a ctx call at most
     bool k_fp8 = true;      // cache K e4m3 unit scale (else bf16)
     bool v_fp8 = false;     // cache V e4m3 unit scale (else bf16) — only when V fits ±448 (kernels/dsk/dsk.h)
     // the Source's rank-split tensors (q / k / v rows, o / down columns, gate / up rows, fc rows, markov_w2 rows) are
     // this rank's cuts already — a rank part file; false: whole tensors, cut here
     bool pre_cut = false;
+    // every linear of a call at the call's whole M — kernels/linear's paths above 64 rows (the tiled prefill kernels,
+    // P004): one weight read a call, every row bitwise the decode kernel's — instead of 64-row passes of the decode
+    // kernel (false, the default: as before). A model's patch (Muse Glimmer P3340 dfl_whole_m); the head hook is the
+    // model's either way
+    bool whole_m = false;
   };
   Drafter() = default;
   ~Drafter();
@@ -213,6 +233,7 @@ class Drafter {
   // every draft graph destroyed (a model's iface mem_reclaim: memory back below the floor; nothing in flight — the
   // caller synchronizes first); each shape runs eagerly once and is captured again on its next use, as after the LRU
   void drop_graphs() { graphs_.clear(); }
+  size_t graphs_held() const { return graphs_.held(); }  // draft graphs held now (a model's warm-up memory count)
   // tests: the last draft call's step-i logits of sequence b (this rank's part, bf16 [Vp]) · its final-norm rows
   // [block · B][hidden] · its base logits [block · B][Vp] fp32
   const bf16* dbg_z(int i, int b) const { return zh_ + (size_t(i) * B_ + b) * Vp_; }
@@ -228,6 +249,11 @@ class Drafter {
   // the weights' bytes by part (the load line prints them): 0 linears + norms · 1 the convs (kernel_projection,
   // base_kernel) · 2 the selector / Markov head
   double part_gib(int part) const { return part >= 0 && part < 3 ? pbytes_[part] / 1073741824.0 : 0.0; }
+  // the context K / V run layer by layer (their global scales differ: above) instead of as two fused Lins
+  bool ctx_by_layer() const { return ctx_split_; }
+  // device bytes of the per-call buffers load() made (attention workspace, logits rows, q rows, context pieces, …) —
+  // a model counts them in its memory plan (the caches are the model's: ring_rows() · row_bytes() a slot a layer)
+  double buffer_gib() const { return bbytes_ / 1073741824.0; }
 
  private:
   struct Layer {
@@ -273,12 +299,13 @@ class Drafter {
   static constexpr int kAgreeRow = 192;
   uint8_t* agree_ = nullptr;
   // DFlash2: conv rows / coefficients; the selector's projection, 4-bit codebooks and per-call buffers
-  bool pre_ = false;
-  double pbytes_[4] = {0, 0, 0, 0};
+  bool pre_ = false, ctx_split_ = false, wm_ = false;  // wm_: Init::whole_m
+  double pbytes_[4] = {0, 0, 0, 0}, bbytes_ = 0;
   bf16 *cv_ = nullptr, *coef_ = nullptr, *hpr_ = nullptr, *prow_ = nullptr, *srow_ = nullptr;
   Lin hp_;
   uint8_t *pcc_ = nullptr, *pcs_ = nullptr, *scc_ = nullptr, *scs_ = nullptr;
   float pcg_ = 1.f, scg_ = 1.f;
+  bf16 *pcb_ = nullptr, *scb_ = nullptr;  // the codebooks as stored bf16 tables (else the 4-bit ones above)
   SparseCand* rec_ = nullptr;
   Cand *cpk_ = nullptr, *call_ = nullptr;
   int *ids_ = nullptr, *pidx_ = nullptr, *sidx_ = nullptr, *old_ = nullptr;
@@ -286,7 +313,7 @@ class Drafter {
   // gc (P809): greedy rows' q probabilities = greedy_conf_rows of their draft rows (else pick's 1 / the draw's value)
   void selector(int B, bool drawn, bool gc, bool pdl, Spec* sp, cudaStream_t s);
   void ar(bf16* x, size_t n, cudaStream_t s);
-  void lin(const Lin& L, const bf16* x, bf16* y, int M, cudaStream_t s);  // NVFP4 in ≤ 64-row passes
+  void lin(const Lin& L, const bf16* x, bf16* y, int M, cudaStream_t s);  // ≤ 64-row passes (whole_m: one call)
   void forward(int B, int hmax, bool drawn, bool gc, bool pdl, bool agree, Spec* sp, cudaStream_t s);
 };
 

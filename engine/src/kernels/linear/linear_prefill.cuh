@@ -8,7 +8,8 @@
 // v += P1, … in order — sp::kernel, one warp row per split). MMA columns are independent, so only scheduling differs:
 // a CTA computes a BN × BM tile (weight rows × activation rows) through a cp.async multistage pipeline; activation k32
 // blocks sit in shared memory as [block][row][64 B] (a lane's 16-B fragment load is conflict-free), weights in their
-// packed (tile, block) order.
+// packed (tile, block) order. NVFP4: the decode kernel's dequant (sc_fp4_cvt + dq_fp4: e2m1 · s · 2^-8, exact) and its
+// one fp32 scale of the (split-summed) result by gs before the output rounding.
 #pragma once
 
 namespace big {
@@ -27,12 +28,28 @@ struct Cfg {
 
 struct Args {
   const uint8_t* w;  // packed weights (tile, k32 block)
-  const uint8_t* s;  // packed scales (MXFP8)
+  const uint8_t* s;  // packed scales (MXFP8, NVFP4)
   const bf16* x;     // [M, K]
   void* y;           // [M, N]
   int M, N, K, KB, kb_split, tiles;  // tiles = npad / 16 (valid weight tiles)
   int MT, NT;                        // CTA tiles along activation rows / weight rows
+  float gs = 1.f;                    // NVFP4: global scale · 2^8, applied to the fp32 sums
 };
+
+// NVFP4 A fragments of one 16-row tile and k32 block (lin_kernel's): the lane's codes of rows g ‖ g+8 (8 B at lane·8)
+// and the e4m3 scale pair of its 16-k group (t / 2) → k16 step 0 (A0) and step 1 (A1)
+__device__ __forceinline__ void dq_nvfp4(const uint8_t* tile, const uint8_t* scales, int lane, uint32_t (&A0)[4],
+                                         uint32_t (&A1)[4]) {
+  const int g = lane >> 2, t = lane & 3;
+  const uint2 w = *reinterpret_cast<const uint2*>(tile + lane * 8);
+  const uint32_t sv = *reinterpret_cast<const uint16_t*>(scales + (t >> 1) * 16 + 2 * g);
+  uint32_t lo, hi, ag[4], ah[4];
+  sc_fp4_cvt(sv, lo, hi);
+  dq_fp4(w.x, lo, lo, ag);
+  dq_fp4(w.y, hi, hi, ah);
+  A0[0] = ag[0], A0[1] = ah[0], A0[2] = ag[1], A0[3] = ah[1];
+  A1[0] = ag[2], A1[1] = ah[2], A1[2] = ag[3], A1[3] = ah[3];
+}
 
 __device__ __forceinline__ void cpz(void* dst, const void* src, bool valid) {  // 16 B, L2 only, zero-fill if !valid
   uint32_t d = static_cast<uint32_t>(__cvta_generic_to_shared(dst));
@@ -63,10 +80,11 @@ __global__ void __launch_bounds__(WN * WM * 32, 1) kernel(Args a) {
       cpz(st + p * 16, a.w + (size_t(ok ? T : 0) * a.KB + kb) * TB + (p % PT) * 16, ok);
     }
     if constexpr (C::SST > 0) {
-      if (tid < C::SST / 16) {  // piece = (tile, block)
-        const int T = T0 + tid / kKbs;
+      constexpr int SP = C::SB / 16;  // 16-B pieces a (tile, block): MXFP8 1, NVFP4 2
+      if (tid < C::SST / 16) {        // piece = (tile, block, part)
+        const int T = T0 + tid / (kKbs * SP), blk = (tid / SP) % kKbs, part = tid % SP;
         const bool ok = T < a.tiles;
-        cpz(st + C::WST + tid * 16, a.s + (size_t(ok ? T : 0) * a.KB + kb + tid % kKbs) * 16, ok);
+        cpz(st + C::WST + tid * 16, a.s + (size_t(ok ? T : 0) * a.KB + kb + blk) * C::SB + part * 16, ok);
       }
     }
 #pragma unroll
@@ -108,6 +126,8 @@ __global__ void __launch_bounds__(WN * WM * 32, 1) kernel(Args a) {
           dq4(w.z, s1, A0[i][1], A0[i][3]);
           dq4(w.y, s0, A1[i][0], A1[i][2]);
           dq4(w.w, s1, A1[i][1], A1[i][3]);
+        } else if constexpr (FMT == WMat::NVFP4) {
+          dq_nvfp4(st + (ti * kKbs + kbl) * TB, st + C::WST + (ti * kKbs + kbl) * C::SB, lane, A0[i], A1[i]);
         } else {
           const uint8_t* b = st + (ti * kKbs + kbl) * TB;
           const uint4 u = *reinterpret_cast<const uint4*>(b + lane * 16), v = *reinterpret_cast<const uint4*>(b + 512 + lane * 16);
@@ -133,7 +153,10 @@ __global__ void __launch_bounds__(WN * WM * 32, 1) kernel(Args a) {
   __syncthreads();
 
   // epilogue: C fragment c0 (w-row g, act-row 2t) c1 (g, 2t+1) c2 (g+8, 2t) c3 (g+8, 2t+1) → smem [act row][w row]
-  auto res = [&](int i, int j, int e) -> float { return acc[i][j][e]; };
+  auto res = [&](int i, int j, int e) -> float {
+    if constexpr (FMT == WMat::NVFP4) return acc[i][j][e] * a.gs;  // lin_kernel's v *= gs
+    else return acc[i][j][e];
+  };
   constexpr int V = F32 ? 4 : 8, P = F32 ? C::PF : C::PB;
 #pragma unroll
   for (int i = 0; i < 2; i++)
@@ -203,10 +226,11 @@ __global__ void __launch_bounds__(320, 1) kernel(Args a) {  // S ≤ 5
       cpz(st + p * 16, a.w + (size_t(ok ? T : 0) * a.KB + s * a.kb_split + c) * TB + (p % PT) * 16, ok);
     }
     if constexpr (SB > 0) {
-      for (int p = tid; p < SSZ / 16; p += NTH) {  // [s][tile][16]
-        const int s = p / TILES, T = T0 + p % TILES;
+      constexpr int SP = SB / 16;                  // 16-B pieces a (tile, block): MXFP8 1, NVFP4 2
+      for (int p = tid; p < SSZ / 16; p += NTH) {  // [s][tile][SB]
+        const int s = p / (TILES * SP), T = T0 + (p / SP) % TILES, part = p % SP;
         const bool ok = T < a.tiles;
-        cpz(st + WSZ + p * 16, a.s + (size_t(ok ? T : 0) * a.KB + s * a.kb_split + c) * 16, ok);
+        cpz(st + WSZ + p * 16, a.s + (size_t(ok ? T : 0) * a.KB + s * a.kb_split + c) * SB + part * 16, ok);
       }
     }
     for (int p = tid; p < S * BM * 4; p += NTH) {  // [s][row][64 B]
@@ -244,6 +268,8 @@ __global__ void __launch_bounds__(320, 1) kernel(Args a) {  // S ≤ 5
         dq4(w.z, s1, A0[i][1], A0[i][3]);
         dq4(w.y, s0, A1[i][0], A1[i][2]);
         dq4(w.w, s1, A1[i][1], A1[i][3]);
+      } else if constexpr (FMT == WMat::NVFP4) {
+        dq_nvfp4(st + ti * TB, st + WSZ + ti * SB, lane, A0[i], A1[i]);
       } else {
         const uint8_t* b = st + ti * TB;
         const uint4 u = *reinterpret_cast<const uint4*>(b + lane * 16), v = *reinterpret_cast<const uint4*>(b + 512 + lane * 16);
@@ -282,6 +308,7 @@ __global__ void __launch_bounds__(320, 1) kernel(Args a) {  // S ≤ 5
     if (m >= a.M || n >= a.N) continue;
     float v = P0[r * PF + q];
     for (int s = 1; s < S; s++) v += P0[s * BM * PF + r * PF + q];  // fixed order s = 0..S-1
+    if constexpr (FMT == WMat::NVFP4) v *= a.gs;                     // lin_kernel's: after the split sum
     if constexpr (F32) static_cast<float*>(a.y)[size_t(m) * a.N + n] = v;
     else static_cast<bf16*>(a.y)[size_t(m) * a.N + n] = __float2bfloat16_rn(v);
   }
@@ -292,7 +319,7 @@ bool launch(const Lin& L, const bf16* x, void* y, int M, cudaStream_t s) {
   const int S = L.split, st = stages<FMT>(S);
   if (st == 0 || S > 5) return false;
   Args a{static_cast<const uint8_t*>(L.w), L.s, x, y, M, L.n, L.k, L.k / 32, L.k / 32 / S, L.npad / 16,
-         cdiv(M, BM), cdiv(L.npad, BN)};
+         cdiv(M, BM), cdiv(L.npad, BN), L.gs};
   const int smem = std::max(st * stage_bytes<FMT>(S), S * BM * PF * 4);
   if (st == 3) kernel<FMT, 3, F32><<<a.MT * a.NT, WN * 32 * S, smem, s>>>(a);
   else kernel<FMT, 2, F32><<<a.MT * a.NT, WN * 32 * S, smem, s>>>(a);
@@ -310,7 +337,7 @@ template <int FMT, int WN, int WM, int ST, bool F32>
 void launch(const Lin& L, const bf16* x, void* y, int M, cudaStream_t s) {
   using C = Cfg<FMT, WN, WM, ST>;
   Args a{static_cast<const uint8_t*>(L.w), L.s, x, y, M, L.n, L.k, L.k / 32, L.k / 32 / L.split, L.npad / 16,
-         cdiv(M, C::BM), cdiv(L.npad, C::BN)};
+         cdiv(M, C::BM), cdiv(L.npad, C::BN), L.gs};
   kernel<FMT, WN, WM, ST, F32><<<a.MT * a.NT, C::NTH, C::SMEM, s>>>(a);
   CUDA_CHECK(cudaGetLastError());
 }
@@ -321,8 +348,9 @@ void set_smem() {
   CUDA_CHECK(cudaFuncSetAttribute(kernel<FMT, WN, WM, ST, F32>, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM));
 }
 
-// MXFP8: 4 stages (24.3 KB each at 128×128), bf16 weights: 3 stages (32 KB). WN = 2 when the weights are one 64-row block.
-template <int FMT> constexpr int stages() { return FMT == WMat::MXFP8 ? 4 : 3; }
+// MXFP8: 4 stages (24.3 KB each at 128×128), NVFP4 4 (20.5 KB), bf16 weights: 3 stages (32 KB). WN = 2 when the weights
+// are one 64-row block.
+template <int FMT> constexpr int stages() { return FMT == WMat::BF16 ? 3 : 4; }
 
 template <int FMT, bool F32>
 void set_smem_all() {
@@ -334,9 +362,12 @@ void init() {
   set_smem_all<WMat::BF16, false>(), set_smem_all<WMat::BF16, true>();
   sp::set_smem<WMat::MXFP8, false>(), sp::set_smem<WMat::MXFP8, true>();
   sp::set_smem<WMat::BF16, false>(), sp::set_smem<WMat::BF16, true>();
+  set_smem_all<WMat::NVFP4, false>(), set_smem_all<WMat::NVFP4, true>();
+  sp::set_smem<WMat::NVFP4, false>(), sp::set_smem<WMat::NVFP4, true>();
 }
 
-// true if a prefill kernel takes this shape (K-split shapes need S ≤ 5 and their partials in shared memory)
+// true if a prefill kernel takes this shape (K-split shapes need S ≤ 5 and their partials in shared memory; an NVFP4
+// stage is smaller than either format's)
 inline bool supports(const Lin& L) { return L.split == 1 || (L.split <= 5 && sp::stages<WMat::MXFP8>(L.split) > 0 &&
                                                                  sp::stages<WMat::BF16>(L.split) > 0); }
 

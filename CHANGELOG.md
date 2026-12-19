@@ -2,6 +2,9 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.0.7 — 2026-12-19
+- `./start.sh --ablit`: the uncensored variant from the command line (a llama-swap entry without its own settings file) — `paths.weights` + `-ablit`, the folder the pack's `ablit/` makes (README Settings); `--set` still wins; the start stops with how to make the folder when it is missing, `./start.sh check` and the start say an `[ablit]` line; without the flag nothing changes
+
 ## 1.0.6 — 2026-12-19
 - common: one Spark too: cluster.world 1 (TP1) with ./start-tp1.sh, the world in the container's name, one ./stop.sh; world 2 output unchanged
 - image `dsv41-plus:1314c9ee` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)

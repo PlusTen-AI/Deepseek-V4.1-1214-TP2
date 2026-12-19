@@ -13,6 +13,9 @@
 
 namespace PLUS_NS {
 extern GemmModel g_test_model;
+#ifdef PLUS_GEMM_API_NV4PF2
+double gemm_test_mma_peak(int mode, int iters);  // gemmlib_inst.cu: the mxf4nvf4 MMA rate on registers (TFLOPS)
+#endif
 }
 
 namespace {
@@ -50,6 +53,11 @@ void set_model(double glu_limit, bool gluq_dec, bool pf_mx2, bool pf_fb, bool pf
   GemmModel& m = g_test_model;
   m.glu_limit = float(glu_limit), m.gluq_dec = gluq_dec, m.pf_mx2 = pf_mx2, m.pf_fb = pf_fb, m.pf_fb2 = pf_fb2;
 }
+
+#ifdef PLUS_GEMM_API_PFMX4  // (a base library without it: lib_check builds this binding there too)
+// P2941: the mxfp8_a8 prefill rule's switch (the form itself: test_pf_cfg 6)
+void set_pf_mx4(bool on) { g_test_model.pf_mx4 = on; }
+#endif
 
 #ifdef PLUS_GEMM_API_MXBC  // (a base library without it: lib_check builds this binding there too)
 // Mistral 5: mxfp8_a8 activations by ActMxBc, kEpiRelu2's clamp (0: off)
@@ -89,7 +97,7 @@ struct Call {
 // act_quant's); q / qs given: the activation already quantized (rows q.size(1) bytes apart)
 Call build(const std::vector<int64_t>& hs, const std::vector<int64_t>& epis, torch::Tensor x,
            c10::optional<torch::Tensor> q, c10::optional<torch::Tensor> qs, c10::optional<torch::Tensor> e, int M,
-           const std::vector<GemmLin>* lins = nullptr) {
+           const std::vector<GemmLin>* lins = nullptr, int lde = -1) {
   Call c;
   auto opt = x.options();
   for (size_t i = 0; i < hs.size(); i++) {
@@ -110,7 +118,7 @@ Call build(const std::vector<int64_t>& hs, const std::vector<int64_t>& epis, tor
       c.keep.push_back(ty);
       if (o.epi == kEpiAdd) {
         TORCH_CHECK(e.has_value());
-        o.e = reinterpret_cast<const bf16*>(e->data_ptr()), o.lde = int(e->size(1));
+        o.e = reinterpret_cast<const bf16*>(e->data_ptr()), o.lde = lde >= 0 ? lde : int(e->size(1));
       }
     }
     c.outs.push_back(o);
@@ -121,19 +129,22 @@ Call build(const std::vector<int64_t>& hs, const std::vector<int64_t>& epis, tor
 }
 
 // every output byte 0xFF before the call (a row or tile the call misses shows)
+// lde: kEpiAdd's row stride of e (−1: e.size(1); 0: e's first row added to every row — a bias)
 std::vector<torch::Tensor> run(int kind, std::vector<int64_t> hs, std::vector<int64_t> epis, torch::Tensor x, int M,
                                c10::optional<torch::Tensor> q, c10::optional<torch::Tensor> qs,
-                               c10::optional<torch::Tensor> e) {
+                               c10::optional<torch::Tensor> e, int lde) {
   TORCH_CHECK(x.is_cuda() && x.dtype() == torch::kBFloat16 && x.is_contiguous());
-  Call c = build(hs, epis, x, q, qs, e, M);
+  Call c = build(hs, epis, x, q, qs, e, M, nullptr, lde);
   for (auto& t : c.keep) C10_CUDA_CHECK(cudaMemsetAsync(t.data_ptr(), 0xFF, t.numel() * t.element_size(), cur()));
   gemm(kind, c.outs.data(), int(c.outs.size()), c.a, M, ws(), cur(), false);
   return c.keep;
 }
 
 // ms per call: `iters` back-to-back calls between two events (each waits at griddepcontrol.wait, the next one's weights
-// stream under its tail); cold: weight copies rotated (≥ 256 MB)
-double bench(int kind, std::vector<int64_t> hs, std::vector<int64_t> epis, torch::Tensor x, int M, int iters, bool cold) {
+// stream under its tail); cold: weight copies rotated (≥ 256 MB); q / qs: an already quantized activation (as run());
+// e / lde: kEpiAdd's operand (as run())
+double bench(int kind, std::vector<int64_t> hs, std::vector<int64_t> epis, torch::Tensor x, int M, int iters, bool cold,
+             c10::optional<torch::Tensor> q, c10::optional<torch::Tensor> qs, c10::optional<torch::Tensor> e, int lde) {
   auto st = cur();
   size_t bytes = 0;
   for (auto h : hs) bytes += size_t(g_lin.at(h).npad) * g_lin.at(h).k;
@@ -155,7 +166,7 @@ double bench(int kind, std::vector<int64_t> hs, std::vector<int64_t> epis, torch
       cp[c].push_back(L);
     }
   std::vector<Call> calls;
-  for (int c = 0; c < nc; c++) calls.push_back(build(hs, epis, x, c10::nullopt, c10::nullopt, c10::nullopt, M, &cp[c]));
+  for (int c = 0; c < nc; c++) calls.push_back(build(hs, epis, x, q, qs, e, M, &cp[c], lde));
   auto one = [&](int i) {
     Call& c = calls[i % nc];
     gemm(kind, c.outs.data(), int(c.outs.size()), c.a, M, ws(), st);
@@ -176,6 +187,119 @@ double bench(int kind, std::vector<int64_t> hs, std::vector<int64_t> epis, torch
     for (auto& L : cp[c]) cudaFree(L.w), cudaFree(L.s);
   return ms / iters;
 }
+
+#ifdef PLUS_GEMM_API_NV4  // (a base library without kGemmNv4A4: lib_check builds this binding there too)
+// nv4: codes uint8 [n, k/2], ue4m3 scales uint8 [n, k/16] (cpu) → handle; α (gate, up), gs (rgs = fp32(1 / gs))
+int make_nv4(torch::Tensor w, torch::Tensor s, double a0, double a1, double gs, int glu, int split) {
+  TORCH_CHECK(w.device().is_cpu() && w.dtype() == torch::kUInt8 && w.dim() == 2 && s.device().is_cpu() &&
+              s.dtype() == torch::kUInt8 && s.dim() == 2 && s.size(0) == w.size(0) && s.size(1) * 8 == w.size(1));
+  w = w.contiguous(), s = s.contiguous();
+  const int n = int(w.size(0)), k = int(w.size(1)) * 2;
+  GemmLin L = gemm_make(kGemmNv4A4, n, k, w.data_ptr<uint8_t>(), {s.data_ptr()}, {n}, glu, split);
+  L.alpha[0] = float(a0), L.alpha[1] = float(a1), L.gs = float(gs), L.rgs = 1.0f / L.gs;
+  g_lin.push_back(L);
+  return int(g_lin.size()) - 1;
+}
+// nv4: this rank's `names` through gemm_upload (checkpoint folder, tensor table, rank of world) → handle
+int upload_nv4(std::string dir, std::string table, int rank, int world, std::vector<std::string> names, int glu) {
+  Weights W(dir, table, rank, world);
+  g_lin.push_back(gemm_upload(W, names, glu));
+  return int(g_lin.size()) - 1;
+}
+std::vector<double> nv4_info(int h) {
+  const auto& L = g_lin.at(h);
+  return {L.alpha[0], L.alpha[1], L.gs, L.rgs};
+}
+// nv4: x bf16 [M, k] (cuda) → (codes uint8 [M, k/2], scales uint8 [M, k/16]) with handle h's gs
+std::vector<torch::Tensor> act_quant_nv4(torch::Tensor x, int h) {
+  TORCH_CHECK(x.is_cuda() && x.dtype() == torch::kBFloat16 && x.dim() == 2);
+  x = x.contiguous();
+  const auto& L = g_lin.at(h);
+  const int M = int(x.size(0)), k = int(x.size(1));
+  TORCH_CHECK(k == L.k, "k");
+  auto q = torch::empty({M, k / 2}, x.options().dtype(torch::kUInt8));
+  auto qs = torch::empty({M, k / 16}, x.options().dtype(torch::kUInt8));
+  gemm_act_quant_nv4(L, reinterpret_cast<const bf16*>(x.data_ptr()), k, M, q.data_ptr<uint8_t>(), k / 2,
+                     qs.data_ptr<uint8_t>(), 0, cur());
+  return {q, qs};
+}
+struct Nv4Call {
+  GemmOut o;
+  std::vector<torch::Tensor> keep;
+  GemmAct a;
+};
+// one weight: kEpiBf16 / F32 / Add → y [M, n]; kEpiGlu → y [M, n/2]; kEpiGluQ → (q uint8 [M, n/4], qs uint8 [M, n/32])
+// quantized for weight qnext; q / qs given: the activation already quantized (codes q.size(1) bytes a row)
+Nv4Call nv4_build(int h, int epi, torch::Tensor x, c10::optional<torch::Tensor> q, c10::optional<torch::Tensor> qs,
+                  c10::optional<torch::Tensor> e, int M, int qnext, const GemmLin* lin = nullptr) {
+  Nv4Call c;
+  const GemmLin& L = lin ? *lin : g_lin.at(h);
+  auto opt = x.options();
+  c.o.L = &L, c.o.epi = epi;
+  if (epi == kEpiGluQ) {
+    auto tq = torch::empty({M, L.n / 4}, opt.dtype(torch::kUInt8));
+    auto ts = torch::empty({M, L.n / 32}, opt.dtype(torch::kUInt8));
+    c.o.q = tq.data_ptr<uint8_t>(), c.o.qs = ts.data_ptr(), c.o.ldq = L.n / 4, c.o.qnext = &g_lin.at(qnext);
+    c.keep = {tq, ts};
+  } else {
+    const int64_t w = epi == kEpiGlu ? L.n / 2 : L.n;
+    auto ty = torch::empty({M, w}, opt.dtype(epi == kEpiF32 ? torch::kFloat32 : torch::kBFloat16));
+    c.o.y = ty.data_ptr(), c.o.ldy = int(w);
+    c.keep = {ty};
+    if (epi == kEpiAdd) {
+      TORCH_CHECK(e.has_value());
+      c.o.e = reinterpret_cast<const bf16*>(e->data_ptr()), c.o.lde = int(e->size(1));
+    }
+  }
+  c.a.x = reinterpret_cast<const bf16*>(x.data_ptr()), c.a.ldx = int(x.size(1));
+  if (q.has_value()) c.a.q = q->data_ptr<uint8_t>(), c.a.qs = qs->data_ptr(), c.a.ldq = int(q->size(1));
+  return c;
+}
+// every output byte 0xFF before the call
+std::vector<torch::Tensor> run_nv4(int kind, int h, int epi, torch::Tensor x, int M, c10::optional<torch::Tensor> q,
+                                   c10::optional<torch::Tensor> qs, c10::optional<torch::Tensor> e, int qnext) {
+  TORCH_CHECK(x.is_cuda() && x.dtype() == torch::kBFloat16 && x.is_contiguous());
+  Nv4Call c = nv4_build(h, epi, x, q, qs, e, M, qnext);
+  for (auto& t : c.keep) C10_CUDA_CHECK(cudaMemsetAsync(t.data_ptr(), 0xFF, t.numel() * t.element_size(), cur()));
+  gemm(kind, c.o, c.a, M, ws(), cur(), false);
+  return c.keep;
+}
+// ms per call as bench(): back-to-back calls between two events; cold: weight copies rotated (≥ 256 MB)
+double bench_nv4(int kind, int h, int epi, torch::Tensor x, int M, int iters, bool cold, c10::optional<torch::Tensor> q,
+                 c10::optional<torch::Tensor> qs, int qnext) {
+  auto st = cur();
+  const GemmLin& o = g_lin.at(h);
+  const size_t wb = size_t(o.npad / 16) * (o.k / 64) * 512, sb = size_t(o.npad / 16) * (o.k / 64) * 64;
+  const int nc = cold ? int(std::min<size_t>(64, std::max<size_t>(1, (256u << 20) / (wb + sb) + 1))) : 1;
+  std::vector<GemmLin> cp(nc, o);
+  for (int c = 1; c < nc; c++) {
+    C10_CUDA_CHECK(cudaMalloc(&cp[c].w, wb));
+    C10_CUDA_CHECK(cudaMalloc(&cp[c].s, sb));
+    C10_CUDA_CHECK(cudaMemcpy(cp[c].w, o.w, wb, cudaMemcpyDeviceToDevice));
+    C10_CUDA_CHECK(cudaMemcpy(cp[c].s, o.s, sb, cudaMemcpyDeviceToDevice));
+  }
+  std::vector<Nv4Call> calls;
+  for (int c = 0; c < nc; c++) calls.push_back(nv4_build(h, epi, x, q, qs, c10::nullopt, M, qnext, &cp[c]));
+  auto one = [&](int i) {
+    Nv4Call& c = calls[i % nc];
+    gemm(kind, c.o, c.a, M, ws(), st);
+  };
+  for (int i = 0; i < std::max(nc, 3); i++) one(i);
+  cudaEvent_t e0, e1;
+  C10_CUDA_CHECK(cudaEventCreate(&e0));
+  C10_CUDA_CHECK(cudaEventCreate(&e1));
+  C10_CUDA_CHECK(cudaStreamSynchronize(st));
+  C10_CUDA_CHECK(cudaEventRecord(e0, st));
+  for (int i = 0; i < iters; i++) one(i + 1);
+  C10_CUDA_CHECK(cudaEventRecord(e1, st));
+  C10_CUDA_CHECK(cudaEventSynchronize(e1));
+  float ms = 0;
+  C10_CUDA_CHECK(cudaEventElapsedTime(&ms, e0, e1));
+  cudaEventDestroy(e0), cudaEventDestroy(e1);
+  for (int c = 1; c < nc; c++) cudaFree(cp[c].w), cudaFree(cp[c].s);
+  return ms / iters;
+}
+#endif
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -186,13 +310,36 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("set_model", &set_model);
   m.def("act_quant", &act_quant);
   m.def("run", &run, py::arg("kind"), py::arg("hs"), py::arg("epis"), py::arg("x"), py::arg("M"),
-        py::arg("q") = py::none(), py::arg("qs") = py::none(), py::arg("e") = py::none());
+        py::arg("q") = py::none(), py::arg("qs") = py::none(), py::arg("e") = py::none(), py::arg("lde") = -1);
   m.def("bench", &bench, py::arg("kind"), py::arg("hs"), py::arg("epis"), py::arg("x"), py::arg("M"), py::arg("iters"),
-        py::arg("cold"));
+        py::arg("cold"), py::arg("q") = py::none(), py::arg("qs") = py::none(), py::arg("e") = py::none(),
+        py::arg("lde") = -1);
   m.def("test_pf_cfg", &gemm_test_pf_cfg);
+#ifdef PLUS_GEMM_API_PFMX4
+  m.def("set_pf_mx4", &set_pf_mx4);
+#endif
 #ifdef PLUS_GEMM_API_MXBC
   m.def("set_mx", &set_mx);
   m.def("mx8_from_bf16", &mx8_from_bf16);
 #endif
   m.def("tune_force", [](int fam, int v) { tune::g_force[fam] = v; });  // tools/tune.py (P900)
+#ifdef PLUS_GEMM_API_NV4
+  m.def("make_nv4", &make_nv4);
+  m.def("upload_nv4", &upload_nv4);
+  m.def("nv4_info", &nv4_info);
+  m.def("act_quant_nv4", &act_quant_nv4);
+  m.def("run_nv4", &run_nv4, py::arg("kind"), py::arg("h"), py::arg("epi"), py::arg("x"), py::arg("M"),
+        py::arg("q") = py::none(), py::arg("qs") = py::none(), py::arg("e") = py::none(), py::arg("qnext") = -1);
+  m.def("bench_nv4", &bench_nv4, py::arg("kind"), py::arg("h"), py::arg("epi"), py::arg("x"), py::arg("M"),
+        py::arg("iters"), py::arg("cold"), py::arg("q") = py::none(), py::arg("qs") = py::none(), py::arg("qnext") = -1);
+#endif
+#ifdef PLUS_GEMM_API_NV4PF2
+  m.def("test_nv4_pf", &gemm_test_nv4_pf);  // a prefill form for every nv4 call (−1: the rule); returns the previous
+  m.def("set_nv4_pf2", [](bool on) { g_test_model.nv4_pf2 = on; });  // P2920's switch (the rule's input)
+  m.def("mma_peak", &gemm_test_mma_peak);
+#endif
+#ifdef PLUS_GEMM_API_NV4DEC
+  m.def("test_nv4_dec", &gemm_test_nv4_dec);  // every nv4 dec-kind call's path (−2 the rule, −1 the dec kernel, ≥ 0 a form)
+  m.def("set_nv4_dec_pf", [](bool on) { g_test_model.nv4_dec_pf = on; });  // P2923's switch (the rule's input)
+#endif
 }

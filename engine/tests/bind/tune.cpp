@@ -8,7 +8,9 @@
 #include <vector>
 
 #include "core/tune.h"
+#include "core/weights.h"
 #include "kernels/linear/linear.h"
+#include "model/patches.h"
 
 namespace {
 using namespace PLUS_NS;
@@ -23,13 +25,39 @@ int make(int fmt, torch::Tensor w, torch::Tensor s, int k, int split, int pack12
                            split, pack12));
   return int(g_lin.size()) - 1;
 }
-// w bf16 [n, k] (cpu) → its NVFP4 copy (lin_make_nvfp4: draft weights, decode kernel only)
+// w bf16 [n, k] (cpu) → its NVFP4 copy (lin_make_nvfp4)
 int make_nvfp4(torch::Tensor w) {
   TORCH_CHECK(w.device().is_cpu() && w.dtype() == torch::kBFloat16 && w.dim() == 2);
   w = w.contiguous();
   g_lin.push_back(lin_make_nvfp4(int(w.size(0)), int(w.size(1)), reinterpret_cast<const bf16*>(w.data_ptr())));
   return int(g_lin.size()) - 1;
 }
+#ifdef PLUS_LIN_NVFP4_ALL_M  // a linear whose NVFP4 Lins take every M (tests/test_lin_nvfp4.py)
+// codes uint8 [n, k/2] and scales uint8 (e4m3) [n, k/16] (cpu, modelopt's stored form), g the global scale; split as
+// lin_load_nvfp4's (1 = as before, 0 = from the shape)
+int load_nvfp4(torch::Tensor codes, torch::Tensor scales, double g, int split) {
+  TORCH_CHECK(codes.device().is_cpu() && codes.dtype() == torch::kUInt8 && codes.dim() == 2);
+  TORCH_CHECK(scales.device().is_cpu() && scales.dtype() == torch::kUInt8 && scales.dim() == 2);
+  codes = codes.contiguous(), scales = scales.contiguous();
+  const int n = int(codes.size(0)), k = int(codes.size(1)) * 2;
+  TORCH_CHECK(scales.size(0) == n && scales.size(1) * 16 == k);
+  g_lin.push_back(lin_load_nvfp4(n, k, codes.data_ptr<uint8_t>(), scales.data_ptr<uint8_t>(), float(g), split));
+  return int(g_lin.size()) - 1;
+}
+// lin_upload of `names` (fused along N) from a checkpoint folder through a tensor table, as rank `rank` of `world`
+int upload(const std::string& dir, const std::string& table, int rank, int world, std::vector<std::string> names) {
+  Weights W(dir, table, rank, world);
+  g_lin.push_back(lin_upload(W, names));
+  return int(g_lin.size()) - 1;
+}
+#endif
+#ifdef PLUS_LIN_MID  // P2924 lin_mid: its launch shapes for (Lin, M) and a forced one (tests/test_lin_nvfp4.py --mid)
+std::vector<std::vector<int>> mid_cands(int h, int M, bool f32) { return lin_mid_cands(g_lin.at(h), M, f32); }
+void mid_force(int c) { lin_mid_force(c); }
+#endif
+void free_lin(int h) { lin_free(g_lin.at(h)); }
+void patch_set(const std::string& name, bool on) { patch::set(name, on); }
+void p004_tile(int t) { lin_p004_tile(t); }
 std::vector<int64_t> info(int h) {
   const Lin& L = g_lin.at(h);
   return {L.n, L.k, L.split, L.npad, L.w ? 1 : 0, L.pk ? 1 : 0};
@@ -130,6 +158,17 @@ double bench(std::vector<std::vector<int64_t>> groups, torch::Tensor x, int M, b
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("make", &make);
   m.def("make_nvfp4", &make_nvfp4);
+#ifdef PLUS_LIN_NVFP4_ALL_M
+  m.def("load_nvfp4", &load_nvfp4);
+  m.def("upload", &upload);
+#endif
+#ifdef PLUS_LIN_MID
+  m.def("mid_cands", &mid_cands);
+  m.def("mid_force", &mid_force);
+#endif
+  m.def("free_lin", &free_lin);
+  m.def("patch_set", &patch_set);
+  m.def("p004_tile", &p004_tile);
   m.def("info", &info);
   m.def("force", &force);
   m.def("run", &run);

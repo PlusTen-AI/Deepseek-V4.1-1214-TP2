@@ -26,6 +26,10 @@ has none to the ranks across the ring), and big copies (image, checkpoint, repo)
                                         --dry-run: what it would do, nothing fetched or changed
                                         (cluster.weights_on "rank": the model's own download, if it has one —
                                         model.download_rank; its words are the model's)
+  --ablit (with start / restart / check / download) the model's uncensored variant: the settings its
+                                        server/model.py ablit_sets(S) gives, under --set (a model without the hook
+                                        stops); the folder it names must be there (else the model's how), the files
+                                        its download_extra names are fetched by the start where missing
   stop                                  both ranks down; their logs are kept in <work>/results/serve/ for 7 days;
                                         the server of whichever world runs here (the model's WORLDS: its container
                                         on this node — ./stop.sh is one for every world; world 1: serve-tp1/)
@@ -98,9 +102,24 @@ def q(s):
 
 
 class Ctl:
-    def __init__(self, overrides):
+    def __init__(self, overrides, ablit=False):
         # XX_<SECTION>_<KEY> from this shell (an old alias name too) → --set for the containers (the API key goes as -e)
-        self.overrides = settings.env_sets(REPO) + list(overrides)
+        env = settings.env_sets(REPO)
+        # --ablit: the model's uncensored variant — MODEL: server/model.py ablit_sets(S) → (its settings
+        # ["section.key=value", …], what to do when the checkpoint folder it names is missing); laid over the files and
+        # the environment, under --set (a key --set gives keeps the --set value); no hook: this model has none (stop)
+        self.ablit, self.ablit_how, self.ablit_set = [], "", [o.split("=", 1)[0] for o in overrides]
+        if ablit:
+            hook = getattr(model, "ablit_sets", None)
+            if hook is None:
+                qlog.fail("ablit", f"{getattr(model, 'NAME', 'this model')} has no uncensored variant in this engine "
+                                   "(server/model.py ablit_sets) — start without --ablit")
+            try:
+                sets, self.ablit_how = hook(settings.load(REPO, env + list(overrides)))
+            except ValueError as e:
+                qlog.fail("ablit", str(e))
+            self.ablit = list(sets)
+        self.overrides = env + self.ablit + list(overrides)
         self.S = settings.load(REPO, self.overrides)
         c, p = self.S["cluster"], self.S["paths"]
         # ranks: 0 = this node, 1 … world − 1 = the workers in rank order (ssh targets)
@@ -879,6 +898,9 @@ class Ctl:
                      ("free" if not used else f"in use: {', '.join(used)}"))
         ok, h, ids = self.ckpt()
         line(ok, "weights", self.ckpt_txt(ok, h, ids))
+        if self.ablit:
+            miss, txt = self.ablit_state(check=True)
+            line(not miss, "ablit", txt + (f" — {miss}" if miss else ""))
         seen = {}  # MODEL: EXTRA_FILES entries with "check" (the line's name) — one line a name; missing is not an error
         for e in EXTRA:
             if e.get("check"):
@@ -1145,6 +1167,34 @@ class Ctl:
                 (f"{self.nodes_txt}" if self.holder is None else self.node(hr)) + (" · present" if not todo else "") +
                 " · " + ", ".join(f"{os.path.basename(x[3])} sha256 {x[4][:12]}" for x in fs if x[4]))
 
+    def ablit_state(self, check=False):
+        """--ablit → (what to do, "" = ready; the line's words): the settings it made (a key --set gave: that value,
+        marked); a paths.weights it set without a checkpoint there on this node (its MARKER) → the model's how; the
+        files model.download_extra(S) names (e.g. an edit file) present where the weight files are, or fetched by the
+        start (download_hook, as ./start.sh download)."""
+        words, miss = [], ""
+        for o in self.ablit:
+            key, v = o.split("=", 1)
+            sec, k = key.split(".", 1)
+            fv = self.S[sec][k]
+            words.append(f"{key} = {fv}" + (" (--set)" if key in self.ablit_set else ""))
+            if key == "paths.weights" and key not in self.ablit_set and not os.path.isfile(os.path.join(fv, MARKER)):
+                miss = f"{fv}: no checkpoint there on {self.host} (no {MARKER}) — {self.ablit_how}"
+        hr = self.holder or 0
+        for x in ([] if miss or not DOWNLOAD_EXTRA else DOWNLOAD_EXTRA(self.S) or ()):
+            have = self.sh(hr, f"test -f {q(os.path.join(self.S['paths']['weights'], x[3]))}").returncode == 0
+            words.append(f"{x[3]} " + ("present" if have else "missing → the start fetches it" if check else
+                                       "missing → fetched now") + (f" on {self.node(hr)}" if hr else ""))
+        return miss, "on (--ablit) · " + " · ".join(words)
+
+    def ablit_ready(self):
+        """start / restart / download --ablit: stop with the model's how when its folder is missing, else say the line."""
+        if self.ablit:
+            miss, txt = self.ablit_state()
+            if miss:
+                qlog.fail("ablit", miss)
+            qlog.ok("ablit", txt)
+
     # ---- commands ------------------------------------------------------------------------------------------------
     def start(self):
         self.require()
@@ -1165,6 +1215,8 @@ class Ctl:
         self.sync()
         self.link()
         self.prepare()
+        if self.ablit:  # --ablit: the files its settings ask for (model.download_extra), fetched where missing
+            self.download_hook()
         sv = self.S["server"]
         qlog.info("start", f"link · {self.link_line()}")
         cmd = ["python3", "/work/src/server/main.py", "--model",
@@ -1481,7 +1533,7 @@ print(json.dumps({"g": sorted(gpu - ours), "p": sorted(srv - ours), "s": sorted(
 
 
 def main(argv):
-    over, rest = [], []
+    over, rest, ablit = [], [], False
     i = 0
     while i < len(argv):
         if argv[i] == "--":
@@ -1491,13 +1543,18 @@ def main(argv):
             over.append(argv[i + 1])
             i += 2
             continue
-        rest.append(argv[i])
+        if argv[i] == "--ablit":
+            ablit = True
+        else:
+            rest.append(argv[i])
         i += 1
     cmd = rest[0] if rest else "start"
     try:
-        c = Ctl(over)
+        c = Ctl(over, ablit)
     except settings.SettingsError as e:
         qlog.fail("start", str(e))
+    if cmd in ("start", "restart", "download"):
+        c.ablit_ready()
     if cmd == "start":
         c.start()
     elif cmd == "restart":
