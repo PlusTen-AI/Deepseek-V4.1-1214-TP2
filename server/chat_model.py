@@ -49,6 +49,7 @@ DSML = enc.dsml_token
 EOS = enc.eos_token
 BLOCKS = ((f"\n\n<{DSML}{enc.tool_calls_block_name}", f"</{DSML}{enc.tool_calls_block_name}>"),  # " calls"
           (f"\n\n<{DSML} tool_calls", f"</{DSML} tool_calls>"))                                  # V4's name (hn 0095)
+INVOKE = f"<{DSML}{enc.tool_call_tag_name}"  # " invoke"
 
 
 class TemplateError(ValueError):
@@ -262,6 +263,10 @@ class Parser:
         try:
             _, _, calls = enc.parse_tool_calls(0, text)
         except (ValueError, AssertionError) as e:
+            if INVOKE not in self.block:  # no call begun (cut right after the opening, length): nothing to show
+                if qlog:
+                    qlog.warn("parse", f"tool block without a call dropped: {e}")
+                return
             if qlog:
                 qlog.warn("parse", f"tool block kept as text: {e}")
             self._emit(ev, "content", start + self.block)
@@ -316,7 +321,12 @@ class Parser:
                         self.buf, self.block, self.start, self.end, self.state = b[i + len(s):], "", s, e, "block"
                     continue
                 pats = [EOS] + ([s for s, _ in BLOCKS] if self.tools is not None else [])
-                h = 0 if final else _hold(b, pats)
+                h = _hold(b, pats)
+                if final:  # the end: a block's opening cut short (its DSML tag written) is dropped, any other tail is text
+                    cut = self.tools is not None and f"<{DSML}" in b[len(b) - h:]
+                    self._emit(ev, "content", b[:len(b) - h] if cut else b)
+                    self.buf = ""
+                    return
                 self._emit(ev, "content", b[:len(b) - h])
                 self.buf = b[len(b) - h:]
                 return

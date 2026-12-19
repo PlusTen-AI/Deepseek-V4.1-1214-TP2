@@ -4,18 +4,22 @@
 //   Aio   — Linux native AIO (io_setup / io_submit), completions reaped from the user-space ring (as fio's
 //           userspace_reap) with io_getevents as the fallback; for a container whose seccomp profile refuses io_uring
 //           (Docker's default since 25.0) — no host or container setting changes.
-// One thread owns an engine. read() queues, submit() hands the queue to the kernel, reap() takes completions without
-// blocking, wait_one() blocks until at least one completes.
+// One thread owns an engine. read() queues, submit() hands the queue to the kernel (what it does not take — a partial
+// submission, EAGAIN / EBUSY — stays queued: unsent() > 0, and the next submit() or wait_one() hands it again), reap()
+// takes completions without blocking, wait_one(ns) hands the rest and blocks until at least one completes — false when
+// none did within ns (the caller fails; no endless wait).
 #pragma once
 #ifdef __linux__
 #include <linux/aio_abi.h>
 #include <linux/io_uring.h>
+#include <linux/time_types.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
@@ -38,12 +42,22 @@ class IoEngine {
   virtual ~IoEngine() = default;
   virtual bool read(int file, void* buf, unsigned len, uint64_t off, uint64_t tag) = 0;  // false: queue full
   virtual void submit() = 0;
-  virtual void wait_one() = 0;
+  virtual unsigned unsent() const = 0;  // reads queued that the kernel has not taken yet
+  virtual bool wait_one(uint64_t timeout_ns) = 0;
   virtual int reap(IoDone* out, int max) = 0;
   virtual const char* name() const = 0;
 };
 
 inline std::string sys_err(const char* what) { return std::string("engram: ") + what + ": " + strerror(errno); }
+inline uint64_t mono_ns() {
+  timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return uint64_t(t.tv_sec) * 1000000000ull + uint64_t(t.tv_nsec);
+}
+inline void pause_us(long us) {  // a submission the kernel refused for now (EAGAIN): retry shortly
+  timespec t{0, us * 1000};
+  nanosleep(&t, nullptr);
+}
 
 // ---- io_uring -------------------------------------------------------------------------------------------------------
 class Uring : public IoEngine {
@@ -54,6 +68,8 @@ class Uring : public IoEngine {
     std::memset(&p, 0, sizeof(p));
     fd_ = int(syscall(__NR_io_uring_setup, entries, &p));
     if (fd_ < 0) throw std::runtime_error(sys_err("io_uring_setup"));
+    if (!(p.features & IORING_FEAT_EXT_ARG))  // the timed wait (Linux 5.11+)
+      throw std::runtime_error("engram: io_uring without IORING_FEAT_EXT_ARG (no timed wait)");
     sq_sz_ = p.sq_off.array + p.sq_entries * sizeof(unsigned);
     cq_sz_ = p.cq_off.cqes + p.cq_entries * sizeof(io_uring_cqe);
     const bool single = p.features & IORING_FEAT_SINGLE_MMAP;
@@ -74,7 +90,7 @@ class Uring : public IoEngine {
     cq_tail_ = reinterpret_cast<unsigned*>(cq + p.cq_off.tail);
     cq_mask_ = *reinterpret_cast<unsigned*>(cq + p.cq_off.ring_mask);
     cqes_ = reinterpret_cast<io_uring_cqe*>(cq + p.cq_off.cqes);
-    local_tail_ = published_ = *sq_tail_;
+    local_tail_ = *sq_tail_;
     if (syscall(__NR_io_uring_register, fd_, IORING_REGISTER_FILES, fds.data(), unsigned(fds.size())) < 0)
       throw std::runtime_error(sys_err("io_uring register files"));
     iovec iov{buf, buf_bytes};
@@ -103,8 +119,42 @@ class Uring : public IoEngine {
     s->user_data = tag;
     return true;
   }
-  void submit() override { enter(0); }
-  void wait_one() override { enter(1); }
+  // The tail is published whole; the kernel takes up to to_submit entries from its head on and moves the head past
+  // what it took. What is left (r < n, EAGAIN, EBUSY) stays between head and tail and goes with the next enter.
+  void submit() override {
+    const unsigned n = publish();
+    if (!n) return;
+    for (;;) {
+      const long r = syscall(__NR_io_uring_enter, fd_, n, 0, 0, nullptr, 0);
+      if (r >= 0) return;
+      if (errno == EINTR) continue;
+      if (errno == EAGAIN || errno == EBUSY) return;  // left queued: the next submit() / wait_one() hands it again
+      throw std::runtime_error(sys_err("io_uring_enter"));
+    }
+  }
+  unsigned unsent() const override { return local_tail_ - __atomic_load_n(sq_head_, __ATOMIC_ACQUIRE); }
+  bool wait_one(uint64_t timeout_ns) override {
+    const uint64_t end = mono_ns() + timeout_ns;
+    for (;;) {
+      if (ready()) return true;
+      const uint64_t t = mono_ns();
+      if (t >= end) return false;
+      const uint64_t rem = end - t;
+      __kernel_timespec ts{int64_t(rem / 1000000000), int64_t(rem % 1000000000)};
+      io_uring_getevents_arg arg;
+      std::memset(&arg, 0, sizeof(arg));
+      arg.ts = reinterpret_cast<uint64_t>(&ts);
+      const unsigned n = publish();
+      const long r = syscall(__NR_io_uring_enter, fd_, n, 1, IORING_ENTER_GETEVENTS | IORING_ENTER_EXT_ARG, &arg,
+                             sizeof(arg));
+      if (r >= 0 || errno == EINTR || errno == ETIME) continue;  // the loop looks at the ring and the deadline
+      if (errno == EAGAIN || errno == EBUSY) {  // not taken now: completions first, else retry shortly
+        if (!ready()) pause_us(50);
+        continue;
+      }
+      throw std::runtime_error(sys_err("io_uring_enter"));
+    }
+  }
   int reap(IoDone* out, int max) override {
     const unsigned head = *cq_head_, tail = __atomic_load_n(cq_tail_, __ATOMIC_ACQUIRE);
     int n = 0;
@@ -118,21 +168,11 @@ class Uring : public IoEngine {
   const char* name() const override { return "io_uring"; }
 
  private:
-  void enter(unsigned wait_nr) {
-    const unsigned n = local_tail_ - published_;
-    if (n) {
-      __atomic_store_n(sq_tail_, local_tail_, __ATOMIC_RELEASE);
-      published_ = local_tail_;
-    }
-    if (!n && !wait_nr) return;
-    for (;;) {
-      const long r = syscall(__NR_io_uring_enter, fd_, n, wait_nr, wait_nr ? IORING_ENTER_GETEVENTS : 0, nullptr, 0);
-      if (r >= 0) return;
-      if (errno == EINTR) continue;
-      if (errno == EAGAIN || errno == EBUSY) return;  // completions pending: the caller reaps and comes back
-      throw std::runtime_error(sys_err("io_uring_enter"));
-    }
+  unsigned publish() {  // the entries the kernel has not taken (all published)
+    __atomic_store_n(sq_tail_, local_tail_, __ATOMIC_RELEASE);
+    return unsent();
   }
+  bool ready() const { return *cq_head_ != __atomic_load_n(cq_tail_, __ATOMIC_ACQUIRE); }
   void* map(size_t sz, uint64_t off) {
     void* p = mmap(nullptr, sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, fd_, off);
     if (p == MAP_FAILED) throw std::runtime_error(sys_err("io_uring mmap"));
@@ -145,7 +185,7 @@ class Uring : public IoEngine {
   unsigned sq_mask_ = 0, cq_mask_ = 0, sq_entries_ = 0;
   io_uring_sqe* sqes_ = nullptr;
   io_uring_cqe* cqes_ = nullptr;
-  unsigned local_tail_ = 0, published_ = 0;
+  unsigned local_tail_ = 0;
   uint8_t* base_ = nullptr;
 };
 
@@ -194,17 +234,26 @@ class Aio : public IoEngine {
     }
     q_.erase(q_.begin(), q_.begin() + long(at));
   }
-  void wait_one() override {
-    submit();
+  unsigned unsent() const override { return unsigned(q_.size()); }
+  bool wait_one(uint64_t timeout_ns) override {
+    const uint64_t end = mono_ns() + timeout_ns;
     io_event e[1];
     for (;;) {
-      const long r = syscall(__NR_io_getevents, ctx_, 1, 1, e, nullptr);
+      submit();
+      const uint64_t t = mono_ns();
+      if (t >= end) return false;
+      const uint64_t rem = end - t;
+      // the queue's rest not taken (EAGAIN) while nothing is in flight: retry it shortly instead of a wait that ends
+      // only at the deadline
+      const uint64_t slice = q_.empty() ? rem : std::min<uint64_t>(rem, 50000);
+      timespec ts{time_t(slice / 1000000000), long(slice % 1000000000)};
+      const long r = syscall(__NR_io_getevents, ctx_, 1, 1, e, &ts);
       if (r == 1) {
         stash_.push_back(e[0]);
-        return;
+        return true;
       }
-      if (r < 0 && errno == EINTR) continue;
-      if (r < 0) throw std::runtime_error(sys_err("io_getevents"));
+      if (r == 0 || errno == EINTR) continue;
+      throw std::runtime_error(sys_err("io_getevents"));
     }
   }
   int reap(IoDone* out, int max) override {

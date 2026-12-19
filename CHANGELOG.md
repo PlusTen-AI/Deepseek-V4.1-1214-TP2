@@ -2,6 +2,10 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.0.8 — 2026-12-20
+- Engram reads: a read the kernel did not take at once (a partial submission, EAGAIN / EBUSY) is handed again instead of staying stuck in the queue, and a read that never completes stops the rank after 30 s with one `[engram] fatal` line instead of an endless wait (io_uring and Linux AIO); outputs unchanged
+- tool calls: a reply cut by `max_tokens` right at the start of a tool-call block no longer shows the bare `<｜DSML｜ calls>` opening as content (streaming and not); a cut inside a call stays text as before
+
 ## 1.0.7 — 2026-12-19
 - `./start.sh --ablit`: the uncensored variant from the command line (a llama-swap entry without its own settings file) — `paths.weights` + `-ablit`, the folder the pack's `ablit/` makes (README Settings); `--set` still wins; the start stops with how to make the folder when it is missing, `./start.sh check` and the start say an `[ablit]` line; without the flag nothing changes
 
