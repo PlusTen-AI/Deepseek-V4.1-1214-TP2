@@ -452,9 +452,13 @@ class Ctl:
                 qlog.fail("download", f"{e['what']} copy to {n} failed: {(r.stderr or 'sha256 differs').strip()[-200:]}")
         qlog.ok("download", f"{e['what']} on {self.both} nodes · {f} · sha256 {oid[:12]}")
 
-    def state(self, rank, name):
-        """'' (none) | running | exited (+ code)"""
-        r = self.sh(rank, f"docker inspect -f '{{{{.State.Status}}}} {{{{.State.ExitCode}}}}' {name} 2>/dev/null")
+    def state(self, rank, name, unknown=False):
+        """'' (none) | running | exited (+ code); with unknown=True also '?' when a worker's ssh fails (rc 255) or
+        hangs (20 s) — the start wait must not take a lost ssh for a stopped rank"""
+        r = self.sh(rank, f"docker inspect -f '{{{{.State.Status}}}} {{{{.State.ExitCode}}}}' {name} 2>/dev/null",
+                    timeout=20 if unknown else None)
+        if unknown and rank != 0 and r.returncode in (124, 255):
+            return "?"
         return r.stdout.strip()
 
     def screen(self, rank, name, n=None, pat=SCREEN):
@@ -1114,10 +1118,15 @@ class Ctl:
         qlog.info("start", f"plus {settings.version()}{' · ' + c if c else ''} · rank 0 {self.host} · "
                            f"{self.workers_txt()} · image {self.tag} · loading (the first start on a machine also "
                            "compiles the engine)")
-        t0 = time.time()
+        t0, gone = time.time(), {}
         while self.health() != 200:  # any rank gone → all down
             for r in self.ranks:
-                s = self.state(r, SERVE)
+                s = self.state(r, SERVE, unknown=True)
+                if s == "?":  # ssh did not answer: unknown, look again next round (start_timeout still bounds the wait)
+                    continue
+                gone[r] = 0 if s else gone.get(r, 0) + 1
+                if not s and gone[r] < 2:  # "no container" counts only when seen twice in a row
+                    continue
                 if not s.startswith("running"):
                     if s:
                         print(self.screen(r, SERVE, 6, SCREEN + "|Error|error"))
