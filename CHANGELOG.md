@@ -2,6 +2,10 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.0.5 — 2026-12-19
+- common: Server: the start wait no longer takes one lost or hung ssh to the worker for a stopped rank (looks again; a missing container must be seen twice).
+- image `dsv41-plus:1314c9ee` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.0.4 — 2026-12-19
 - common: the Mistral 5 Nano build's common changes: tool_choice forcing for replies that open their own thinking block, idle memory reclaim and checkpoint_inside settings (off), bench_lite --std, new library shapes and kernels (unused here); output unchanged
 - image `dsv41-plus:1314c9ee` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
