@@ -79,7 +79,7 @@ original run with DeepSeek's `inference/model.py`.
   `model-00047-of-00048.safetensors` and `model-00048-of-00048.safetensors`, in a folder `dsv41-orig` beside the pack's
   folder, on both Sparks, on a local NVMe disk. The engine does not start without them.
 - `./start.sh download` fetches the pack and the two shards (sha256 checked) and copies them to the worker.
-- **Uncensored variant** (`ablit/` in the pack's repo): the drowzeys Keys refusal edit (layers 10–35 `attn.wo_b`)
+- **Uncensored variant** (`ablit/` in the pack's repo): Blackfrost's DERISKED refusal edit (layers 14–39 `attn.wo_b`)
   re-encoded into this pack — a sidecar shard and its index. `cp -al` the pack folder, copy `ablit/`'s files over
   the copy, point `paths.weights` at it. Refusals are removed: what you generate and how you use it is your own
   responsibility (see `ablit/README.md`).
