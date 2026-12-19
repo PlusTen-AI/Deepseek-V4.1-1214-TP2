@@ -503,6 +503,7 @@ struct Store::Impl {
   void loop() {
     const uint64_t spin_ns = cfg.spin_us < 0 ? ~uint64_t(0) : uint64_t(cfg.spin_us) * 1000;
     const uint64_t ka_ns = uint64_t(cfg.keepalive_ms < 0 ? 0 : cfg.keepalive_ms) * 1000000;
+    const uint64_t io_wait_ns = uint64_t(cfg.io_wait_s < 1 ? 1 : cfg.io_wait_s) * 1000000000;
     uint64_t last = now_ns();
     last_io = last;
     for (;;) {
@@ -510,6 +511,8 @@ struct Store::Impl {
       if (issue()) {
         io->submit();
         did = true;
+      } else if (io->unsent()) {
+        io->submit();  // what the kernel did not take before (a partial submission, EAGAIN)
       }
       did |= reap();
       if (did) {
@@ -530,8 +533,10 @@ struct Store::Impl {
         continue;
       }
       if (t - last < spin_ns) continue;  // spin: lowest latency for the next request or completion
-      if (n_inflight) {
-        io->wait_one();  // block until a read completes
+      if (n_inflight) {  // block until a read completes, at most io_wait_s
+        if (!io->wait_one(io_wait_ns))
+          fatal("no read completed in " + std::to_string(cfg.io_wait_s) + " s (" + io->name() + ") · reads in flight " +
+                std::to_string(n_inflight) + " · not taken by the kernel " + std::to_string(io->unsent()));
         continue;
       }
       // idle: sleep until submit() wakes us or the next keep-alive read is due

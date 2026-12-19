@@ -25,6 +25,12 @@ using namespace PLUS_NS::engram;
 using Clock = std::chrono::steady_clock;
 
 static double us_since(Clock::time_point t) { return std::chrono::duration<double, std::micro>(Clock::now() - t).count(); }
+static void wait1(IoEngine& io) {  // a read in flight that does not complete in 30 s: fail
+  if (!io.wait_one(30000000000ull)) {
+    std::fprintf(stderr, "no read completed in 30 s\n");
+    std::exit(1);
+  }
+}
 static double pct(std::vector<double>& v, double p) {
   if (v.empty()) return 0;
   std::sort(v.begin(), v.end());
@@ -135,7 +141,7 @@ int main(int argc, char** argv) {
     while (us_since(start) < secs * 1e6) {
       int k = io->reap(d, 512);
       if (!k) {
-        io->wait_one();
+        wait1(*io);
         k = io->reap(d, 512);
       }
       for (int i = 0; i < k; i++) {
@@ -153,7 +159,7 @@ int main(int argc, char** argv) {
     for (int left = qd; left > 0;) {  // drain
       int k = io->reap(d, 512);
       if (!k) {
-        io->wait_one();
+        wait1(*io);
         k = io->reap(d, 512);
       }
       left -= k;
@@ -175,7 +181,7 @@ int main(int argc, char** argv) {
         io->read(f, buf, bytes, off, 0);
         io->submit();
         int k = 0;
-        while (!(k = io->reap(d, 4))) io->wait_one();
+        while (!(k = io->reap(d, 4))) wait1(*io);
         lat.push_back(us_since(t));
       }
       std::vector<double> c = lat;

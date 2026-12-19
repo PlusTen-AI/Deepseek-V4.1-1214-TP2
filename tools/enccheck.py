@@ -16,6 +16,9 @@ gen_encoding_cases.py → <dir>/enc_cases.jsonl (6,759 encode cases, 738 of them
            encode_chat give the same prompt and ids
   parse    chat_model.Parser fed the completion's ids one at a time (tools offered) = parse_message_from_completion_text
            (content, reasoning, tool calls); for a raising case only what the parser does is counted (no error to match)
+  cut      replies cut at max_tokens (no case file needed), fed one id at a time and all at once: a call block cut right
+           after (or inside) its opening, no call begun, is dropped — not shown as content; a whole call stays a call, a
+           call cut inside its parameters stays text (as before), a plain answer's trailing text stays
 """
 import json
 import os
@@ -97,6 +100,7 @@ def main():
                                                     for t in ev["calls"]])
             if got != want:
                 miss("parse", c["name"], f"got {str(got)[:120]} / want {str(want)[:120]}")
+    cut_cases(M, chat, n, miss)
     print("[enccheck] " + " · ".join(f"{k} {n[k]:,} ({bad[k]} differ)" for k in n))
     if note:
         print("[enccheck] api, apart by design: " + " · ".join(f"{k} {v}" for k, v in note.items()))
@@ -125,6 +129,36 @@ def feed(M, chat, text, thinking):
         elif kind == "tool":
             out["calls"].append(v)
     return out
+
+
+def cut_cases(M, chat, n, miss):
+    """replies cut at max_tokens (the Parser's final feed): (name, text, content wanted, calls wanted as names)"""
+    D = M.DSML
+    call = (f'<{D} invoke name="any">\n<{D} parameter name="q" string="true">x</{D} parameter>\n</{D} invoke>')
+    cases = [
+        ("opening only", f"Sure.\n\n<{D} calls>\n", "Sure.", []),
+        ("opening cut", f"Sure.\n\n<{D}", "Sure.", []),
+        ("opening, invoke tag cut", f"Sure.\n\n<{D} calls>\n<{D} inv", "Sure.", []),
+        ("V4 name, opening only", f"Sure.\n\n<{D} tool_calls>\n", "Sure.", []),
+        ("whole call", f"Sure.\n\n<{D} calls>\n{call}\n</{D} calls>", "Sure.", ["any"]),
+        ("call cut in its parameter (kept as text)", f"Sure.\n\n<{D} calls>\n{call[:call.index('x<')]}",
+         f"Sure.\n\n<{D} calls>\n{call[:call.index('x<')]}", []),
+        ("plain text, trailing newlines", "Sure.\n\n", "Sure.\n\n", []),
+        ("plain text, a lone <", "a\n\n<", "a\n\n<", []),
+    ]
+    for name, text, content, calls in cases:
+        ids = chat.tok.encode(text, add_special_tokens=False).ids
+        for how in ("one at a time", "all at once"):
+            n["cut"] += 1
+            p = M.Parser(chat, False, tools=TOOL)
+            ev = []
+            for part in ([[t] for t in ids] if how == "one at a time" else [ids]):
+                ev += p.feed(part)
+            ev += p.feed([], final=True)
+            got_c = "".join(v for k, v in ev if k == "content")
+            got_t = [v["function"]["name"] for k, v in ev if k == "tool"]
+            if (got_c, got_t) != (content, calls):
+                miss("cut", f"{name} ({how})", f"got {(got_c, got_t)!r} / want {(content, calls)!r}")
 
 
 def api_case(c, M, chat, n, miss, note):

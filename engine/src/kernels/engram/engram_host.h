@@ -105,6 +105,9 @@ struct StoreConfig {
   int read_batch = 1;               // round the reads outstanding up to a multiple of this with discarded reads (an
                                     // SSD that coalesces completion interrupts — Pico: PM9C1a 8); 1: off
   int cpu = -1;                     // pin the worker (an otherwise idle core, not the comm proxy's); −1: not pinned
+  int io_wait_s = 30;               // reads in flight and none completes for this long (the worker's blocking wait):
+                                    // one [engram] fatal line and the rank stops (no endless wait); a healthy NVMe read
+                                    // takes < 1 ms
 };
 
 // One layer's rows for positions [0, n) of a hash_rows output: the store writes this rank's cells to `out` (its
