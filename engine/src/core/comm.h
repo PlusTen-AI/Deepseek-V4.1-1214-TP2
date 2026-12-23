@@ -39,9 +39,11 @@
 // P710 sp_xchg — exchange_rows: all_gather_rows' pieces over rows [M] cut in world parts of ⌈M / world⌉ rows (the
 // rows a rank owns under sequence parallel: Lanes::part) — a rank receives the other ranks' pieces of its own part's
 // rows only: those rows end as the all-gather leaves them, its other rows are not written. World > 2: the ring's
-// reduce-scatter post, placed (kernels/comm/ring.h: a third of the gather's bytes on a link); world 2, or pieces the
-// ring's gather would not take as they are: the all-gather itself (every row — a superset). No patch is read here:
-// a caller picks the call (core/program PColl::xchg).
+// reduce-scatter post, placed (kernels/comm/ring.h: a third of the gather's bytes on a link); world 2 over RDMA (P076 or
+// P716): the pair's exchange (kernels/comm/rdma_ar.h RdmaAR::exchange_rows — half the gather's bytes on the link; this
+// rank's own slot written in every row, the peer's in its own part's rows, +1 row on rank 1 when M is odd); NCCL, or
+// pieces the ring's gather would not take as they are: the all-gather itself (every row — a superset). No patch is
+// read here: a caller picks the call (core/program PColl::xchg; an engine that names no patch there calls none).
 //
 // P714 comm2 — two channels (Comm(…, channels 2), world > 2; the model's patch picks it): a second ring (its own
 // region, QPs, sequence numbers, proxy core and comm stream; staging min(8 MiB, the first's), XX_RING2_STAGING_MB) carries

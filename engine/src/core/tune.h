@@ -11,12 +11,17 @@
 //   kGemmPf  3  format GEMM prefill kind: tile config (gemm_impl.cuh pf_cfg's numbers) · key per weight (n, k, epi)
 //   kGemmE8  4  e8b one ungrouped weight on a quantized activation (gemm_e8.cuh forward): the kernel — 10 dec, 21 / 22 /
 //               23 mid at 32 / 64 / 128 token rows, 30 + c seq config c, 40 tile, 50 pf · key n, k, epi (bf16 / fp32)
+//   kLinMid  5  linear NVFP4 W4A16 split 1 at ≤ 256 rows (linear.cu forward_nv): 0 = not P2924 (the decode kernel ≤ 64
+//               rows, P004 / the base above), 1 = the same with the decode kernel's half-size chunks (8 → 4 k32 blocks a
+//               stage in 32 KB), 10 · m + q = P2924's launch shape of ⌈M / 64⌉ · m row groups (m 1 · 2 · 4) and q CTAs
+//               an SM (1 · 2) — absent at that M: the rule · key fmt 2 (form 0) or 5 (forms 1 / 2: their kNvMu
+//               kernels), n, k, epi 0 bf16 · 1 fp32 out
 // No row matches a shape the model does not declare; rows are found by a scan at the call (graphs keep the result).
 #pragma once
 
 namespace PLUS_NS::tune {
 
-enum Fam : int { kLinDec = 0, kLinPf = 1, kGemmDec = 2, kGemmPf = 3, kGemmE8 = 4 };
+enum Fam : int { kLinDec = 0, kLinPf = 1, kGemmDec = 2, kGemmPf = 3, kGemmE8 = 4, kLinMid = 5 };
 struct Row {
   int fam, fmt, n, k, epi, lo, hi, pick;  // rows lo … hi
 };
@@ -33,7 +38,7 @@ inline constexpr Row kRows[] = {
 #undef PLUS_TUNE_CALL
 #undef PLUS_TUNE_GEMM
 
-inline int g_force[5] = {-1, -1, -1, -1, -1};  // tools/tune.py: ≥ 0 that pick for every call of the family, −2 the rule
+inline int g_force[6] = {-1, -1, -1, -1, -1, -1};  // tools/tune.py: ≥ 0 that pick for every call of the family, −2 the rule
 
 // the pick for a call, −1 = the rule's; on = the caller's P900 switch
 inline int pick(int fam, int fmt, int n, int k, int epi, int M, bool on) {

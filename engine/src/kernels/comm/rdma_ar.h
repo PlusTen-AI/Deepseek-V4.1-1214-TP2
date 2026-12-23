@@ -107,6 +107,10 @@ class RdmaAR final : public Transport {  // "pair": world 2 (core/transport.h)
   // bg (P261: gathers under compute): the one-kernel fused path only up to 1 MiB, as the all-reduce — above it the
   // large path, so no CTAs sit on SMs (spinning, at the comm stream's priority) while the NIC moves the data
   void all_gather(const AgPiece* p, int np, int M, cudaStream_t s, bool bg = false) override;
+  // P710 row exchange at world 2 (core/transport.h): half the gather's bytes on the link — each rank receives the
+  // peer's pieces of its own part's rows [r·h, (r+1)·h) ∩ [0, M), h = ⌈M / 2⌉ (rank 1 also row h − 1 when M is odd:
+  // both send h rows); this rank's own slot is written in every row (its own pieces, as the gather leaves them)
+  void exchange_rows(const AgPiece* p, int np, int M, cudaStream_t s, bool bg = false) override;
   // P707 (above). zc_alloc: both ranks, the same sizes in the same order (nullptr on both if either fails); freed and
   // deregistered by the destructor. put_ok: every range inside one region (src and dst) and the stream-memop path
   // usable (P131's: no stream ever captured). put: both ranks, the same piece sizes, in call order like the others.

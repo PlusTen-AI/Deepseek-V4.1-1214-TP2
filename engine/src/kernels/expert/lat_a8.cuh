@@ -38,6 +38,11 @@
 // pipeline of 2 k32 steps, 2 CTAs an SM) on both GEMMs and this file's layouts, the outputs staged in shared memory and
 // stored in 16-B pieces; the base's plan (+ the tile list), y and k_combine — every MMA chain, h quantization and
 // combine the base's: same bits.
+// Prefill down + combine (pf::run_dn — a model patch picks it; MODEL: Mistral 5 Nano P2981): ERNIE P2704's form — the
+// down tile's y applied to the row chains in its epilogue (moe_common chain16: a warp's 16 staged pairs, lock-free
+// ordered chains a (row, 64-column segment), running sums in L2 with evict_last, a pair whose turn has not come parked
+// in the base's y buffer) instead of y written whole and k_combine reading it back — the same MMA chains (tile_mma),
+// every row's sum k_combine's fma chain over the slots in slot order from 0, rounded once: same bits.
 #pragma once
 #include <algorithm>
 #include <cstdint>
@@ -45,6 +50,7 @@
 
 #include "core/common.h"
 #include "kernels/gemm/gemm_prim.cuh"
+#include "kernels/moe_common/chain.cuh"
 #include "kernels/moe_common/plan.cuh"
 
 namespace PLUS_NS::expert::lata8 {
@@ -831,6 +837,140 @@ __global__ void __launch_bounds__(256, 2) k_down(const uint2* __restrict__ W, co
   }
 }
 
+// ---- down + combine (run_dn: see the head comment) ----------------------------------------------------------------------
+template <class S>
+struct DnScratch {  // device: pair → row·K + slot (pfl [P]), the rows' running sums (run [rows][L] fp32), the chain
+                    // states (cst [rows][L/64]: 0 between calls — each chain's last application resets its word; the
+                    // owner zeroes them once after allocating: cst_bytes from cst)
+  int* pfl;
+  float* run;
+  uint32_t* cst;
+  static size_t pfl_bytes(int r) { return (size_t(r) * S::K * 4 + 255) / 256 * 256; }
+  static size_t run_bytes(int r) { return (size_t(r) * S::L * 4 + 255) / 256 * 256; }
+  static size_t cst_bytes(int r) { return (size_t(r) * (S::L / 64) * 4 + 255) / 256 * 256; }
+  static size_t bytes(int r) { return pfl_bytes(r) + run_bytes(r) + cst_bytes(r); }
+  void carve(void* base, int rows) {
+    auto* p = static_cast<uint8_t*>(base);
+    pfl = reinterpret_cast<int*>(p);
+    run = reinterpret_cast<float*>(p + pfl_bytes(rows));
+    cst = reinterpret_cast<uint32_t*>(p + pfl_bytes(rows) + run_bytes(rows));
+  }
+};
+// the base plan's records + the tile list + pair → row·K + slot
+template <class S>
+struct PlanOutD {
+  int *cnt, *off, *act, *nact, *prow, *pidx, *pfl;
+  int2* tiles;
+  int* ntiles;
+  __device__ void expert(int e, int c, int o, int nt, int on, int a) const {
+    cnt[e] = c, off[e] = o;
+    if (c > 0) act[a] = e;
+    for (int j = 0; j < nt; j++) tiles[on + j] = make_int2(e, j * kNP);
+  }
+  __device__ void total(int, int nt, int used) const { *nact = used, *ntiles = nt; }
+  __device__ void pair(int p, int i) const { prow[p] = i / S::K, pidx[i] = p, pfl[p] = i; }
+};
+template <class S>
+void plan_d(const lata8::Scratch<S>& sc, const Scratch<S>& ps, const DnScratch<S>& ds, const int* ids, int M,
+            cudaStream_t s) {
+  const int P = M * S::K;
+  const PlanOutD<S> o{sc.cnt, sc.off, sc.act, sc.nact, sc.prow, sc.pidx, ds.pfl, ps.tiles, ps.ntiles};
+  if (P <= lata8::Scratch<S>::kPC1) {
+    moe_common::plan_count<S::E, 1, false><<<1, 256, 0, s>>>(ids, P, sc.hist);
+    moe_common::plan_place<S::E, kNP, 1, false><<<1, S::E, 0, s>>>(ids, P, sc.hist, o);
+  } else {
+    constexpr int PC = lata8::Scratch<S>::kPC;
+    moe_common::plan_count<S::E, PC, false><<<PC, 256, 0, s>>>(ids, P, sc.hist);
+    moe_common::plan_place<S::E, kNP, PC, false><<<PC, S::E, 0, s>>>(ids, P, sc.hist, o);
+  }
+}
+__device__ __forceinline__ void put4(float* o, float4 a) { *reinterpret_cast<float4*>(o) = a; }
+__device__ __forceinline__ void put4(bf16* o, float4 a) {
+  *reinterpret_cast<uint2*>(o) = make_uint2(gk::pack_bf16x2(a.x, a.y), gk::pack_bf16x2(a.z, a.w));
+}
+// chain16's policy (ERNIE P2704's): park fp32 = the base's y buffer, a row's slots = its routing slots (pidx → pair,
+// w), out = the fp32 sum (bf16: rounded once, as put_out), no fence beyond the warp barriers
+template <class S, class OutT>
+struct DnChain {
+  float* park;
+  const int* pidx;
+  const float* wts;
+  OutT* out;
+  int ld;
+  __device__ __forceinline__ void park_put(int p, int c, float4 v) const {
+    moe_common::stcg4(park + size_t(p) * S::L + c, v);
+  }
+  __device__ __forceinline__ float4 park_get(int p, int c) const { return moe_common::ldcg4(park + size_t(p) * S::L + c); }
+  __device__ __forceinline__ void next(int row, int k, int& p, float& w) const {
+    p = pidx[row * S::K + k], w = wts[row * S::K + k];
+  }
+  __device__ __forceinline__ void put(int row, int c, float4 y) const { put4(out + size_t(row) * ld + c, y); }
+};
+// down + combine: grid tiles × L/256 latent blocks (1-D), 256 threads, 2 CTAs an SM; CTA t → pass t / (tiles·BPP),
+// inside it tile-major (the plan's tile order), BPP blocks of a tile adjacent (BPP = L/256: one pass, k_down's order).
+// The tile as k_down (tile_mma), then a warp's 16 pairs × 64 rows staged at a time and applied to their rows' chains.
+template <class S, int BPP, class OutT, bool CS>
+__global__ void __launch_bounds__(256, 2) k_down_cb(const uint2* __restrict__ W, const uint8_t* __restrict__ WS,
+                                                    const uint8_t* __restrict__ hq, const uint8_t* __restrict__ hs,
+                                                    const int* __restrict__ cnt, const int* __restrict__ off,
+                                                    const int2* __restrict__ tiles, const int* __restrict__ ntiles,
+                                                    const int* __restrict__ pfl, const int* __restrict__ pidx,
+                                                    const float* __restrict__ wts, float* run, float* park,
+                                                    uint32_t* cst, OutT* out, int ld) {
+  static_assert(S::L % 256 == 0 && (S::L / 256) % BPP == 0, "256-row blocks, whole passes");
+  constexpr int NBY = S::L / 256, NSEG = S::L / 64;
+  const int ntl = *ntiles, t = blockIdx.x;
+  if (t >= ntl * NBY) return;
+  extern __shared__ __align__(16) uint8_t smem[];
+  const int per = ntl * BPP, pass = t / per, rr = t - pass * per;
+  const int2 tile = tiles[rr / BPP];
+  const int e = tile.x, q0 = tile.y, by = pass * BPP + rr % BPP;
+  const int p0 = off[e], nq = min(kNP, cnt[e] - q0);
+  const uint8_t* wbase = reinterpret_cast<const uint8_t*>(W + size_t(e) * S::kDnWords + size_t(16 * by) * S::kDnKB * 32);
+  const uint8_t* wsbase = CS ? WS + size_t(e) * S::kDnCs + size_t(16 * by) * S::kDnCT
+                             : WS + size_t(e) * S::kDnScales + size_t(16 * by) * S::kDnKB * 16;
+  const size_t pb = size_t(p0 + q0);
+  auto xrow = [&](int q) {
+    return XRow{hq + (pb + q) * S::I, hs + (pb + q) * S::kIs};
+  };
+  float acc[4][4][4];
+  tile_mma<S::kDnKB, S::kIs, S::kDnCT, CS>(smem, wbase, wsbase, xrow, nq, acc);
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tq = lane & 3;
+  const int rq = warp >> 1, ph = warp & 1;
+  float* ysw = reinterpret_cast<float*>(smem) + warp * 16 * kYS;
+  const int col = 256 * by + 64 * rq;
+  const uint64_t pl = moe_common::pol_last();
+#pragma unroll 1
+  for (int hh = 0; hh < 2; hh++) {
+    if (32 * ph + 16 * hh >= nq) break;  // warp-uniform
+    __syncwarp();
+#pragma unroll
+    for (int n2 = 0; n2 < 2; n2++)
+#pragma unroll
+      for (int mt = 0; mt < 4; mt++)
+#pragma unroll
+        for (int i = 0; i < 4; i++)  // (static acc indices: a dynamic one would put acc in local memory)
+          ysw[(8 * n2 + 2 * tq + (i & 1)) * kYS + 16 * mt + g + (i < 2 ? 0 : 8)] = hh ? acc[mt][2 + n2][i] : acc[mt][n2][i];
+    __syncwarp();
+    // lane j < 16: pair j's chain (row, slot, weight, state)
+    const int qj = 32 * ph + 16 * hh + lane;
+    const bool valid = lane < 16 && qj < nq;
+    int pj = 0, rowj = 0, kj = 0;
+    float wj = 0.f;
+    uint32_t* spj = cst;
+    uint32_t sj = 0;
+    if (valid) {
+      pj = int(pb) + qj;
+      const int fl = pfl[pj];
+      rowj = fl / S::K, kj = fl - rowj * S::K, wj = wts[fl];
+      spj = cst + size_t(rowj) * NSEG + 4 * by + rq;
+      sj = moe_common::ld_acquire(spj);
+    }
+    moe_common::chain16<S::K, S::L, kYS, false>(DnChain<S, OutT>{park, pidx, wts, out, ld}, ysw, col, lane, valid, pj,
+                                                rowj, kj, wj, spj, sj, run, pl);
+  }
+}
+
 template <class S, class Act, bool CS>
 void up(const Experts<S>& E, const lata8::Scratch<S>& sc, const Scratch<S>& ps, const uint8_t* zq, const uint8_t* zs,
         int bound, cudaStream_t s) {
@@ -868,6 +1008,34 @@ void run(const Experts<S>& E, const lata8::Scratch<S>& sc, const Scratch<S>& ps,
   if (E.dnc) down<S, true>(E, sc, ps, bound, s);
   else down<S, false>(E, sc, ps, bound, s);
   k_combine<S, OutT><<<M, 256, 0, s>>>(sc.y, sc.pidx, w, out, ld);
+}
+template <class S, int BPP, class OutT, bool CS>
+void down_cb(const Experts<S>& E, const lata8::Scratch<S>& sc, const Scratch<S>& ps, const DnScratch<S>& ds,
+             const float* w, int bound, OutT* out, int ld, cudaStream_t s) {
+  constexpr int sm = smem_bytes<S::kIs, CS>();
+  static_assert(sm <= kSmemBlock, "GB10 shared memory");
+  static bool attr = [] {
+    cudaFuncSetAttribute(k_down_cb<S, BPP, OutT, CS>, cudaFuncAttributeMaxDynamicSharedMemorySize, sm);
+    return true;
+  }();
+  (void)attr;
+  k_down_cb<S, BPP, OutT, CS><<<bound * (S::L / 256), 256, sm, s>>>(E.dn, CS ? E.dnc : E.dns, sc.hq, sc.hs, sc.cnt,
+                                                                    sc.off, ps.tiles, ps.ntiles, ds.pfl, sc.pidx, w,
+                                                                    ds.run, sc.y, ds.cst, out, ld);
+}
+// run's contract (the same outputs, bit for bit) with the combine in the down tiles: plan + tiles + pair slots, up, down
+// + combine (BPP latent blocks a pass; L/256: one pass). sc.y is the park buffer (not y after the call).
+template <class S, class Act, class OutT, int BPP = S::L / 256>
+void run_dn(const Experts<S>& E, const lata8::Scratch<S>& sc, const Scratch<S>& ps, const DnScratch<S>& ds,
+            const uint8_t* zq, const uint8_t* zs, const int* ids, const float* w, int M, OutT* out, int ld,
+            cudaStream_t s) {
+  if (M <= 0) return;
+  plan_d<S>(sc, ps, ds, ids, M, s);
+  const int bound = int(Scratch<S>::bound(M));
+  if (E.upc) up<S, Act, true>(E, sc, ps, zq, zs, bound, s);
+  else up<S, Act, false>(E, sc, ps, zq, zs, bound, s);
+  if (E.dnc) down_cb<S, BPP, OutT, true>(E, sc, ps, ds, w, bound, out, ld, s);
+  else down_cb<S, BPP, OutT, false>(E, sc, ps, ds, w, bound, out, ld, s);
 }
 }  // namespace pf
 

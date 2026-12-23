@@ -506,6 +506,63 @@ struct Grp {
   }
 };
 
+// ---- K 5 expert groups (Grp<10, CB>, Tile<10, CB>; MODEL: Mistral 5 Flash's experts) — a new path: Grp / Tile at
+// K2 4 … 8 above are untouched. A K 5 tile is 8K = 40 words, more than one a lane. A group = KT 2 k tiles × 2 tiles
+// (tile c = 2 kk + m), 160 words: words 0 … 31 of tile c at 4 i + c (as K2 5 … 8: lane L's 16-byte load = word L of the
+// group's 4 tiles), words 32 … 39 of tile c at 128 + 8 c + (i − 32) (lane L's 4-byte load = word 32 + L % 8 of tile
+// L / 8) — a warp's request: 512 B + 128 B, contiguous. dec: lane_frag<5> (the dense library's K 5: lane_words<5> 3)
+// on the lane's three ring words from lane_start<5>, word i < 32 shuffled from lane i, word 32 + j from lane 8 c + j.
+// The values are the stored tile's words (the same W' as exl3_ref wprime). Loads: GrpWords<K2>::T (uint4 at K2 4 … 8).
+struct GrpW10 {  // a lane's words of one K 5 group
+  uint4 m;     // words L of tiles 0 … 3
+  uint32_t t;  // word 32 + L % 8 of tile L / 8
+};
+template <int K2>
+struct GrpWords {
+  using T = uint4;
+};
+template <>
+struct GrpWords<10> {
+  using T = GrpW10;
+};
+template <int CB>
+struct Tile<10, CB> {  // K 5: 40 words (a group's lanes hold them as above: Grp<10>)
+  static constexpr int kW = 40;
+};
+static_assert(lane_words<5>() == 3, "K 5 windows in three words");
+template <int CB>
+struct Grp<10, CB> {
+  using TL = Tile<10, CB>;
+  static constexpr int KT = 2;                   // k tiles a group
+  static constexpr int kGW = KT * 2 * TL::kW;    // 160 words
+  __host__ __device__ static constexpr int pos(int kk, int m, int i) {
+    return i < 32 ? 4 * i + 2 * kk + m : 128 + 8 * (2 * kk + m) + (i - 32);
+  }
+  __device__ static __forceinline__ GrpW10 load(const uint32_t* g, int lane) {
+    GrpW10 v;
+    v.m = ldw4(g + 4 * lane);
+    v.t = ldw(g + 128 + lane);
+    return v;
+  }
+  // tile (kk, m) of the group whose words this lane loaded as v (kk, m constant after unrolling)
+  __device__ static __forceinline__ void dec(const GrpW10& v, int kk, int m, int lane, uint32_t (&b0)[2],
+                                             uint32_t (&b1)[2]) {
+    const int c = 2 * kk + m;
+    const uint32_t mw = c == 0 ? v.m.x : c == 1 ? v.m.y : c == 2 ? v.m.z : v.m.w;
+    int wd, off;
+    lane_start<5>(lane, wd, off);
+    uint32_t w[3];
+#pragma unroll
+    for (int q = 0; q < 3; ++q) {
+      const int wi = wd + q < 40 ? wd + q : wd + q - 40;
+      const uint32_t lo = __shfl_sync(0xffffffffu, mw, wi & 31);
+      const uint32_t hi = __shfl_sync(0xffffffffu, v.t, 8 * c + (wi & 7));
+      w[q] = wi < 32 ? lo : hi;
+    }
+    lane_frag<5, CB>(w, lane, b0, b1);
+  }
+};
+
 // ---- 8-bit forms: prompt chunks under a model's prefill_8bit setting (lossy, off unless a model turns it on) --------
 // Not bit-equal to the A16 kernels (a setting, not a patch). Two forms, the same kernels (template on the policy Q8I /
 // Q8F below — layouts, k order, fragment orders, per-block sums are shared; GB10 runs s8 and e4m3 m16n8k32 at the same

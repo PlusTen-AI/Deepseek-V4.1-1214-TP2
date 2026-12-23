@@ -1,18 +1,33 @@
 #!/usr/bin/env python3
 """test_delta.py — the delta-rule library (engine/src/kernels/delta: decode / verify / commit, product-form prefill)
 against a reference. This engine's own test binding of its delta-rule family (gdn: Qwen, kda: GLM, gdp: Mistral 5
-Nano — the one this engine has):
+Nano / Flash — the one this engine has):
   gdn, kda  built twice: from this tree, and with the family's kernel files from another revision (--old: a folder laid
             out like engine/src that holds that revision's kernels/<family>/ files, first on the include path). Random
             weights and inputs (no checkpoint); every output of plain, verify, commit and verify-with-pending (core, o,
             S, conv state, records) compared bitwise; then µs of the verify step with pending rows (1 + DRAFTS rows, c=1
             and c=4) and of the commit, old vs new.
-  gdp       built once (no --old): a torch fp32 form of the fork's GDP (token recurrence, same inputs and weights) for
-            prefill and verify rows; bitwise: prefill == dec kind, a prefill split anywhere == one call, a restored
+  gdp       built once (with --pfc also --old: see below): a torch fp32 form of the fork's GDP (token recurrence, same
+            inputs and weights) for prefill and verify rows; bitwise: prefill == dec kind, a prefill split anywhere == one call, a restored
             state blob in another slot continues bit for bit, verify == plain, verify + commit(n) == plain on n rows,
             a pending-verify chain + flush == plain, c=1 rows == the same rows at c=4 (the prefill as the patch
-            defaults set it); then P2960 gdp_pf_wide on vs off (delta_pfw vs delta_pf) bitwise on prefill rows (B 3
-            300 | 37 | 5, B 4 1 | 2 | 9 | 16, B 1 8192) and µs of one call, the lane shape (2048 rows) and 8192 rows.
+            defaults set it); then P2960 gdp_pf_wide (and P2962 gdp_pf_two where the model has it: delta_pfw at NC 2)
+            on vs off (delta_pfw vs delta_pf) bitwise on prefill rows (B 3 300 | 37 | 5, B 4 1 | 2 | 9 | 16, B 1 8192)
+            and µs of one call, the lane shape (2048 rows) and 8192 rows. --pf-only PATCH: only that patch's bitwise
+            cases and its µs at 8192 rows (the delta_pf arm untimed — its recorded value is the base).
+            The shape comes from the binding's shape() when it has one (Mistral 5 Flash: 20 heads, two projection
+            buffers as one test row, the log-decay bound −20 — then also the bound itself: verify records' e^g of
+            heads driven far below the bound == expf(−20), the others == the unbounded value); else Nano's constants.
+            --pf-var: P2964 gdp_pf_cv2 (delta_pfw's conv pairs) on the wide prefill: bits vs delta_pf, µs base / variant.
+            P2966 gdp_pf_chunk (where the model has it; the checks above run with it off): delta_pfc.cuh against
+            frost_core — cuDNN Frost's chunked prefill (the official Blackwell server path) in torch with its rounding
+            points —, judged by the official form's own distance from the fp32 recurrence (mean ≤ ¼, max ≤ ½ of it),
+            bitwise batch invariance / splits on the 64-token grid / restore, an off-grid split vs frost_core split the
+            same way, µs at 8192 rows. --pfc: only those; with --old (an engine/src-like folder holding the reference
+            revision's kernels/delta/ and kernels/gdp/gdp.cu) every output of B 3 / B 4 / B 1 8192 rows / the grid splits
+            bitwise the reference build's (a speed change of delta_pfc.cuh keeps the bits).
+            --stamp: the -DPLUS_DELTA_STAMP build (delta_stamp.cuh, test only): stage clocks of delta_pfw at 8192 rows
+            (recurrence and producers; normal, recurrence alone, producers alone), its bits, its µs.
 
   python3 engine/tests/test_delta.py --old /work/old-src     (inside the dev container, one GPU)
   python3 engine/tests/test_delta.py --build-only [--old …]  (compile the modules, run nothing)
@@ -39,8 +54,9 @@ FAM = {  # family → (kernel file, binding sources besides it); MODEL: a new us
 NO_OLD = {"gdp"}  # families checked against a torch form instead of an older build
 
 
-def build(fam, tag, inc):
-    """The family's binding + kernel file under include roots `inc` (first wins), module <short>_delta_<tag>."""
+def build(fam, tag, inc, defs=()):
+    """The family's binding + kernel file under include roots `inc` (first wins), module <short>_delta_<tag>
+    (`defs`: extra -D flags, e.g. the stamp build)."""
     kfile, extra = FAM[fam]
     src = [os.path.join(ROOT, "tests", "bind", f"{fam}.cpp"), os.path.join(inc[0], kfile)] + \
         [os.path.join(ROOT, s) for s in extra]
@@ -56,7 +72,7 @@ def build(fam, tag, inc):
         with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
             m = cpp_extension.load(name=name, sources=src, extra_include_paths=inc, build_directory=bdir,
                                    extra_cflags=["-O3", "-std=c++17", "-fvisibility=hidden"] + ext.NAMES,
-                                   extra_cuda_cflags=ext.FLAGS + ["-Xcompiler", "-fvisibility=hidden"],
+                                   extra_cuda_cflags=ext.FLAGS + list(defs) + ["-Xcompiler", "-fvisibility=hidden"],
                                    with_cuda=True, verbose=True)
     finally:
         with open(log, "w") as f:
@@ -211,23 +227,139 @@ def kda(mods, gen, ck, drafts):
               "(graph, one layer)")
 
 
-# ---- gdp (Mistral 5 Nano: 12 heads 1:1 a rank, 3 updates a token, v 64; the merged projection row y [M, 9264]) -------
+# ---- gdp (Mistral 5 Nano: 12 heads 1:1 a rank, 3 updates a token, v 64; the merged projection row y [M, 9264];
+# Flash: the binding's shape()) ---------------------------------------------------------------------------------------
 GH, GU, GDK, GDV = 12, 3, 128, 64
 GQ, GK = GH * GDK, GH * GU * GDK
 GQKV, GZ0, GD0, GB0, GN = 8448, 8448, 9216, 9228, 9264
 GSB = GH * GDV * GDK * 4  # S bytes of a state blob (then conv [3][8448] bf16)
+GLB, GRR, GRB = None, 16, 0  # log-decay lower bound (None: none), record rows, record row bytes (0: not read)
 
 
-def gdp(mods, gen, ck, drafts):
+LOG2E = 1.4426950408889634
+
+
+def frost_scan(x):
+    """cuDNN Frost's chunk scan of [..., 64] fp32 values: two warp halves, Hillis–Steele shuffles (each step adds the
+    value `off` lanes down, read before the step), then the first half's total added to the second half"""
+    h = x.reshape(*x.shape[:-1], 2, 32)
+    for off in (1, 2, 4, 8, 16):
+        h = torch.cat([h[..., :off], h[..., off:] + h[..., :-off]], -1)
+    lo, hi = h[..., 0, :], h[..., 1, :]
+    return torch.cat([lo, hi + lo[..., 31:32]], -1)
+
+
+def frost_inv(M):
+    """(I + strict_lower(M))⁻¹ of M [H, 64, 64] bf16 in Frost's blockwise form (common/blockwise_inverse.py): the 8 × 8
+    diagonal blocks by Gauss–Jordan rows in fp32 (each update a product then a sum, two roundings) → bf16, then
+    8 → 16 → 32 → 64: C ← bf16(bf16(−(D⁻¹·C))·A⁻¹), C the raw M block; fp32 sums of bf16 operands"""
+    Mf = M.float()
+    X = torch.zeros_like(Mf)
+    ar = torch.arange(8, device=M.device)
+    for d in range(0, 64, 8):
+        Rw = Mf[:, d:d + 8, d:d + 8].clone()
+        Rw[:, ar, ar] = 1.0
+        for s in range(7):
+            sc = -Rw[:, :, s].clone()
+            src = Rw[:, s, :s].clone()
+            act = (ar > s)[None, :, None]
+            Rw[:, :, :s] = torch.where(act, Rw[:, :, :s] + sc[:, :, None] * src[:, None, :], Rw[:, :, :s])
+            Rw[:, :, s] = torch.where(act[:, :, 0], sc, Rw[:, :, s])
+        X[:, d:d + 8, d:d + 8] = Rw.bfloat16().float()
+    for n in (8, 16, 32):
+        for d in range(0, 64, 2 * n):
+            Di, Ai, C = X[:, d + n:d + 2 * n, d + n:d + 2 * n], X[:, d:d + n, d:d + n], Mf[:, d + n:d + 2 * n, d:d + n]
+            Tm = (-(Di @ C)).bfloat16().float()
+            X[:, d + n:d + 2 * n, d:d + n] = (Tm @ Ai).bfloat16().float()
+    return X.bfloat16()
+
+
+def frost_core(qn, kn, v, beta, g, S, pos0, scale=128 ** -0.5):
+    """One sequence's GDP prefill core in cuDNN Frost's chunked form (the official Blackwell server path: the fork's
+    F/gdp.py prefills_in_cudnn → gdp_engine.py's num_householder expansion of kernel/gdn_prefill_f16.py), with its
+    rounding points: qn [T,H,128] / kn [T,H,U,128] the l2-normed q / k in fp32 (bf16 here: Frost's l2norm output),
+    v [T,H,U,DV] the bf16 conv values, beta [T,H,U] fp32, g [T,H] the log decay (natural log), S [H,DV,128] fp32, pos0
+    the absolute position of row 0 (the chunk grid: 64 expanded positions p = 3t + u, blocks of 64 tokens, from the
+    sequence's position 0; positions outside the call neutral). Returns o [T,H,DV] bf16, S."""
+    T, H, U, DK = kn.shape
+    dev_, b16 = kn.device, torch.bfloat16
+    qb, kb, vb = qn.bfloat16().float(), kn.bfloat16().float(), v.float()
+    g2 = g.float() * LOG2E
+    P0, P1 = 3 * pos0, 3 * (pos0 + T)
+    S = S.clone().float()
+    o = torch.zeros(T, H, v.shape[-1], device=dev_)
+    low = torch.tril(torch.ones(64, 64, dtype=torch.bool, device=dev_))
+    ar = torch.arange(64, device=dev_)
+    blk_cur, Oacc, Qb, ct = None, None, None, None
+
+    def store(blk):
+        tok = 64 * blk + ar
+        ok = (tok >= pos0) & (tok < pos0 + T)
+        o[(tok - pos0)[ok]] = Oacc[:, ok].permute(1, 0, 2)
+
+    for cg in range(P0 // 64, (P1 - 1) // 64 + 1):
+        blk, cb = cg // 3, cg % 3
+        p = 64 * cg + ar
+        t, u = p // 3, p % 3
+        ok = (t >= pos0) & (t < pos0 + T)
+        ti = (t - pos0).clamp(0, T - 1)
+        Kc = torch.where(ok[None, :, None], kb[ti, :, u].permute(1, 0, 2), 0.0)       # [H,64,128]
+        Vc = torch.where(ok[None, :, None], vb[ti, :, u].permute(1, 0, 2), 0.0)       # [H,64,DV]
+        Bc = torch.where(ok[None, :], beta[ti, :, u].permute(1, 0), 0.0)               # [H,64]
+        cs = frost_scan(torch.where((ok & (u == 0))[None, :], g2[ti].permute(1, 0), 0.0))
+        cp = torch.exp2(cs)
+        Sb = S.bfloat16().float()
+        if blk != blk_cur:  # the block's first chunk in the call: Q·S_b once
+            if Oacc is not None:
+                store(blk_cur)
+            blk_cur = blk
+            tok = 64 * blk + ar
+            tv = (tok >= pos0) & (tok < pos0 + T)
+            tt = (tok - pos0).clamp(0, T - 1)
+            Qb = torch.where(tv[None, :, None], qb[tt].permute(1, 0, 2), 0.0)
+            ct = frost_scan(torch.where(tv[None, :], g2[tt].permute(1, 0), 0.0))
+            Oacc = ((Qb @ Sb.transpose(-1, -2)) * torch.exp2(ct)[:, :, None]) * scale
+        KK = Kc @ Kc.transpose(-1, -2)
+        M = torch.where(low, (KK * torch.exp2(cs[:, :, None] - cs[:, None, :])) * Bc[:, :, None], 0.0).bfloat16()
+        Tb = (frost_inv(M).float() * Bc[:, None, :]).bfloat16().float()
+        Y = (Vc - ((Kc @ Sb.transpose(-1, -2)) * cp[:, :, None]).bfloat16().float()).bfloat16().float()
+        Ua = Tb @ Y
+        dU = (Ua * torch.exp2(cs[:, 63:64] - cs)[:, :, None]).bfloat16().float()
+        S = S * cp[:, 63][:, None, None] + dU.transpose(-1, -2) @ Kc
+        pre = ct[:, (64 * cb - 1) // 3:(64 * cb - 1) // 3 + 1] if cb > 0 else torch.zeros_like(ct[:, :1])
+        jm = ar[None, :] <= (3 * ar + 2 - 64 * cb)[:, None]                              # [token, position]
+        A = torch.where(jm, ((Qb @ Kc.transpose(-1, -2)) * torch.exp2((ct - pre)[:, :, None] - cs[:, None, :])) * scale,
+                        0.0).bfloat16().float()
+        Oacc = Oacc + A @ Ua.bfloat16().float()
+    store(blk_cur)
+    return o.bfloat16(), S
+
+
+def gdp_shape(m):
+    """the binding's shape (a binding without shape(): Nano's constants above)"""
+    global GH, GQ, GK, GQKV, GZ0, GD0, GB0, GN, GSB, GLB, GRR, GRB
+    if not hasattr(m, "shape"):
+        return
+    d = m.shape()
+    GH, GQKV, GZ0, GD0, GB0, GN = d["H"], d["QKV"], d["Z0"], d["D0"], d["B0"], d["N"]
+    GQ, GK, GSB = GH * GDK, GH * GU * GDK, GH * GDV * GDK * 4
+    GLB, GRR, GRB = float(d["LB"]), d["REC_ROWS"], d["REC_ROW"]
+    assert GQKV == GQ + GK + GH * GU * GDV and GZ0 == GQKV and GB0 == GD0 + GH, "gdp shape"
+    print(f"[delta] gdp shape from the binding: {GH} heads, pre-conv {GQKV}, test row {GN}, log-decay bound {GLB}")
+
+
+def gdp(mods, gen, ck, drafts, pf_only=None, stamp=False, pf_var=False, pfc=False):
     import torch.nn.functional as F
     torch.backends.cuda.matmul.allow_tf32 = False
-    m = mods["new"]
+    m, old = mods["new"], mods.get("old")
+    gdp_shape(m)
     rows = 4  # a verify round: the last token + 3 MTP drafts (kGdpRecRows)
     cw = rnd(gen, GQKV, 4, sc=0.3).bfloat16()
     A_log = (torch.rand(GH, generator=gen, device=dev) * 2 - 1).bfloat16().float()  # stored bf16 in the checkpoint
     dt = (torch.rand(GH, generator=gen, device=dev) * -6).bfloat16().float()        # slow (≈ −6) … fast (0) decay
     nw = (1 + rnd(gen, GH * GDV, sc=0.1)).bfloat16()
-    m.set_weights(cw, A_log, dt, nw)
+    for mm in mods.values():
+        mm.set_weights(cw, A_log, dt, nw)
     A = -torch.exp(A_log)
     sb, rb = m.state_bytes(), m.rec_bytes()
 
@@ -247,12 +379,16 @@ def gdp(mods, gen, ck, drafts):
     def ys(T):  # merged projection rows: q|k|v pre-conv | z | decay | β logits
         y = torch.empty(T, GN, device=dev)
         y[:, :GQKV] = rnd(gen, T, GQKV, sc=0.5)
-        y[:, GZ0:GD0] = rnd(gen, T, GH * GDV)
+        y[:, GZ0:GZ0 + GH * GDV] = rnd(gen, T, GH * GDV)
         y[:, GD0:GB0] = rnd(gen, T, GH)
-        y[:, GB0:] = rnd(gen, T, GH * GU, sc=1.5)
+        y[:, GB0:GB0 + GH * GU] = rnd(gen, T, GH * GU, sc=1.5)
         return y.bfloat16()
 
-    def ref(y, S, cv):  # the fork's GDP for one sequence in torch fp32 (token recurrence) → core, o, S, conv state
+    def log_decay(d):  # the fork's compute_log_decay: −exp(A_log)·softplus(d + dt_bias), clamp_min(lower_bound)
+        g = A[None] * F.softplus(d.float() + dt[None])
+        return g if GLB is None else g.clamp_min(GLB)
+
+    def conv(y, cv):  # conv + silu (bf16 values) → q [T,H,128], k [T,H,U,128], v [T,H,U,DV], conv state
         T = y.shape[0]
         x = torch.cat([cv, y[:, :GQKV]]).float()
         w = cw.float()
@@ -260,14 +396,38 @@ def gdp(mods, gen, ck, drafts):
         for i in (1, 2, 3):
             acc = acc + x[i:i + T] * w[:, i]
         c = (acc / (1 + torch.exp(-acc))).bfloat16().float()
-        q = c[:, :GQ].view(T, GH, GDK)
-        k = c[:, GQ:GQ + GK].view(T, GH, GU, GDK)
-        v = c[:, GQ + GK:].view(T, GH, GU, GDV)
+        return (c[:, :GQ].view(T, GH, GDK), c[:, GQ:GQ + GK].view(T, GH, GU, GDK), c[:, GQ + GK:].view(T, GH, GU, GDV),
+                x[T:T + 3].bfloat16())
+
+    def out_norm(ob, y):  # the gated RMSNorm (mamba2 gate before the norm, group 64) of the bf16 o [T,H,DV] → core
+        T = y.shape[0]
+        z = y[:, GZ0:GZ0 + GH * GDV].float().view(T, GH, GDV)
+        uu = ob.float() * (z * torch.sigmoid(z))
+        return (uu * torch.rsqrt((uu * uu).mean(-1, keepdim=True) + 1e-5) * nw.float().view(GH, GDV)).bfloat16()
+
+    def ref_frost(y, S, cv, pos0, calls=None):
+        """the official prefill (cuDNN Frost's chunked form, frost_core) of one sequence from absolute position pos0 →
+        core, o, S, conv state; calls: the row counts of consecutive calls (default one call)"""
+        q, k, v, cvn = conv(y, cv)
+        qn = q * torch.rsqrt((q * q).sum(-1, keepdim=True) + 1e-6)  # Frost's l2norm (bf16 inside frost_core)
+        kn = k * torch.rsqrt((k * k).sum(-1, keepdim=True) + 1e-6)
+        g = log_decay(y[:, GD0:GB0])
+        beta = torch.sigmoid(y[:, GB0:GB0 + GH * GU].float().view(y.shape[0], GH, GU))
+        S, outs, r = S.clone().float(), [], 0
+        for n in calls or [y.shape[0]]:
+            o, S = frost_core(qn[r:r + n], kn[r:r + n], v[r:r + n], beta[r:r + n], g[r:r + n], S, pos0 + r)
+            outs.append(o)
+            r += n
+        ob = torch.cat(outs)
+        return out_norm(ob, y).view(y.shape[0], -1), ob.view(y.shape[0], -1), S, cvn
+
+    def ref(y, S, cv):  # the fork's GDP for one sequence in torch fp32 (token recurrence) → core, o, S, conv state
+        T = y.shape[0]
+        q, k, v, cvn = conv(y, cv)
         q = q / torch.sqrt((q * q).sum(-1, keepdim=True) + 1e-6) * GDK ** -0.5
         k = k / torch.sqrt((k * k).sum(-1, keepdim=True) + 1e-6)
-        z = y[:, GZ0:GD0].float().view(T, GH, GDV)
-        eg = torch.exp(A[None] * F.softplus(y[:, GD0:GB0].float() + dt[None]))
-        beta = torch.sigmoid(y[:, GB0:].float().view(T, GH, GU))
+        eg = torch.exp(log_decay(y[:, GD0:GB0]))
+        beta = torch.sigmoid(y[:, GB0:GB0 + GH * GU].float().view(T, GH, GU))
         S = S.clone()
         o = torch.empty(T, GH, GDV, device=dev)
         for t in range(T):  # S ← e^g S; per update: δ = β(v − S k̂), S += δ k̂ᵀ; o = S q̂
@@ -278,9 +438,7 @@ def gdp(mods, gen, ck, drafts):
                 S = S + d[:, :, None] * ku[:, None, :]
             o[t] = torch.einsum("hvk,hk->hv", S, q[t])
         ob = o.bfloat16()
-        uu = ob.float() * (z * torch.sigmoid(z))  # mamba2 gate before the norm, group 64
-        core = (uu * torch.rsqrt((uu * uu).mean(-1, keepdim=True) + 1e-5) * nw.float().view(GH, GDV)).bfloat16()
-        return core.view(T, -1), ob.view(T, -1), S, x[T:T + 3].bfloat16()
+        return out_norm(ob, y).view(T, -1), ob.view(T, -1), S, cvn
 
     tol = {"core": (2e-2, 2e-3), "o": (2e-2, 2e-3), "S": (2e-3, 2e-4)}
     worst = {}
@@ -311,6 +469,21 @@ def gdp(mods, gen, ck, drafts):
     # ---- prefill: B 3 (300 rows from a state, 37 from a state, 5 from zero), the prefill kind ----
     TA = [300, 37, 5]
     yA, ssA = ys(sum(TA)), cum(TA)
+    with open(os.path.join(ROOT, "src", "model", "patches.def")) as f:
+        has_pfc = ", gdp_pf_chunk," in f.read()
+    pfc_dflt = m.patch_on("gdp_pf_chunk") if has_pfc else False
+    if pfc:
+        if not has_pfc:
+            raise SystemExit("[delta] --pfc: this model has no gdp_pf_chunk patch")
+        return gdp_pfc(m, ys, emp, bl0, bS, bC, ref, ref_frost, ck, same, pfc_dflt, stamp, old)
+    if has_pfc:  # the checks below are the recurrent prefill's (delta_pf / delta_pfw): P2966 off for them
+        m.set_patch("gdp_pf_chunk", False)
+    if stamp:
+        return gdp_stamp(m, ys, emp, bl0, same, pf_only)
+    if pf_var:
+        return gdp_pf_var(m, ys, cum, emp, bl0, same, yA, ssA)
+    if pf_only:
+        return gdp_pf_wide(m, ys, cum, emp, bl0, same, yA, ssA, [pf_only], (8192,), base_us=False)
     blA, cA, oA = bl0.clone(), emp(ssA[-1]), emp(ssA[-1])
     m.run(1, yA, blA, [0, 1, 2], ssA, cA, oA)
     for b in range(3):
@@ -388,35 +561,332 @@ def gdp(mods, gen, ck, drafts):
     print(f"[delta] gdp worst vs torch fp32 (max|Δ|/max|ref|, mean|Δ|/mean|ref|): " +
           " · ".join(f"{k} {v[0]:.2e}, {v[1]:.2e}" for k, v in worst.items()))
 
-    # ---- P2960 gdp_pf_wide (delta_pfw: a head on 4 CTAs) vs the base prefill (delta_pf): bitwise, then µs ----
-    P = "gdp_pf_wide"
-    dflt = m.patch_on(P)
-    for name, y, ss, sl in (("B 3 300 | 37 | 5 rows (states, states, zero)", yA, ssA, [0, 1, 2]),
-                            ("B 4 1 | 2 | 9 | 16 rows", ys(28), cum([1, 2, 9, 16]), [5, 6, 2, 3]),
-                            ("B 1 8192 rows", ys(8192), [0, 8192], [4])):
-        res = {}
-        for on in (False, True):
-            m.set_patch(P, on)
-            bl, c, o = bl0.clone(), emp(ss[-1]), emp(ss[-1])
-            m.run(1, y, bl, sl, ss, c, o)
-            res[on] = {"core": c, "o": o, "states": bl}
-        for k in ("core", "o", "states"):
-            same(f"P2960 on == off, {name}: {k}", res[True][k], res[False][k])
-    for T in (2048, 8192):  # 2048: a lane of an 8192-row chunk (P260), one sequence
+    # ---- the log-decay bound (a policy with kDecayLB): e^g as the verify records it, 4 rows of one sequence. Even
+    # heads' decay input +100 (g ≤ −exp(−1)·94 < −34 for every A_log, dt_bias drawn above: far below the bound), odd
+    # heads' as drawn. Clamped: e^g == fp32 expf(−20) (torch's exp of the fp32 −20 on this GPU: both libdevice expf —
+    # bitwise expected; the unbounded value would be < 1e-15); the others: torch's exp of the unbounded g within 1e-5
+    # relative (the kernel's softplus is log(1 + e^x) — the fork's kernels' form —, torch's log1p(e^x): a few ulp
+    # apart at small e^x), all > expf(−20).
+    if GLB is not None:
+        yb = ys(rows)
+        yb[:, GD0:GB0:2] = 100.0
+        stb, recb = st.clone(), rec0.clone()
+        m.verify(yb, stb, recb, [0], [0], [0], [0], [0, rows], emp(rows))
+        eg = torch.stack([recb[0, t * GRB:t * GRB + 4 * GH].view(torch.float32) for t in range(rows)])  # [rows, GH]
+        lb_v = torch.exp(torch.tensor(GLB, dtype=torch.float32, device=dev))
+        g = log_decay(yb[:, GD0:GB0])
+        clamped = g <= GLB
+        ok_c = bool(clamped[:, 0::2].all()) and torch.equal(eg[clamped].view(torch.int32),
+                                                            lb_v.expand(int(clamped.sum())).contiguous().view(torch.int32))
+        free = ~clamped
+        er = ((eg[free].double() - torch.exp(g[free]).double()).abs() / torch.exp(g[free]).double())
+        ok_f = bool((er <= 1e-5).all()) and bool((eg[free] > lb_v).all())
+        if not (ok_c and ok_f):
+            ck.bad += 1
+        print(f"[delta] gdp log-decay bound {GLB}: {int(clamped.sum())} clamped e^g == expf({GLB}) bitwise {ok_c} · "
+              f"{int(free.sum())} unclamped within 1e-5 of exp(g), above the bound {ok_f} "
+              f"(max rel {float(er.max()) if er.numel() else 0.0:.1e}) · {'ok' if ok_c and ok_f else 'FAIL'}")
+
+    # ---- P2960 gdp_pf_wide (delta_pfw: a head on 4 CTAs), P2962 gdp_pf_two (on 2) vs the base prefill (delta_pf) ----
+    gdp_pf_wide(m, ys, cum, emp, bl0, same, yA, ssA, None, (2048, 8192), base_us=True)
+    if has_pfc:
+        gdp_pfc(m, ys, emp, bl0, bS, bC, ref, ref_frost, ck, same, pfc_dflt)  # (restores its default)
+
+
+def gdp_pfc(m, ys, emp, bl0, bS, bC, ref, ref_frost, ck, same, dflt, stamp=False, old=None):
+    """P2966 gdp_pf_chunk (delta_pfc.cuh: cuDNN Frost's chunked form on mma.sync) against the torch form of the same
+    rounding points (frost_core), judged against the official form's own distance from exact arithmetic (frost_core vs
+    the fp32 token recurrence, the same rows): one 64-token block from the same state (the kernel's own state before it,
+    every block of 8192 rows) — mean ≤ 1/16 and max ≤ 1× of it: the same rounding points, only sum orders and ex2 / rsqrt
+    approximations differ, so nearly every element is equal and the largest differences are single bf16 roundings that
+    fell the other way (o is bf16: one ulp of a large element is ~2⁻⁸ of max|o|) —; whole sequences (B 3: 300 rows at 0, 37 at 100, 5 from zero; B 1 8192 rows) — mean ≤ ½,
+    max ≤ 1× of it: two bit-different evaluations of a rounded recurrence drift apart over a long sequence (a bf16
+    rounding that falls the other way changes later state) toward the form's own noise, never beyond it. Then bitwise: a
+    sequence alone == in a batch, calls split at multiples of 64 tokens (the grid from position 0) == one call (core, o,
+    S, conv state), a restored state blob continues bit for bit; an off-grid split against frost_core split the same
+    way; µs at 8192 rows B 1 (one layer). stamp (the --stamp build): the phase clocks of one 8192-row call, its µs.
+    old (--old: the module built with the reference revision's kernels first on the include path): every output of the
+    cases below (B 3, B 4 with odd offsets, B 1 8192 rows, the grid splits with a restore) bitwise the reference's — a
+    speed change of delta_pfc.cuh keeps the bits."""
+    m.set_patch("gdp_pf_chunk", True)
+    if stamp:
+        env = ext.nm.env("DSTAMP")
+        T = 8192
+        y = ys(T)
+        m.run(1, y, bl0.clone(), [4], [0, T], emp(T), emp(T))
+        for mode in ("0", "1", "2", "3", "4"):  # normal · math alone · prep alone · prep loads only · prep math only
+            print(f"[delta] stamp gdp_pf_chunk mode {mode}:", flush=True)
+            os.environ[env] = mode
+            m.run(1, y, bl0.clone(), [4], [0, T], emp(T), emp(T))
+        del os.environ[env]
+        us = m.bench(y, bl0.clone(), [0], [0, T], emp(T), 20)
+        print(f"[delta] gdp prefill µs, stamped gdp_pf_chunk, {T} rows B 1 (one layer, 20 calls): {us:.1f}")
+        m.set_patch("gdp_pf_chunk", dflt)
+        return
+
+    def rel(a, r):
+        d = (a.float() - r.float()).abs()
+        return (d.mean() / r.float().abs().mean().clamp_min(1e-30)).item(), \
+            (d.max() / r.float().abs().max().clamp_min(1e-30)).item()
+
+    def judge(what, kern, frost, rec, fm_=0.5, fx_=1.0, got=None):
+        km, kx = got if got else rel(kern, frost)
+        fm, fx = rel(frost, rec) if got is None else (frost, rec)
+        ok = km <= fm_ * fm and kx <= fx_ * fx
+        if not ok:
+            ck.bad += 1
+        print(f"[delta] gdp_pf_chunk {what}: kernel vs frost mean {km:.2e} max {kx:.2e} · frost vs fp32 recurrence "
+              f"mean {fm:.2e} max {fx:.2e} (limits {fm_:g}×, {fx_:g}×: {'ok' if ok else 'FAIL'})")
+
+    def call(y, seqs, bl, mm=None):  # seqs: (rows, pos0, slot) a sequence → core, o, blobs
+        ss = [0]
+        for T, _, _ in seqs:
+            ss.append(ss[-1] + T)
+        c, o = emp(ss[-1]), emp(ss[-1])
+        (mm or m).run(1, y, bl, [sl for _, _, sl in seqs], ss, c, o, [p0 for _, p0, _ in seqs])
+        return c, o, ss
+
+    # ---- against the torch forms: B 3 (300 rows at 0 from a state, 37 rows at 100 from a state, 5 rows from zero),
+    # B 1 8192 rows at 0 ----
+    for name, seqs in (("B 3", [(300, 0, 0), (37, 100, 1), (5, 0, 2)]), ("B 1 8192", [(8192, 0, 4)])):
+        y = ys(sum(T for T, _, _ in seqs))
+        bl = bl0.clone()
+        c, o, ss = call(y, seqs, bl)
+        for i, (T, p0, sl) in enumerate(seqs):
+            lo, hi = ss[i], ss[i + 1]
+            fc, fo, fS, fcv = ref_frost(y[lo:hi], bS(bl0, sl), bC(bl0, sl), p0)
+            rc, ro, rS, _ = ref(y[lo:hi], bS(bl0, sl), bC(bl0, sl))
+            tag = f"{name} seq {i} ({T} rows at {p0})"
+            judge(f"{tag} o", o[lo:hi], fo, ro)
+            judge(f"{tag} core", c[lo:hi], fc, rc)
+            judge(f"{tag} S", bS(bl, sl), fS, rS)
+            same(f"gdp_pf_chunk {tag}: conv state == torch", bC(bl, sl), fcv)
+    # ---- one block from the same state: every 64-token block of 8192 rows from the kernel's own state before it (its
+    # calls split on the grid are one call's bits: checked below) ----
+    T = 8192
+    y = ys(T)
+    bl = bl0.clone()
+    agg = {k: [0.0, 0.0, 0.0, 0.0] for k in ("o", "S")}  # Σ kernel mean, max kernel max, Σ frost mean, max frost max
+    for blk in range(T // 64):
+        lo = 64 * blk
+        S_in, C_in = bS(bl, 4).clone(), bC(bl, 4).clone()
+        c, o = emp(64), emp(64)
+        m.run(1, y[lo:lo + 64], bl, [4], [0, 64], c, o, [lo])
+        _, fo, fS, _ = ref_frost(y[lo:lo + 64], S_in, C_in, lo)
+        _, ro, rS, _ = ref(y[lo:lo + 64], S_in, C_in)
+        for k, kv, fv, rv in (("o", o, fo, ro), ("S", bS(bl, 4), fS, rS)):
+            km, kx = rel(kv, fv)
+            fm, fx = rel(fv, rv)
+            a = agg[k]
+            a[0], a[1], a[2], a[3] = a[0] + km, max(a[1], kx), a[2] + fm, max(a[3], fx)
+    nb = T // 64
+    for k, a in agg.items():
+        judge(f"one block from the same state ({nb} blocks of 8192 rows: mean of means, max of maxes) {k}", None,
+              a[2] / nb, a[3], 1 / 16, 1.0, got=(a[0] / nb, a[1]))
+    # ---- bitwise: alone == batched; split on the grid == one call; restore into another slot ----
+    yB, blB, bl1 = ys(300 + 37 + 5), bl0.clone(), bl0.clone()
+    cB, oB, _ = call(yB, [(300, 0, 0), (37, 100, 1), (5, 0, 2)], blB)
+    c1, o1, _ = call(yB[300:337], [(37, 100, 1)], bl1)
+    same("gdp_pf_chunk seq 1 alone == in the B 3 call (core)", c1, cB[300:337])
+    same("gdp_pf_chunk seq 1 alone == in the B 3 call (o)", o1, oB[300:337])
+    same("gdp_pf_chunk seq 1 alone == in the B 3 call (state)", bl1[1], blB[1])
+    for p0, parts in ((0, [192, 64, 128]), (128, [64, 256, 64])):
+        T = sum(parts)
+        y = ys(T)
+        blo = bl0.clone()
+        co, oo, _ = call(y, [(T, p0, 0)], blo)
+        bls, cs_, os_, r = bl0.clone(), emp(T), emp(T), 0
+        for k, n in enumerate(parts):
+            sl = 0 if k < len(parts) - 1 else 7
+            if sl == 7:
+                bls[7].copy_(bls[0])
+            m.run(1, y[r:r + n], bls, [sl], [0, n], cs_[r:r + n], os_[r:r + n], [p0 + r])
+            r += n
+        tag = f"{' | '.join(map(str, parts))} rows at {p0} (last in slot 7)"
+        same(f"gdp_pf_chunk split {tag} == one call (core)", cs_, co)
+        same(f"gdp_pf_chunk split {tag} == one call (o)", os_, oo)
+        same(f"gdp_pf_chunk split {tag} == one call (state)", bls[7], blo[0])
+    # ---- off the grid: 100 | 37 | 163 rows at 0 against frost_core split the same way ----
+    y = ys(300)
+    bls, cs_, os_, r = bl0.clone(), emp(300), emp(300), 0
+    for n in (100, 37, 163):
+        m.run(1, y[r:r + n], bls, [0], [0, n], cs_[r:r + n], os_[r:r + n], [r])
+        r += n
+    fc, fo, fS, _ = ref_frost(y, bS(bl0, 0), bC(bl0, 0), 0, calls=[100, 37, 163])
+    rc, ro, rS, _ = ref(y, bS(bl0, 0), bC(bl0, 0))
+    judge("off-grid split 100 | 37 | 163 o", os_, fo, ro)
+    judge("off-grid split 100 | 37 | 163 S", bS(bls, 0), fS, rS)
+    # ---- --old: bitwise the reference revision's kernel (same inputs, both modules) ----
+    def vs_old():
+        old.set_patch("gdp_pf_chunk", True)
+        for name, seqs in (("B 3 300@0 | 37@100 | 5@0 (states, states, zero)", [(300, 0, 0), (37, 100, 1), (5, 0, 2)]),
+                           ("B 4 1@0 | 9@70 | 130@1 | 64@128", [(1, 0, 5), (9, 70, 6), (130, 1, 3), (64, 128, 7)]),
+                           ("B 1 8192@0", [(8192, 0, 4)])):
+            y = ys(sum(T for T, _, _ in seqs))
+            r = {}
+            for k, mm in (("new", m), ("old", old)):
+                bl = bl0.clone()
+                c, o, _ = call(y, seqs, bl, mm)
+                r[k] = (c, o, bl)
+            for i, k in enumerate(("core", "o", "states")):
+                same(f"gdp_pf_chunk new == old, {name}: {k}", r["new"][i], r["old"][i])
+        for p0, parts in ((0, [192, 64, 128]), (128, [64, 256, 64])):
+            T = sum(parts)
+            y = ys(T)
+            r = {}
+            for k, mm in (("new", m), ("old", old)):
+                bls, cs_, os_, rr = bl0.clone(), emp(T), emp(T), 0
+                for q, n in enumerate(parts):
+                    sl = 0 if q < len(parts) - 1 else 7
+                    if sl == 7:
+                        bls[7].copy_(bls[0])
+                    mm.run(1, y[rr:rr + n], bls, [sl], [0, n], cs_[rr:rr + n], os_[rr:rr + n], [p0 + rr])
+                    rr += n
+                r[k] = (cs_, os_, bls)
+            tag = f"{' | '.join(map(str, parts))} rows at {p0} (last in slot 7)"
+            for i, k in enumerate(("core", "o", "states")):
+                same(f"gdp_pf_chunk new == old, split {tag}: {k}", r["new"][i], r["old"][i])
+    if old is not None:
+        vs_old()
+    # ---- µs: 8192 rows B 1 at 0 (the recurrent prefill not timed: its recorded value) ----
+    T = 8192
+    us = m.bench(ys(T), bl0.clone(), [0], [0, T], emp(T), 20)
+    print(f"[delta] gdp prefill µs, {T} rows B 1 (one layer, 20 calls): gdp_pf_chunk {us:.1f}")
+    m.set_patch("gdp_pf_chunk", dflt)
+
+
+def gdp_pf_wide(m, ys, cum, emp, bl0, same, yA, ssA, pats, rows, base_us):
+    """each wide prefill patch in `pats` (None: every one the model has) on vs all off (delta_pf): bitwise on three B
+    cases, then µs of one call at `rows` (the delta_pf arm too if base_us)"""
+    with open(os.path.join(ROOT, "src", "model", "patches.def")) as f:
+        pdef = f.read()
+    have = [P for P in ("gdp_pf_wide", "gdp_pf_two") if f", {P}," in pdef]
+    pats = have if pats is None else pats
+    dflt = {P: m.patch_on(P) for P in have}
+    cases = (("B 3 300 | 37 | 5 rows (states, states, zero)", yA, ssA, [0, 1, 2]),
+             ("B 4 1 | 2 | 9 | 16 rows", ys(28), cum([1, 2, 9, 16]), [5, 6, 2, 3]),
+             ("B 1 8192 rows", ys(8192), [0, 8192], [4]))
+
+    def only(P):  # P on (None: all off)
+        for q in dflt:
+            m.set_patch(q, q == P)
+    for P in pats:
+        for name, y, ss, sl in cases:
+            res = {}
+            for on in (False, True):
+                only(P if on else None)
+                bl, c, o = bl0.clone(), emp(ss[-1]), emp(ss[-1])
+                m.run(1, y, bl, sl, ss, c, o)
+                res[on] = {"core": c, "o": o, "states": bl}
+            for k in ("core", "o", "states"):
+                same(f"{P} on == off, {name}: {k}", res[True][k], res[False][k])
+    for T in rows:  # 2048: a lane of an 8192-row chunk (P260), one sequence
         y, us = ys(T), {}
-        for on in (False, True):
-            m.set_patch(P, on)
-            us[on] = m.bench(y, bl0.clone(), [0], [0, T], emp(T), 20)
-        print(f"[delta] gdp prefill µs, {T} rows B 1 (one layer, 20 calls): P2960 off (delta_pf) {us[False]:.1f} · "
-              f"on (delta_pfw) {us[True]:.1f} ({us[False] / us[True]:.2f}×)")
-    m.set_patch(P, dflt)
+        for P in ([None] if base_us else []) + list(pats):
+            only(P)
+            us[P] = m.bench(y, bl0.clone(), [0], [0, T], emp(T), 20)
+        line = " · ".join(f"{P} on (delta_pfw) {us[P]:.1f}" + (f" ({us[None] / us[P]:.2f}×)" if base_us else "")
+                          for P in pats)
+        base = f"off (delta_pf) {us[None]:.1f} · " if base_us else "delta_pf not timed (its recorded value) · "
+        print(f"[delta] gdp prefill µs, {T} rows B 1 (one layer, 20 calls): {base}{line}")
+    for q, v in dflt.items():
+        m.set_patch(q, v)
+
+
+def gdp_pf_var(m, ys, cum, emp, bl0, same, yA, ssA):
+    """--pf-var: the delta_pfw variant (P2964 gdp_pf_cv2, if the model has it) on the model's wide prefill (gdp_pf_two if
+    on by default, else gdp_pf_wide): bitwise delta_pf (all wide patches off) on the three B cases, then µs of the base
+    wide form and the variant (same process, same node) at 8192 rows B 1"""
+    with open(os.path.join(ROOT, "src", "model", "patches.def")) as f:
+        pdef = f.read()
+    names = [P for P in ("gdp_pf_wide", "gdp_pf_two", "gdp_pf_cv2") if f", {P}," in pdef]
+    dflt = {P: m.patch_on(P) for P in names}
+    base = "gdp_pf_two" if dflt.get("gdp_pf_two") else "gdp_pf_wide"
+    arms = [a for a in ((), ("gdp_pf_cv2",)) if all(P in names for P in a)]
+
+    def setp(on):
+        for q in names:
+            m.set_patch(q, q in on)
+    cases = (("B 3 300 | 37 | 5 rows (states, states, zero)", yA, ssA, [0, 1, 2]),
+             ("B 4 1 | 2 | 9 | 16 rows", ys(28), cum([1, 2, 9, 16]), [5, 6, 2, 3]),
+             ("B 1 8192 rows", ys(8192), [0, 8192], [4]))
+
+    def call(on, y, ss, sl):
+        setp(on)
+        bl, c, o = bl0.clone(), emp(ss[-1]), emp(ss[-1])
+        m.run(1, y, bl, sl, ss, c, o)
+        return {"core": c, "o": o, "states": bl}
+    for name, y, ss, sl in cases:
+        ref = call((), y, ss, sl)
+        for a in arms:
+            r = call((base,) + a, y, ss, sl)
+            for k in ("core", "o", "states"):
+                same(f"{'+'.join((base,) + a)} == delta_pf, {name}: {k}", r[k], ref[k])
+    T = 8192
+    y, us = ys(T), {}
+    for a in arms:
+        setp((base,) + a)
+        us[a] = m.bench(y, bl0.clone(), [0], [0, T], emp(T), 20)
+    b0 = us[()]
+    print(f"[delta] gdp prefill µs, {T} rows B 1 (one layer, 20 calls): " +
+          " · ".join(f"{'+'.join((base,) + a)} {us[a]:.1f} ({b0 / us[a]:.3f}×)" for a in arms))
+    for q, v in dflt.items():
+        m.set_patch(q, v)
+
+
+def gdp_stamp(m, ys, emp, bl0, same, pf_only):
+    """--stamp (the -DPLUS_DELTA_STAMP build: delta_stamp.cuh): each wide prefill patch the model has (or PATCH) at 8192
+    rows B 1, the binding's run printing the cycle stamps ([dstamp] lines) in mode 0 (normal; outputs bitwise the
+    delta_pf call), 1 (the recurrence alone) and 2 (the producers alone), each after a warm call; then µs of the stamped
+    kernel in mode 0 (20 calls, no copy-out) against the default build's recorded value"""
+    with open(os.path.join(ROOT, "src", "model", "patches.def")) as f:
+        pdef = f.read()
+    have = [P for P in ("gdp_pf_wide", "gdp_pf_two") if f", {P}," in pdef]
+    pats = [pf_only] if pf_only else have
+    dflt = {P: m.patch_on(P) for P in have}
+    env = ext.nm.env("DSTAMP")
+    T, y = 8192, ys(8192)
+
+    def call(P):
+        for q in dflt:
+            m.set_patch(q, q == P)
+        bl, c, o = bl0.clone(), emp(T), emp(T)
+        m.run(1, y, bl, [4], [0, T], c, o)
+        return {"core": c, "o": o, "states": bl}
+    base = call(None)
+    for P in pats:
+        for mode in (0, 1, 2):
+            os.environ[env] = str(mode)
+            print(f"[delta] stamp {P} mode {mode} (warm call, then the stamped one):", flush=True)
+            call(P)
+            r = call(P)
+            os.environ.pop(env)
+            if mode == 0:
+                for k in ("core", "o", "states"):
+                    same(f"stamp build {P} mode 0 == delta_pf, B 1 8192 rows: {k}", r[k], base[k])
+        for q in dflt:
+            m.set_patch(q, q == P)
+        us = m.bench(y, bl0.clone(), [0], [0, T], emp(T), 20)
+        print(f"[delta] gdp prefill µs, stamped kernel {P} mode 0, 8192 rows B 1 (one layer, 20 calls): {us:.1f}")
+    for q, v in dflt.items():
+        m.set_patch(q, v)
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--old", help="engine/src-like folder: the reference revision's kernels/<family>/ (gdn, kda)")
+    ap.add_argument("--old", help="engine/src-like folder: the reference revision's kernels/<family>/ (gdn, kda; gdp "
+                    "with --pfc: its kernels/gdp/gdp.cu and kernels/delta/ — the chunked prefill bitwise the reference)")
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--build-only", action="store_true", help="compile the modules, run nothing")
+    ap.add_argument("--pf-only", metavar="PATCH", help="gdp: only PATCH's (gdp_pf_wide, gdp_pf_two) bitwise cases vs "
+                    "delta_pf and its µs at 8192 rows; the delta_pf arm untimed (its recorded value)")
+    ap.add_argument("--stamp", action="store_true", help="gdp: the cycle-stamp build of delta_pfw (delta_stamp.cuh) at "
+                    "8192 rows: stage clocks of the recurrence and producers (modes: normal, recurrence alone, producers "
+                    "alone), its bits vs delta_pf, its µs")
+    ap.add_argument("--pf-var", action="store_true", help="gdp: the delta_pfw variant patch (gdp_pf_cv2) on the model's "
+                    "wide prefill: bits vs delta_pf, µs of base and variant at 8192 rows")
+    ap.add_argument("--pfc", action="store_true", help="gdp: only P2966 gdp_pf_chunk (cuDNN Frost's chunked form): "
+                    "against its torch form, bitwise batch / grid-split / restore, µs at 8192 rows")
     a = ap.parse_args()
     src = os.path.join(ROOT, "src")
     fams = [f for f, (k, _) in FAM.items() if os.path.exists(os.path.join(src, k))]
@@ -424,7 +894,11 @@ def main():
         raise SystemExit(f"[delta] this engine has {len(fams)} delta-rule families ({', '.join(fams) or 'none'})")
     fam = fams[0]
     if fam in NO_OLD:
-        mods = {"new": build(fam, "new", [src])}
+        mods = {"new": build(fam, "stamp", [src], ["-DPLUS_DELTA_STAMP"]) if a.stamp else build(fam, "new", [src])}
+        if a.old:  # gdp --pfc: the reference revision's delta kernels (bitwise check of a speed change)
+            if not os.path.exists(os.path.join(a.old, FAM[fam][0])):
+                raise SystemExit(f"[delta] --old {a.old}: no {FAM[fam][0]}")
+            mods["old"] = build(fam, "old", [os.path.abspath(a.old), src])
     else:
         if not a.old or not os.path.exists(os.path.join(a.old, FAM[fam][0])):
             raise SystemExit(f"[delta] --old {a.old}: no {FAM[fam][0]}")
@@ -435,7 +909,10 @@ def main():
     gen = torch.Generator(device=dev)
     gen.manual_seed(a.seed)
     ck = Check()
-    {"gdn": gdn, "kda": kda, "gdp": gdp}[fam](mods, gen, ck, model.DRAFTS)
+    if fam == "gdp":
+        gdp(mods, gen, ck, model.DRAFTS, a.pf_only, a.stamp, a.pf_var, a.pfc)
+    else:
+        {"gdn": gdn, "kda": kda}[fam](mods, gen, ck, model.DRAFTS)
     torch.cuda.synchronize()
     if fam in NO_OLD:
         print(f"[delta] {fam}: {'ALL CHECKS PASS' if ck.bad == 0 else f'{ck.bad} CHECKS FAIL'}")

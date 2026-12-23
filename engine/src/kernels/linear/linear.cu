@@ -428,8 +428,12 @@ void pick_ck(const Lin& L, const bf16* x, void* y, int M, cudaStream_t s) {
   if (NT >= 3 && ctas > 96 && ctas <= 144) return launch<FMT, NT, F32, CK / 2, 32 * 1024>(L, x, y, M, s);
   launch<FMT, NT, F32, CK, 48 * 1024>(L, x, y, M, s);
 }
+// half: the half-size chunks in 32 KB whatever the grid (P900 tune's kLinMid pick 1 for an NVFP4 Lin — e.g. NT ≥ 4, where
+// two 48 KB-budget stages of 8 k32 blocks no longer fit 2 CTAs an SM) — scheduling only
 template <int FMT, int NT, bool F32>
-void pick(const Lin& L, const bf16* x, void* y, int M, cudaStream_t s) {
+void pick(const Lin& L, const bf16* x, void* y, int M, cudaStream_t s, bool half = false) {
+  if constexpr (FMT != kPack12)
+    if (half) return launch<FMT, NT, F32, Fmt<FMT>::CK / 2, 32 * 1024>(L, x, y, M, s);
   // P013: 4 k32 blocks per chunk (lm_head: as 2 or 1 at M ≤ 20, −2 % at M = 64, measured), 2 when a split's blocks
   // are not a multiple of 4 (a bf16 Lin's always are of 2)
   if constexpr (FMT == kPack12)
@@ -480,16 +484,16 @@ void init_kernels() {
 }
 
 template <int FMT, bool F32>
-void dispatch(const Lin& L, const bf16* x, void* y, int M, cudaStream_t s) {
+void dispatch(const Lin& L, const bf16* x, void* y, int M, cudaStream_t s, bool half = false) {
   switch ((M + 7) / 8) {
-    case 1: return pick<FMT, 1, F32>(L, x, y, M, s);
-    case 2: return pick<FMT, 2, F32>(L, x, y, M, s);
-    case 3: return pick<FMT, 3, F32>(L, x, y, M, s);
-    case 4: return pick<FMT, 4, F32>(L, x, y, M, s);
-    case 5: return pick<FMT, 5, F32>(L, x, y, M, s);
-    case 6: return pick<FMT, 6, F32>(L, x, y, M, s);
-    case 7: return pick<FMT, 7, F32>(L, x, y, M, s);
-    case 8: return pick<FMT, 8, F32>(L, x, y, M, s);
+    case 1: return pick<FMT, 1, F32>(L, x, y, M, s, half);
+    case 2: return pick<FMT, 2, F32>(L, x, y, M, s, half);
+    case 3: return pick<FMT, 3, F32>(L, x, y, M, s, half);
+    case 4: return pick<FMT, 4, F32>(L, x, y, M, s, half);
+    case 5: return pick<FMT, 5, F32>(L, x, y, M, s, half);
+    case 6: return pick<FMT, 6, F32>(L, x, y, M, s, half);
+    case 7: return pick<FMT, 7, F32>(L, x, y, M, s, half);
+    case 8: return pick<FMT, 8, F32>(L, x, y, M, s, half);
   }
 }
 
@@ -506,11 +510,16 @@ void forward_q8(const Lin& L, const bf16* x, void* y, int M, cudaStream_t s) {
                          std::min(kDecodeRows, M - m0), s);
 }
 
-// W4A16 NVFP4 (one copy, every M the same bits): FMT = WMat::NVFP4 (form 0) or kNvMu (forms 1 / 2, the same route)
+// W4A16 NVFP4 (one copy, every M the same bits): FMT = WMat::NVFP4 (form 0) or kNvMu (forms 1 / 2, the same route).
+// P900 tune: the model's kLinMid row (core/tune.h) — 0 / 1 the decode kernel (1: its half-size chunks) ≤ 64 rows, P004 /
+// the base above; 10·m + q a P2924 launch shape; no row: the rules
 template <int FMT, bool F32>
 void forward_nv(const Lin& L, const bf16* x, void* y, int M, cudaStream_t s) {
-  if (patch::on(patch::lin_mid) && mid::forward<F32>(L, x, y, M, s)) return;  // P2924 (17 … 256 rows, same bits)
-  if (M <= kDecodeRows) return dispatch<FMT, F32>(L, x, y, M, s);
+  const int tp = M <= mid::kMaxRowsMid && L.split == 1
+                     ? tune::pick(tune::kLinMid, FMT, L.n, L.k, F32 ? 1 : 0, M, patch::on(patch::tune))
+                     : -1;
+  if (tp != 0 && tp != 1 && patch::on(patch::lin_mid) && mid::forward<F32>(L, x, y, M, s, tp)) return;  // P2924
+  if (M <= kDecodeRows) return dispatch<FMT, F32>(L, x, y, M, s, tp == 1);
   if (p004::takes(L, M) && patch::on(patch::gemm_tune)) return p004::forward<FMT, F32>(L, x, y, M, s);  // P004
   if (big::supports(L) && (M > 2 * kDecodeRows || big::ctas(L, M) >= 48))
     return big::forward<FMT, F32>(L, x, y, M, s);  // the base prefill kernels (split ≤ 5)
@@ -872,11 +881,10 @@ std::vector<std::vector<int>> lin_mid_cands(const Lin& L, int M, bool f32) {
   init_kernels();
   std::vector<std::vector<int>> out;
   const auto cs = mid::cands(L, M, f32, patch::on(patch::lin_pdl));
-  const bool take = M >= mid::kMinRows && M <= mid::kMaxRowsTake && (L.npad / 16 >= mid::kSmallTiles * mid::g_sms || M >= 64);
-  const int b = cs.empty() || !take ? -1 : mid::choose(cs);
+  const int b = cs.empty() ? -1 : mid::rule(L, M, cs);
   for (int i = 0; i < int(cs.size()); i++) {
     const auto& c = cs[i];
-    out.push_back({c.nt, c.ck, c.st, c.q, c.groups, c.nc, c.w, i == b ? 1 : 0});
+    out.push_back({c.nt, c.ck, c.st, c.q, c.groups, c.nc, c.w, i == b ? 1 : 0, c.mul});
   }
   return out;
 }

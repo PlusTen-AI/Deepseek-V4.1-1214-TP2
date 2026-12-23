@@ -1,7 +1,7 @@
-// delta_pfw.cuh — the delta-rule library's wide prefill for product-form policies (Mistral 5 Nano P2960 gdp_pf_wide):
-// delta_pf.cuh's arithmetic value for value — core, o, S and the conv state bitwise delta_pf's (hence dec_kernel's) for
-// any rows — on NC CTAs a head instead of two (GDP: 48 SMs instead of 24), twice the preparing warps, and the gated norm
-// as a second kernel. delta_pf ran a chunk's preparation (conv, l2norm, Gram, norm) on 8 warps of each of its two CTAs;
+// delta_pfw.cuh — the delta-rule library's wide prefill for product-form policies (Mistral 5 Nano P2960 gdp_pf_wide,
+// NC 4; Mistral 5 Flash P2962 gdp_pf_two, NC 2): delta_pf.cuh's arithmetic value for value — core, o, S and the conv
+// state bitwise delta_pf's (hence dec_kernel's) for any rows — on NC CTAs a head (Nano NC 4: 48 SMs instead of 24;
+// Flash NC 2: delta_pf's 40 CTAs, one wave), twice the preparing warps, and the gated norm as a second kernel. delta_pf ran a chunk's preparation (conv, l2norm, Gram, norm) on 8 warps of each of its two CTAs;
 // those chains (an IEEE division a conv value, one after another) were longer than the recurrence (2048 rows: 1.01 µs a
 // token). Measured on GB10 and not taken: sharing the preparation between a head's CTAs by DSMEM (12 KB a chunk a CTA by
 // st.async or bulk copies cost ~10K cycles a chunk and stalled the cp.async fetch), cluster-scope mbarrier waits /
@@ -9,8 +9,9 @@
 // warps (slower), 20 (same).
 //   pfw_kernel: grid (H × NC, B), cluster NC = one head (only for the start / end barriers: the old q|k conv state is
 //   read by every CTA before rank 0 writes the new one), CTA rank cr the v rows [cr·R, cr·R + R) (R = DV / NC):
-//   • recurrence warpgroup (R / 4 = 4 warps: 4 rows a warp, a row on 8 lanes — dec_kernel's layout and arithmetic,
-//     prod_token; setmaxnreg kRegRec) holds the CTA's S slice [R, 128] fp32 in registers; o (bf16) straight to core;
+//   • recurrence warpgroup (4 warps: R / 4 rows a warp, a row on 8 lanes, RM = R / 16 rows a lane — dec_kernel's
+//     layout (rows rb + 4m) and arithmetic, prod_token; setmaxnreg kRegRec) holds the CTA's S slice [R, 128] fp32 in
+//     registers; o (bf16) straight to core;
 //   • 16 producer warps (4 warpgroups, setmaxnreg kRegProd) a chunk ahead (double-buffered stage of row records): the
 //     raw rows by cp.async two chunks ahead (ring of 3, a per-thread copy list made once); conv + silu of two rows of a
 //     channel a thread (a window of 5 raw rows; q|k of the head, own v rows), e^g and β (the last producer warp, which
@@ -18,9 +19,22 @@
 //     barriers (stage full / stage free).
 //   pfw_norm_kernel: the gated RMSNorm a (row, head) a warp, in place on core: delta_pf's expressions and tree (per
 //   delta_pf slice Σ fmaf(x, x, ·) over r = lane, lane + 32 …, warp_sum, slices added in order from 0.f).
+// Variant (template V; the engine's patch picks it; V 0 = the form above, unchanged), the same values in the same order —
+// only the instructions around the arithmetic differ:
+//   kPfwConv2 (1): conv + silu of two rows of two adjacent channels a thread (bf16x2 reads of the window, the two
+//     channels' taps as one 16-B read, float2 stores) — the same conv_silu expression a value. The producers' conv loop
+//     was issue-bound (113 instructions a 2-value task → 182 a 4-value task); their instructions share the SM
+//     sub-partitions' issue with the recurrence warp (12-23 stamps: recurrence alone ~765 / producers alone ~855 /
+//     both ~1127 clk a token, Nano). Unit µs 8192 rows: Nano NC 4 4,413 → 4,226, Flash NC 2 5,248 → 5,005.
+//   Measured and not taken (12-23): the next token's operands read under the current token (a second register set,
+//     setmaxnreg 184 / 216 — producers 72 / 64; as LDS ptxas sinks the reads to just before their use, as generic loads
+//     it keeps them early, 2 or 4 tokens a block): every form slower, Nano +1.6 … +5.6 %, Flash +3.2 … +7.5 %.
 // Pending verify rows must be committed first (as for dec_kernel's plain form).
 #pragma once
 #include "kernels/delta/delta_pf.cuh"
+#ifdef PLUS_DELTA_STAMP
+#include "kernels/delta/delta_stamp.cuh"  // test only (test_delta --stamp)
+#endif
 
 namespace PLUS_NS {
 namespace delta {
@@ -38,15 +52,16 @@ struct PfwShape {
   using K = Shape<P>;
   static constexpr int NC = NC_, U = K::U, DV = K::DV, R = DV / NC, TC = OptPfTC<P>::v;
   static constexpr int QK = (1 + U) * kD, VC = U * R, CH = QK + VC;  // q|k of the head, own v rows: raw channels a CTA
-  static constexpr int RECW = R / 4, REC = RECW * 32, PRODW = 16, PROD = PRODW * 32, THREADS = REC + PROD;
+  static constexpr int RM = R / 16;  // S rows a recurrence lane (rows rb + 4m): NC 4 → 1, NC 2 → 2
+  static constexpr int RECW = 4, REC = RECW * 32, PRODW = 16, PROD = PRODW * 32, THREADS = REC + PROD;
   static constexpr int NV = 1 + U, NGS = K::NG + U;  // vectors a row (q̂, k̂_u), Gram scalars a row (k̂_w·k̂_u, q̂·k̂_u)
   static constexpr int XC = CH / 8, NFX = (TC + 3) * XC, NF = NFX + TC * (U + 1);  // copies of a full chunk
   static constexpr int FPT = (NF + PROD - 1) / PROD;                               // … a producer thread
   // registers a thread after setmaxnreg: the launch pool THREADS × (65536 / THREADS rounded down to 8) split between the
-  // recurrence warpgroup (prod_token's ≤ 127) and the producer warpgroups
-  static constexpr int kRegLaunch = (65536 / THREADS) / 8 * 8, kRegRec = 128;
+  // recurrence warpgroup (prod_token's ≤ 127 at RM 1; RM 2 holds 16 more S values a lane: 160) and the producer warpgroups
+  static constexpr int kRegLaunch = (65536 / THREADS) / 8 * 8, kRegRec = RM == 1 ? 128 : 160;
   static constexpr int kRegProd = (THREADS * kRegLaunch - REC * kRegRec) / PROD / 8 * 8;
-  static_assert(NC >= 2 && DV % NC == 0 && R % 8 == 0 && RECW == 4, "delta_pfw: NC (the recurrence: one warpgroup)");
+  static_assert(NC >= 2 && DV % NC == 0 && R % 16 == 0 && RM <= 2, "delta_pfw: NC (the recurrence: one warpgroup)");
   static_assert(kRegProd >= 64 && REC * kRegRec + PROD * kRegProd <= THREADS * kRegLaunch, "delta_pfw: setmaxnreg");
 };
 
@@ -61,7 +76,9 @@ struct __align__(16) PfwSmem {
   uint32_t bws[3][TC][U], aws[3][TC];  // raw β / gate words, ring of 3 (with xs)
 };
 
-template <class P, int NC>
+constexpr int kPfwConv2 = 1;
+
+template <class P, int NC, int V = 0>
 __global__ void __launch_bounds__(PfwShape<P, NC>::THREADS, 1)
     pfw_kernel(Consts<P> w, In in, bf16* __restrict__ ob, State* const* __restrict__ states,
                const int* __restrict__ seq_start) {
@@ -69,7 +86,8 @@ __global__ void __launch_bounds__(PfwShape<P, NC>::THREADS, 1)
   using W = PfwShape<P, NC>;
   using Sm = PfwSmem<P, NC>;
   using Row = PfwRow<P>;
-  constexpr int TC = W::TC, U = K::U, R = W::R, CH = W::CH, DV = K::DV, QK = W::QK, VC = W::VC, REC = W::REC;
+  constexpr int TC = W::TC, U = K::U, R = W::R, RM = W::RM, CH = W::CH, DV = K::DV, QK = W::QK, VC = W::VC;
+  constexpr int REC = W::REC;
   constexpr int PROD = W::PROD, NV = W::NV, NGS = W::NGS, XC = W::XC, NFX = W::NFX, NF = W::NF, FPT = W::FPT;
   constexpr int HDV = K::H * DV, THR = W::THREADS;
   constexpr int kBarFull = 1, kBarFree = 3, kBarProd = 5;  // +stage: stage full (producers → recurrence) / free (back)
@@ -143,28 +161,71 @@ __global__ void __launch_bounds__(PfwShape<P, NC>::THREADS, 1)
   if (tid < REC) {
     // ---------------- recurrence warpgroup: dec_kernel's lane layout and arithmetic on R rows ----------------
     asm volatile("setmaxnreg.inc.sync.aligned.u32 %0;\n" ::"n"(W::kRegRec));
-    const int wp = tid >> 5, g = lane >> 3, p = lane & 7, rb = wp * 4 + g;
+    const int wp = tid >> 5, g = lane >> 3, p = lane & 7, rb = wp * (4 * RM) + g;
     float* Sg = st.S + (size_t(h) * DV + v0 + rb) * kD + p * 4;
     bf16* orow = ob + size_t(row0) * HDV + h * DV + v0 + rb;
-    float4 S[1][4];
+    float4 S[RM][4];
 #pragma unroll
-    for (int j = 0; j < 4; j++) S[0][j] = __ldcs(reinterpret_cast<const float4*>(Sg + j * 32));
+    for (int m = 0; m < RM; m++)
+#pragma unroll
+      for (int j = 0; j < 4; j++) S[m][j] = __ldcs(reinterpret_cast<const float4*>(Sg + m * (4 * kD) + j * 32));
+#ifdef PLUS_DELTA_STAMP
+    unsigned acc[kDstSlots] = {};
+    const unsigned t_start = dst_clk();
+    unsigned tp = t_start;
+    const int mode = g_dst_mode;
+#endif
     for (int c = 0; c < nch; c++) {
       const int s = c & 1, n = nrows(c), t0 = c * TC;
+#ifdef PLUS_DELTA_STAMP
+      const unsigned tw = dst_clk();
+#endif
       pf_sync(kBarFull + s, THR);
+#ifdef PLUS_DELTA_STAMP
+      tp = dst_clk(), acc[1] += tp - tw;
+#endif
       for (int i = 0; i < n; i++) {
         const Row& rw = sm.rows[s][i];
         const float e = rw.sc[Row::EG];
         const float4 ee[4] = {make_float4(e, e, e, e), make_float4(e, e, e, e), make_float4(e, e, e, e),
                               make_float4(e, e, e, e)};
-        float o[1];
-        prod_token<P, false, 1, R>(S, rw.q, rw.k, ee, rw.sc, sm.vs[s][i], rb, p, nullptr, o);
-        if (p == 0) orow[size_t(t0 + i) * HDV] = __float2bfloat16_rn(o[0]);
+        float o[RM];
+#ifdef PLUS_DELTA_STAMP
+        const unsigned ts = tp;
+        if (mode == 2) {
+#pragma unroll
+          for (int m = 0; m < RM; m++) o[m] = 0.f;
+        } else {
+          prod_token_st<P, RM, R>(S, rw.q, rw.k, ee, rw.sc, sm.vs[s][i], rb, p, o, tp, acc);
+        }
+#else
+        prod_token<P, false, RM, R>(S, rw.q, rw.k, ee, rw.sc, sm.vs[s][i], rb, p, nullptr, o);
+#endif
+        if (p == 0) {
+#pragma unroll
+          for (int m = 0; m < RM; m++) orow[size_t(t0 + i) * HDV + 4 * m] = __float2bfloat16_rn(o[m]);
+        }
+#ifdef PLUS_DELTA_STAMP
+        {
+          const unsigned t = dst_clk();
+          acc[8] += t - tp, acc[2] += t - ts, tp = t;
+        }
+#endif
       }
       if (c + 2 < nch) pf_arrive(kBarFree + s, THR);  // stage s read: the producers may fill it with chunk c + 2
     }
+#ifdef PLUS_DELTA_STAMP
+    acc[0] = dst_clk() - t_start;
+    if (tid == 0) {
+      unsigned* g = g_dst[blockIdx.y * gridDim.x + blockIdx.x];
 #pragma unroll
-    for (int j = 0; j < 4; j++) __stcs(reinterpret_cast<float4*>(Sg + j * 32), S[0][j]);
+      for (int i = 0; i < 9; i++) g[i] = acc[i];
+    }
+#endif
+#pragma unroll
+    for (int m = 0; m < RM; m++)
+#pragma unroll
+      for (int j = 0; j < 4; j++) __stcs(reinterpret_cast<float4*>(Sg + m * (4 * kD) + j * 32), S[m][j]);
   } else {
     // ---------------- producer warpgroups ----------------
     asm volatile("setmaxnreg.dec.sync.aligned.u32 %0;\n" ::"n"(W::kRegProd));
@@ -182,13 +243,64 @@ __global__ void __launch_bounds__(PfwShape<P, NC>::THREADS, 1)
       if (f < NF) copy_of(f, f_ro[k], f_src[k], f_ld[k], f_dst[k], f_slot[k], f_big[k]);
     }
     const int pe = pt - (PROD - 32);  // the last producer warp's lane (e^g, β): its conv pairs are the fewest
+#ifdef PLUS_DELTA_STAMP
+    unsigned pacc[8] = {};
+    const unsigned pt_start = dst_clk();
+    const int mode = g_dst_mode;
+#endif
     for (int j = 0; j < nch; j++) {
-      const int s = j & 1, bx = j % 3, n = nrows(j);
+#ifdef PLUS_DELTA_STAMP
+      unsigned tq = dst_clk(), tn;
+#define PLUS_DST_N(x) (mode == 1 && j >= 2 ? 0 : (x))  // mode 1: no preparation past chunk 1 (stale rows)
+#define PLUS_DST_P(k) (tn = dst_clk(), pacc[k] += tn - tq, tq = tn)
+#else
+#define PLUS_DST_N(x) (x)
+#define PLUS_DST_P(k) (void)0
+#endif
+      const int s = j & 1, bx = j % 3, n = PLUS_DST_N(nrows(j));
       cp_wait<1>();  // chunk j's copies (issued at the end of iteration j − 2; j + 1's may be in flight)
       pf_sync(kBarProd, PROD);  // chunk j's raw rows visible to every producer thread
+      PLUS_DST_P(1);
       if (j >= 2) pf_sync(kBarFree + s, THR);  // the recurrence is done with chunk j − 2 (stage s)
+      PLUS_DST_P(2);
       // conv + silu (dec_kernel's expression), rows 2r, 2r + 1 of a channel a thread (a window of 5 raw rows): q|k of
       // the head, own v rows
+      if constexpr ((V & kPfwConv2) != 0) {  // … of two adjacent channels c, c + 1 (c even: one segment, aligned pairs)
+        static_assert(std::is_same_v<typename P::ConvW, bf16> && CH % 2 == 0 && QK % 2 == 0 && VC % 2 == 0,
+                      "kPfwConv2: bf16 taps, even segments");
+        constexpr int CP = CH / 2;
+        auto lo = [](uint32_t w) { return __uint_as_float(w << 16); };  // bf16 → fp32, exact (= bf())
+        auto hi = [](uint32_t w) { return __uint_as_float(w & 0xffff0000u); };
+        for (int e = pt; e < (n + 1) / 2 * CP; e += PROD) {
+          const int i = 2 * (e / CP), c = 2 * (e % CP);
+          const uint4 wr = *reinterpret_cast<const uint4*>(&sm.cws[c][0]);  // taps of c, then of c + 1
+          const float4 wa = make_float4(lo(wr.x), hi(wr.x), lo(wr.y), hi(wr.y));
+          const float4 wb = make_float4(lo(wr.z), hi(wr.z), lo(wr.w), hi(wr.w));
+          const bool two = i + 1 < n;
+          uint32_t r[5];
+#pragma unroll
+          for (int k = 0; k < 4; k++) r[k] = *reinterpret_cast<const uint32_t*>(&sm.xs[bx][i + k][c]);
+          r[4] = two ? *reinterpret_cast<const uint32_t*>(&sm.xs[bx][i + 4][c]) : 0u;  // 0u: +0.f, delta_pf's x4
+          float ya0, ya1, yb0, yb1;
+          if constexpr (P::kConv == Conv::fma) {
+            ya0 = conv_silu_fma(lo(r[0]), lo(r[1]), lo(r[2]), lo(r[3]), wa);
+            ya1 = conv_silu_fma(lo(r[1]), lo(r[2]), lo(r[3]), lo(r[4]), wa);
+            yb0 = conv_silu_fma(hi(r[0]), hi(r[1]), hi(r[2]), hi(r[3]), wb);
+            yb1 = conv_silu_fma(hi(r[1]), hi(r[2]), hi(r[3]), hi(r[4]), wb);
+          } else {
+            ya0 = conv_silu_bfp(lo(r[0]), lo(r[1]), lo(r[2]), lo(r[3]), wa);
+            ya1 = conv_silu_bfp(lo(r[1]), lo(r[2]), lo(r[3]), lo(r[4]), wa);
+            yb0 = conv_silu_bfp(hi(r[0]), hi(r[1]), hi(r[2]), hi(r[3]), wb);
+            yb1 = conv_silu_bfp(hi(r[1]), hi(r[2]), hi(r[3]), hi(r[4]), wb);
+          }
+          float* d0 = c < kD ? &sm.rows[s][i].q[c] : c < QK ? &sm.rows[s][i].k[c - kD] : &sm.vs[s][i][c - QK];
+          *reinterpret_cast<float2*>(d0) = make_float2(ya0, yb0);
+          if (two) {
+            float* d1 = c < kD ? &sm.rows[s][i + 1].q[c] : c < QK ? &sm.rows[s][i + 1].k[c - kD] : &sm.vs[s][i + 1][c - QK];
+            *reinterpret_cast<float2*>(d1) = make_float2(ya1, yb1);
+          }
+        }
+      } else
       for (int e = pt; e < (n + 1) / 2 * CH; e += PROD) {
         const int i = 2 * (e / CH), c = e % CH;
         float4 wc;
@@ -216,6 +328,7 @@ __global__ void __launch_bounds__(PfwShape<P, NC>::THREADS, 1)
         }
       }
       pf_sync(kBarProd, PROD);
+      PLUS_DST_P(3);
       // l2norm (l2_gram's expressions), a (row, vector) a warp
       for (int task = pw; task < n * NV; task += W::PRODW) {
         const int i = task / NV, vv = task % NV;
@@ -239,6 +352,7 @@ __global__ void __launch_bounds__(PfwShape<P, NC>::THREADS, 1)
         reinterpret_cast<float4*>(vec)[lane] = x;
       }
       pf_sync(kBarProd, PROD);
+      PLUS_DST_P(4);
       // Gram scalars (l2_gram's warp_sum(dot4(·, ·)) on the normalized vectors), a (row, scalar) a warp
       for (int task = pw; task < n * NGS; task += W::PRODW) {
         const int i = task / NGS, gs = task % NGS;
@@ -256,6 +370,7 @@ __global__ void __launch_bounds__(PfwShape<P, NC>::THREADS, 1)
         const float v = warp_sum(dot4(ka, kb));
         if (lane == 0) sm.rows[s][i].sc[idx] = v;
       }
+      PLUS_DST_P(5);
       pf_arrive(kBarFull + s, THR);  // stage s of chunk j written (by this thread): the recurrence may read it
       if (j + 2 < nch) {  // chunk j + 2 into ring slot (j + 2) % 3 = chunk j − 1's (read by its conv, before this point)
         const int t0 = (j + 2) * TC, n2 = nrows(j + 2), sl = (j + 2) % 3;
@@ -265,7 +380,18 @@ __global__ void __launch_bounds__(PfwShape<P, NC>::THREADS, 1)
             cpa(f_dst[k] + uint32_t(sl) * f_slot[k], f_src[k] + size_t(row0 + t0 + f_ro[k]) * f_ld[k], f_big[k]);
       }
       cp_commit();  // one group an iteration (maybe empty)
+      PLUS_DST_P(6);
     }
+#undef PLUS_DST_P
+#undef PLUS_DST_N
+#ifdef PLUS_DELTA_STAMP
+    pacc[0] = dst_clk() - pt_start;
+    if (lane == 0 && (pw == 0 || pw == W::PRODW - 1)) {
+      unsigned* g = g_dst[blockIdx.y * gridDim.x + blockIdx.x] + (pw == 0 ? 16 : 24);
+#pragma unroll
+      for (int i = 0; i < 7; i++) g[i] = pacc[i];
+    }
+#endif
     {  // new conv state = x(T−3 … T−1) = rows n … n+2 of the last chunk (q|k by cluster rank 0, v rows by their owner)
       const int bx = (nch - 1) % 3, n = nrows(nch - 1);
       for (int i = pt; i < 3 * (CH / 8); i += PROD) {
@@ -320,15 +446,14 @@ __global__ void __launch_bounds__(256) pfw_norm_kernel(Consts<P> w, In in, bf16*
 // One layer, B sequences (seq_start [B+1], states [B] device), M rows: the recurrence (a head on NC CTAs) writes o to
 // core, then the norm. Opts in to its shared memory on the first call (make that call outside a graph capture, e.g. at
 // warm-up). Needs H·B clusters of NC co-resident for the speed (one wave); the result does not depend on it.
-template <class P, int NC>
-void launch_pfw(const Consts<P>& w, const In& in, bf16* core, bf16* o_tap, State* const* states, const int* seq_start,
-                int B, int M, cudaStream_t s) {
-  if (B <= 0 || M <= 0) return;
+template <class P, int NC, int V>
+void launch_pfw_v(const Consts<P>& w, const In& in, bf16* core, bf16* o_tap, State* const* states,
+                  const int* seq_start, int B, int M, cudaStream_t s) {
   using W = PfwShape<P, NC>;
   constexpr int smem = int(sizeof(PfwSmem<P, NC>));
   static_assert(smem <= kSmemBlock, "delta_pfw: shared memory");
   static const bool attr = [] {
-    CUDA_CHECK(cudaFuncSetAttribute(pfw_kernel<P, NC>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+    CUDA_CHECK(cudaFuncSetAttribute(pfw_kernel<P, NC, V>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
     return true;
   }();
   (void)attr;
@@ -342,10 +467,24 @@ void launch_pfw(const Consts<P>& w, const In& in, bf16* core, bf16* o_tap, State
   at[0].val.clusterDim.x = NC, at[0].val.clusterDim.y = 1, at[0].val.clusterDim.z = 1;
   cfg.attrs = at;
   cfg.numAttrs = 1;
-  CUDA_CHECK(cudaLaunchKernelEx(&cfg, pfw_kernel<P, NC>, w, in, core, states, seq_start));
+#ifdef PLUS_DELTA_STAMP
+  const int dmode = dst_begin();
+#endif
+  CUDA_CHECK(cudaLaunchKernelEx(&cfg, pfw_kernel<P, NC, V>, w, in, core, states, seq_start));
+#ifdef PLUS_DELTA_STAMP
+  dst_end(dmode, P::kH * NC * B, NC, P::kH, B == 1 ? M : -1, W::TC);
+#endif
   const int warps = M * P::kH;
   pfw_norm_kernel<P><<<(warps + 7) / 8, 256, 0, s>>>(w, in, core, o_tap, M);
   CUDA_CHECK(cudaGetLastError());
+}
+// v: the variant (kPfwConv2; 0 = the base form)
+template <class P, int NC>
+void launch_pfw(const Consts<P>& w, const In& in, bf16* core, bf16* o_tap, State* const* states, const int* seq_start,
+                int B, int M, cudaStream_t s, int v = 0) {
+  if (B <= 0 || M <= 0) return;
+  if (v & kPfwConv2) return launch_pfw_v<P, NC, kPfwConv2>(w, in, core, o_tap, states, seq_start, B, M, s);
+  launch_pfw_v<P, NC, 0>(w, in, core, o_tap, states, seq_start, B, M, s);
 }
 
 }  // namespace delta

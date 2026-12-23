@@ -389,6 +389,8 @@ if COPY_SHARED and not hasattr(eng, "spec_round_copy"):
     qlog.warn("serve", "decode.copy_shared: this engine has no spec_round_copy — copies stay in rounds of one request")
 if sv["checkpoint_inside"] and not hasattr(eng, "fill_ckpt"):
     qlog.warn("serve", "server.checkpoint_inside: this engine has no fill_ckpt — a planned checkpoint ends the fill")
+if sv["checkpoint_last"] and not hasattr(eng, "ckpt_save_at"):
+    qlog.warn("serve", "server.checkpoint_last: this engine has no ckpt_save_at — the prompt's last row runs alone")
 # P125: last thing before serving (after draft_init when the server drafts): every rank runs the serving paths once
 # (with draft rounds: logit_rows = slots × (block + 1) ≥ 2 · slots), so their lazy allocations are taken, then the pool
 # takes the room left (the same chunk count on all)
@@ -409,6 +411,7 @@ sched = Scheduler(m, chat.eos, sv["slots"], sv["context"], sv["chunk"], think_en
                   ckpt_at_lcp=getattr(model, "CKPT_AT_LCP", False),
                   chunk_big=getattr(model, "CHUNK_BIG", 0), pack=bool(sv["prefill_pack"]),
                   ck_inside=bool(sv["checkpoint_inside"]), gather_ms=float(sv["prefill_gather_ms"]),
+                  ck_last=bool(sv["checkpoint_last"]),
                   pack_rows=int(sv["prefill_pack_rows"]), gather_idle_ms=float(sv["prefill_gather_idle_ms"]),
                   decode_rounds=int(sv["decode_rounds"]), prediction=PRED)
 SERVED = sv["served_name"] or names.SERVED  # the model name in the API (empty setting: plus.toml served)

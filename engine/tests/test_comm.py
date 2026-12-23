@@ -4,8 +4,9 @@
 Common (core/comm, kernels/comm through the engine's Comm; no weights): tools/common_check.sh runs --parts bits when
 kernels/comm, core/comm.* or core/transport.h change (TP2, beside test_frame); exit 1 when a bits check fails.
 Parts:
-  bits     all-reduce bf16 / fp32 (LL, fused, large paths; P077 on/off) and row-piece all-gathers (P076, LL / fused /
-           large, plain and async P075) against NCCL and the expected values — bitwise
+  bits     all-reduce bf16 / fp32 (LL, fused, large paths; P077 on/off), row-piece all-gathers (P076, LL / fused /
+           large, plain and async P075) and P710 row exchanges (the pair's half-bytes form) against NCCL and the
+           expected values — bitwise
   dec      the decode / verify step's collectives at M = 1 / 4 / 8: µs per call back-to-back and behind a weight-stream
            stand-in, the transport's phase times (RdmaAR::probe), the step totals; --dec-variants to compare
   lat      decode sizes: µs per call back-to-back, and the cost added behind a weight-stream stand-in kernel (the way
@@ -198,6 +199,49 @@ if "bits" in PARTS:
                 m.set_patch(k, v)
             run(name)
         run("async", True)
+    # P710 row exchange (comm.h exchange_rows): rank r's part = rows [r·h, (r+1)·h) ∩ [0, M), h = ⌈M / 2⌉. Checked: the
+    # own slot = this rank's pieces in every row, the peer's slot = the peer's pieces in the own part; elsewhere the peer
+    # slot keeps its sentinel — over RDMA but one row on rank 1 when M is odd (row h − 1, the peer's bytes); NCCL: the
+    # gather (every row). Shapes: LL / fused / large (P131 copy engines from 1 MiB async, 16 MiB plain) paths, odd M,
+    # and the DSA partials' form (Nano: fp32 [M, 4096] → [M, 2·4096] and lse [M, 16] → [M, 32], not in place; Flash's
+    # 8192 + 32: a lane's half over the 32 MiB staging — two calls), and an in-place piece (src = the own slot)
+    for M, widths in ((1, (512, 1024)), (5, (512, 1024)), (64, (2048, 512)), (301, (4096, 1024)),
+                      (2048, (16384, 64)), (2047, (16384, 64)), (2048, (32768, 128))):
+        def xrun(name, async_=False, inplace=False):
+            h = (M + 1) // 2
+            lo, hi = a.rank * h, min(M, (a.rank + 1) * h)
+            src = [gen(M * w // 4, a.rank, 13 + j, torch.float32).view(torch.uint8).view(M, w) for j, w in enumerate(widths)]
+            peer = [gen(M * w // 4, 1 - a.rank, 13 + j, torch.float32).view(torch.uint8).view(M, w)
+                    for j, w in enumerate(widths)]
+            D = [torch.full((M, 2 * w), 0x5A, dtype=torch.uint8, device=dev) for w in widths]
+            if inplace:  # piece 0's source is its own slot
+                D[0][:, a.rank * widths[0]:(a.rank + 1) * widths[0]] = src[0]
+                s0 = D[0][:, a.rank * widths[0]:(a.rank + 1) * widths[0]]
+            else:
+                s0 = src[0]
+            m.join(m.xg([s0, src[1]], D, [0, 0], list(widths), M, async_))
+            torch.cuda.synchronize()
+            ok, extra = True, 0
+            for j, w in enumerate(widths):
+                own = D[j][:, a.rank * w:(a.rank + 1) * w]
+                pv = D[j][:, (1 - a.rank) * w:(2 - a.rank) * w]
+                ok = ok and torch.equal(own, src[j]) and torch.equal(pv[lo:hi], peer[j][lo:hi])
+                out = torch.ones(M, dtype=torch.bool, device=dev)
+                out[lo:hi] = False
+                eqp, sen = (pv == peer[j]).all(dim=1), (pv == 0x5A).all(dim=1)
+                ok = ok and bool((eqp | sen)[out].all())
+                if j == 0:
+                    extra = int(eqp[out].sum())
+            lim = M - (hi - lo) if name == "nccl" else (1 if (a.rank == 1 and M % 2) else 0)
+            check(ok and extra <= lim, f"exchange M={M} widths={widths} {name}{' in place' if inplace else ''}"
+                  f" (peer rows outside the own part {extra}, ≤ {lim})")
+        for name, pat in (("nccl", {"rdma_gather": False}), ("rdma", {"rdma_gather": True, "ar_pdl": False}),
+                          ("rdma+pdl", {"rdma_gather": True, "ar_pdl": True})):
+            for k, v in pat.items():
+                m.set_patch(k, v)
+            xrun(name)
+        xrun("async", True)
+        xrun("async", True, True)
     # flat all-gather (logits rows: R × 100608 fp32 per rank; P800's 520-byte candidate rows: 8-byte aligned, LL)
     for R, w in ((1, 100608), (4, 100608), (33, 100608), (1, 130), (3, 130), (16, 130)):
         x = gen(R * w, a.rank, 9, torch.float32)

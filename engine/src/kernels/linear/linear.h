@@ -151,7 +151,8 @@ void lin_q8_tile(int t);
 void lin_p114_warps(int w);
 // Tests only: P2924 lin_mid (NVFP4, split 1, ≥ 2 tiles an SM, 17 … 256 rows: one wave of balanced CTAs — same bits).
 // lin_mid_cands: its launch shapes for (L, M) as {NT, k32 blocks a stage, stages, CTAs an SM, row groups, column parts,
-// warps a CTA, 1 if the rule's choice}; lin_mid_force: −1 = the rule's choice, ≥ 0 = that candidate (while the patch is
+// warps a CTA, 1 if the rule's choice, the row groups' multiple of ⌈M / 64⌉ (P900 tune's pick 10 · it + CTAs an SM)};
+// lin_mid_force: −1 = the rule's choice, ≥ 0 = that candidate (while the patch is
 // on; any M ≥ 1). Tests only: P004's NVFP4 tile forced 2 = Small with 5 stages (lin_p004_tile).
 #define PLUS_LIN_MID 1
 std::vector<std::vector<int>> lin_mid_cands(const Lin& L, int M, bool f32);

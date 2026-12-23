@@ -204,6 +204,11 @@ checkpoint_every = 8192
 # the step there — the same checkpoint bytes, one step fewer a prompt. false (or an engine without the call): the step
 # ends at the point. The model turns it on.
 checkpoint_inside = false
+# P146's prompt-end checkpoint (before the prompt's last row) saved after the prompt's last step, which then reads the
+# last row too (the engine's optional ckpt_save_at) — instead of a step that ends before the last row and a step of the
+# last row alone: one step fewer a prompt read alone (its first token sooner), the same tokens and checkpoint point.
+# false (or an engine without the call): the last row runs as a step of its own. The model turns it on.
+checkpoint_last = false
 # Measurement: wait for every prefill chunk and log one [prefill] line a request — the time to first token a cold
 # prompt of 8K / 32K / 128K / 256K / 512K / its own length would take (one long read gives the whole curve).
 # Costs a sync a chunk; off for serving.

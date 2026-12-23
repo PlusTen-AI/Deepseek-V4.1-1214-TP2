@@ -318,6 +318,7 @@ class Req:
         # fill was marked: only that piece reads it); else ≤ pf
         self.more_to = 0
         self.ck_plan = []  # P146: planned checkpoint points of this read (last message start, CKPT_TAIL before the end)
+        self.ck_after = 0  # server.checkpoint_last: the prompt-end point saved after the last piece's step (_piece)
         # P146: the prompt-end checkpoint this many rows before len − 1 (0: at len − 1) — the prompt's last tokens a next
         # turn renders otherwise (MODEL: chat Rendered.tail, e.g. a thinking-off form a next turn does not repeat; with
         # tool_choice forced tokens after it, those too): a next turn then restores right before them, not at an earlier
@@ -427,7 +428,7 @@ class Scheduler:
                  prefill_shortest=0,
                  decode_chunk=0, msg_start=(), think_open=None, think_other=(),
                  think_answer=None, ckpt_align=1, ckpt_at_lcp=False, chunk_big=0, copy_shared=0, pack=False, ck_inside=False,
-                 gather_ms=0, pack_rows=0, gather_idle_ms=0, decode_rounds=1, prediction=0):
+                 gather_ms=0, ck_last=False, pack_rows=0, gather_idle_ms=0, decode_rounds=1, prediction=0):
         self.eng, self.eos, self.ctx, self.chunk = eng, set(eos), ctx, chunk
         # server.prefill_pack: the pieces of several prompts being read in one call (_pack; the engine gives a row the
         # same bits whatever rows share its step — docs/iface.md §1.3)
@@ -446,6 +447,10 @@ class Scheduler:
         # server.checkpoint_inside: a planned checkpoint point saved inside the fill that reads past it (the engine's
         # optional fill_ckpt) instead of ending the fill there
         self.ck_in = bool(ck_inside) and hasattr(getattr(eng, "eng", eng), "fill_ckpt")
+        # server.checkpoint_last: P146's prompt-end checkpoint at len − 1 saved after the prompt's last step, which then
+        # reads the last row too (the engine's optional ckpt_save_at), instead of a fill ending at len − 1 and a step of
+        # the last row alone — a prompt read alone, the point len − 1 (ck_back 0)
+        self.ck_last = bool(ck_last) and hasattr(getattr(eng, "eng", eng), "ckpt_save_at")
         # MODEL: server/model.py CKPT_ALIGN (default 1: no change) — prompt cuts (chunk ends, decode_chunk pieces, the
         # prompt-end checkpoint before the last rows, planned checkpoint points) at positions that are multiples of it,
         # so a restored prefix and a fresh prefill split the same row groups (e.g. GLM-5.3: the prefill attention's row
@@ -779,12 +784,13 @@ class Scheduler:
         k = min(c)[1]
         return self.ck_of[k], k
 
-    def _ck_take(self, s, mid=False):
+    def _ck_take(self, s, mid=False, q=None):
         """A checkpoint of slot s at its history: a prompt-end one (before a prompt's last row, a planned point) or,
         mid, a prefill chunk's end — its buffer and chunks as _ck_buf finds them (a prompt-end one gets room as a
         request does; a chunk-end one only from older chunk-end ones); else none. Then s's chunk-end checkpoints below
-        it are thinned (_ck_thin)."""
-        q = len(s.hist)
+        it are thinned (_ck_thin). q (server.checkpoint_last): the point len − 1 of a prompt whose last step just read
+        past it (the engine's ckpt_save_at; s.hist not yet moved on)."""
+        at, q = q, len(s.hist) if q is None else q
         # (any length: a short prompt's end is where its next turn leaves the history — the template drops the
         # reply's reasoning unless thinking is preserved — and the chunks come back first when the pool is short)
         if not self.ck_n or q < 1 or any(p == q for p, _ in s.ck.values()):
@@ -792,7 +798,7 @@ class Scheduler:
         k = self._ck_buf(self.peek.ckpt_need(q), s, not mid)
         if k is None:
             return
-        if self.eng.ckpt_save(s.i, k):
+        if self.eng.ckpt_save(s.i, k) if at is None else self.eng.ckpt_save_at(s.i, k, at):
             self._ck_new(s, k, q, mid)
         else:  # (the buffer is empty)
             self.ck_of.pop(k, None)
@@ -956,10 +962,12 @@ class Scheduler:
         return ([r.temp for r in rs], [r.top_k for r in rs], [r.top_p for r in rs], [r.min_p for r in rs],
                 [r.seed for r in rs], ctrs, [r.pen[0] for r in rs], [r.pen[1] for r in rs], [r.pen[2] for r in rs])
 
-    def _piece(self, r, inside=True):
+    def _piece(self, r, inside=True, last=False):
         """The next piece of r's prompt → (c0, c1, end1, plan, ins): rows [c0, c1); end1: P146's checkpoint at
         len − 1 after it; plan: the planned checkpoint point it ends at (0: none); ins: the planned point saved inside
-        the fill (server.checkpoint_inside, the engine's fill_ckpt; 0: none). Chunks of server.chunk rows from where it
+        the fill (server.checkpoint_inside, the engine's fill_ckpt; 0: none). last (a piece read alone) with
+        server.checkpoint_last: the prompt's last piece is not cut at len − 1 — r.ck_after = len − 1, the point saved
+        after its step (0: none). Chunks of server.chunk rows from where it
         starts reading; with server.decode_chunk, while other requests decode, a piece of one (MIN_PIECE ≤ rows, the
         chunk's rest ≥ MIN_PIECE) — the chunk-end checkpoints only at a chunk's end, so the same steps' worth as reading
         it whole; a planned checkpoint point (P146) ends the fill there — or, inside (a fill of one prompt), is saved
@@ -987,7 +995,10 @@ class Scheduler:
         # (a checkpoint at the prompt's end can't serve it: its last row must run again for its logits)
         end1 = self.ck_n and len(P) >= 2 and c1 == len(P)
         q = self._end_ck(r)  # (CKPT_ALIGN: the largest aligned point ≤ len(P) − 1 − ck_back; the rows after it run
-        if end1 and q > c0:  # as the last step — A 1, ck_back 0: len(P) − 1)
+        # server.checkpoint_last: a lone prompt's last piece reads its last row too, the checkpoint at len − 1 saved
+        # after it (ckpt_save_at) — no prompt log-probabilities (their rows are read step by step)
+        r.ck_after = q if last and end1 and self.ck_last and q == len(P) - 1 and q > c0 and r.lp is None else 0
+        if end1 and q > c0 and not r.ck_after:  # as the last step — A 1, ck_back 0: len(P) − 1)
             c1 = q
         # P146: a planned point inside the chunk or at its end: the fill ends there (a point is before the last row) —
         # server.checkpoint_inside: a point strictly inside the fill is saved inside it instead (the engine's fill_ckpt),
@@ -997,7 +1008,7 @@ class Scheduler:
         if inside and plan and self.ck_in and plan < c1 < len(P):
             ins, plan = plan, min((d for d in r.ck_plan if plan < d <= c1 and d < len(P) - 1), default=0)
         if plan:
-            c1, end1 = plan, False
+            c1, end1, r.ck_after = plan, False, 0
         return c0, c1, end1, plan, ins
 
     def _end_ck(self, r):
@@ -1051,7 +1062,7 @@ class Scheduler:
     def _prefill_chunk(self, r):
         """The next piece of r's prompt (_piece), read alone: a fill — or its last rows: the first token"""
         s, P = r.slot, r.prompt
-        c0, c1, end1, plan, ins = self._piece(r)
+        c0, c1, end1, plan, ins = self._piece(r, last=True)
         n = c1 - c0
         self._flush()
         if getattr(P, "media", None):  # image / video rows of this chunk: the tower's embeddings (server/media.py)
@@ -1079,10 +1090,12 @@ class Scheduler:
                 self.peek.sync()
             self._filled(r, c0, c1, end1, plan, time.time(), more)
             return
-        if end1:
+        if end1 and not r.ck_after:
             self._ck_take(s)  # P146: at len(P) − 1 (the prompt's rest was one row: no fill before it)
         if self.block:  # draft rounds: a plain step (its logits row gathered), the first token and the first drafts from it
             self.eng.step(iface.LAST, P[c0:c1], list(range(c0, c1)), [s.i], [0, n], False, [])
+            if r.ck_after:  # server.checkpoint_last: at len(P) − 1, before the first drafts write past the prompt
+                self._ck_take(s, q=r.ck_after)
             if r.lp is not None:  # (before the first drafts: a drafter may run through the step's buffers)
                 self._lp_rows(r, c0, c1, -1)
             self._gm_send([r])
@@ -1090,6 +1103,8 @@ class Scheduler:
         else:  # (the kernels of a LAST step are the binding's table, docs/iface.md §1.3)
             self._gm_send([r])
             t = self.eng.run(iface.LAST, P[c0:c1], list(range(c0, c1)), [s.i], [0, n], *self._args([r], [len(P)]))[0]
+            if r.ck_after:
+                self._ck_take(s, q=r.ck_after)
             if r.lp is not None:
                 self._lp_rows(r, c0, c1, -1)
         self._first(r, c0, c1, t)
