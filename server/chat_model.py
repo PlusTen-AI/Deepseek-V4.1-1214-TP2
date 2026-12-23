@@ -41,8 +41,15 @@ out of its way (parse_block).
 A parameter without its string= attribute (`<｜DSML｜ parameter name="q">8</…>`, a slip the 1214 model makes — the
 official parser refuses the block): only when parse_tool_calls fails, each such parameter gets string="false" when its
 value is strict finite JSON and string="true" otherwise, and the block is parsed again (the behaviour of dsgx10's
-frontend/src/encoding.rs format_param_value — NOTICE; no code taken). Anything else the official parser refuses stays
-text as before.
+frontend/src/encoding.rs format_param_value — NOTICE; no code taken). A V3.2 block ("\\n\\n<｜DSML｜function_calls"
+… "</｜DSML｜function_calls>", unspaced invoke / parameter tags — a prompt example copied, Mia 2x issue #266): only when
+parse_tool_calls fails, the tags get the encoder's spacing (the parameters only when none of the block is spaced
+already: all unspaced or all spaced, as Mia 2x patch 0116) and the block is parsed again. A string="false" value that
+is not strict JSON (parse_tool_calls takes it and writes arguments that are not JSON): that parameter is read as
+string="true", its value text (vLLM's and SGLang's DeepSeek parsers: json.loads, else the literal text). Each fallback
+logs one qlog warning. An unspaced parameter tag inside a V4.1 " calls" block stays refused (text): no other server
+takes it (SGLang drops the invoke, vLLM the parameter, Mia 2x refuses a mixed spelling). Anything else the official
+parser refuses stays text as before.
 
 P808 tool_grammar (common server/grammar.py, xgrammar in the image): Chat.call_grammar / grammar_vocab give the call
 block in the encoder's own spelling (encoding.py:566-574, 662-693 — not xgrammar's built-in DeepSeek styles, whose
@@ -76,7 +83,8 @@ OFF_CLOSES_THINK = False
 DSML = enc.dsml_token
 EOS = enc.eos_token
 BLOCKS = ((f"\n\n<{DSML}{enc.tool_calls_block_name}", f"</{DSML}{enc.tool_calls_block_name}>"),  # " calls"
-          (f"\n\n<{DSML} tool_calls", f"</{DSML} tool_calls>"))                                  # V4's name (hn 0095)
+          (f"\n\n<{DSML} tool_calls", f"</{DSML} tool_calls>"),                                 # V4's name (hn 0095)
+          (f"\n\n<{DSML}function_calls", f"</{DSML}function_calls>"))                           # V3.2's (Mia 2x 0116)
 INVOKE = f"<{DSML}{enc.tool_call_tag_name}"  # " invoke"
 PARAM = f"{DSML}{enc.tool_parameter_tag_name}"  # " parameter"
 
@@ -88,8 +96,15 @@ _LIT = "\udc05"  # a value's written (BPE) ｜DSML｜ while the encoder's parser
 M_EOS, M_THINK, M_THINK_END, M_DSML = MARK[EOS], MARK[THINK], MARK[THINK_END], MARK[DSML]
 M_BLOCKS = tuple((s.replace(DSML, M_DSML), e.replace(DSML, M_DSML)) for s, e in BLOCKS)
 M_INVOKE = INVOKE.replace(DSML, M_DSML)
+M_INVOKE_V32 = f"<{M_DSML}invoke"  # (V3.2's unspaced invoke)
 # a parameter header written without string= (in the encoder parser's text: tags' DSML as letters, values' as _LIT)
 _NO_STRING = re.compile(f'(<{PARAM} name="[^"]*")>(.*?)(</{PARAM}>)', flags=re.DOTALL)
+# a string="false" parameter (its value checked for strict JSON)
+_TYPED = re.compile(f'(<{PARAM} name="[^"]*" string=)"false"(>)(.*?)(</{PARAM}>)', flags=re.DOTALL)
+# V3.2's unspaced tags (in a function_calls block only): invoke always, parameter when every one of the block's is so
+_V32_INVOKE = re.compile(f"(</?{DSML})(invoke)\\b")
+_V32_PARAM = re.compile(f"(</?{DSML})(parameter)\\b")
+_V4_PARAM = f"{DSML}{enc.tool_parameter_tag_name}"
 
 
 def _strict_json(v):
@@ -117,20 +132,52 @@ def _fill_string(text):
     return _NO_STRING.sub(lambda m: f'{m[1]} string="{"false" if _strict_json(m[2]) else "true"}">{m[2]}{m[3]}', text)
 
 
-def parse_block(marked):
+def _v32_spaced(text):
+    """a V3.2 function_calls block's inside in the encoder's spacing: <｜DSML｜invoke → <｜DSML｜ invoke, and
+    <｜DSML｜parameter → <｜DSML｜ parameter when no parameter of the block is spaced already (Mia 2x 0116: all
+    unspaced or all spaced, never mixed — a mixed block is left as it is, which the official parser refuses)"""
+    text = _V32_INVOKE.sub(r"\1 \2", text)
+    if _V4_PARAM not in text:
+        text = _V32_PARAM.sub(r"\1 \2", text)
+    return text
+
+
+def _typed_as_text(text):
+    """the block's text with each string="false" parameter whose value is not strict JSON made string="true" (its
+    value taken as text, as vLLM's and SGLang's DeepSeek parsers do)"""
+    return _TYPED.sub(lambda m: m[0] if _strict_json(m[3]) else f'{m[1]}"true"{m[2]}{m[3]}{m[4]}', text)
+
+
+def parse_block(marked, v32=False):
     """a call block's marked text (after its opening, up to and including its end) → the encoder's calls
     (tool_calls_to_openai_format's input); ValueError / AssertionError: a block the official parser does not take
-    (also after the string= fill)"""
+    (also after the fallbacks). Fallbacks, each only where the official parser fails (module doc): v32 (a V3.2
+    function_calls block) → the encoder's spacing; string= left out → filled; a string="false" value that is not strict
+    JSON (the official arguments would not be JSON) → text."""
     text = marked.replace(DSML, _LIT).translate(_UNMARK)
     try:
         _, _, calls = enc.parse_tool_calls(0, text)
     except (ValueError, AssertionError):
-        filled = _fill_string(text)
-        if filled == text:
-            raise
-        _, _, calls = enc.parse_tool_calls(0, filled)
-        if qlog:
-            qlog.warn("parse", "a tool parameter without string= taken (strict JSON as JSON, else text)")
+        fixed = _v32_spaced(text) if v32 else text
+        try:
+            _, _, calls = enc.parse_tool_calls(0, fixed)
+        except (ValueError, AssertionError):
+            filled = _fill_string(fixed)
+            if filled == fixed:
+                raise
+            _, _, calls = enc.parse_tool_calls(0, filled)
+            if qlog:
+                qlog.warn("parse", "a tool parameter without string= taken (strict JSON as JSON, else text)")
+            fixed = filled
+        if v32 and fixed is not text and qlog:
+            qlog.warn("parse", "a V3.2 function_calls block taken (unspaced tags read as the V4.1 ones)")
+        text = fixed
+    if not all(_strict_json(c["arguments"]) for c in calls):
+        typed = _typed_as_text(text)
+        if typed != text:
+            _, _, calls = enc.parse_tool_calls(0, typed)
+            if qlog:
+                qlog.warn("parse", 'a string="false" value that is not JSON taken as text')
     return [{k: v.replace(_LIT, DSML) if isinstance(v, str) else v for k, v in c.items()} for c in calls]
 
 
@@ -462,9 +509,10 @@ class Parser:
         if end != M_BLOCKS[0][1] and text.endswith(end):  # V4's name: parsed as the encoder's block
             text = text[:-len(end)] + M_BLOCKS[0][1]
         try:
-            calls = parse_block(text)
+            calls = parse_block(text, v32=end == M_BLOCKS[2][1])
         except (ValueError, AssertionError) as e:
-            if M_INVOKE not in self.block:  # no call begun (cut right after the opening, length): nothing to show
+            if M_INVOKE not in self.block and M_INVOKE_V32 not in self.block:  # no call begun (cut right after the
+                # opening, length): nothing to show
                 if qlog:
                     qlog.warn("parse", f"tool block without a call dropped: {e}")
                 return

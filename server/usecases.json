@@ -264,8 +264,7 @@
     ],
     "content": ""
    },
-   "why": "arguments must be a JSON object: a non-JSON value kept as a string (or prevented by the P808 tool grammar)",
-   "known": "not planned in the parser fix; hrev ② (P808 tool grammar) prevents it at generation"
+   "why": "arguments must be a JSON object: a non-JSON string=\"false\" value read as text (vLLM and SGLang DeepSeek parsers: json.loads, else the literal; Mia 2x refuses the invoke, official writes non-JSON arguments); P808 prevents it at generation"
   },
   {
    "id": "unspaced-parameter",
@@ -302,8 +301,8 @@
     ],
     "content": ""
    },
-   "why": "Mia 2x 0116 reads the unspaced tags; the official parser does not",
-   "known": "not planned in the parser fix; hrev ② (P808 tool grammar) prevents it at generation"
+   "why": "Mia 2x 0116 reads unspaced parameters only inside <｜DSML｜function_calls>; the official parser, SGLang and vLLM V4.1 do not take them in a V4.1 block",
+   "known": "refused on purpose (12-23 dsvx): no other server takes an unspaced parameter inside a V4.1 \" calls\" block (SGLang V4.1 drops the invoke, vLLM V4.1 drops the parameter, Mia 2x 0116 refuses a mixed spelling, official refuses); P808 (tool grammar) prevents it at generation"
   },
   {
    "id": "v32-function-calls-block",
@@ -334,8 +333,7 @@
     ],
     "content": ""
    },
-   "why": "Mia 2x 0116 reads it; the official parser does not",
-   "known": "not planned in the parser fix; hrev ② (P808 tool grammar) prevents it at generation"
+   "why": "Mia 2x 0116 reads it (parameters all unspaced or all spaced), SGLang V4 by its bare-invoke path; the official parser and the V4.1 parsers of SGLang / vLLM do not"
   },
   {
    "id": "v4-tool-calls-name",
