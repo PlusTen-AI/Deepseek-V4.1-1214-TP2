@@ -18,6 +18,7 @@
 #include "core/stage.h"  // sync_mode
 #include "core/weights.h"
 #include "kernels/sample/sample.h"
+#include "model/patches.h"
 
 namespace PLUS_NS {
 
@@ -879,7 +880,10 @@ void Drafter::draft(const std::vector<SpecSeq*>& seqs, Spec* sp, long max_pos, c
     }
     auto run = [&] { forward(B, hb, drawn, gc, pdl, agree, sp, s); };
     const long qs = drawn ? long(reinterpret_cast<intptr_t>(sp->qs)) : 0L;
-    const size_t nodes = graphs_.run({B, long(drawn), hb, long(pdl) | long(agree) << 1 | long(st) << 2 | long(gc) << 3, qs},
+    // (+ the patch state, as the step graphs' key: a test that switches a kernel patch in-process — the linears' P900 /
+    // P2924 picks — gets graphs of that state; serving never switches)
+    const size_t nodes = graphs_.run({B, long(drawn), hb, long(pdl) | long(agree) << 1 | long(st) << 2 | long(gc) << 3, qs,
+                                      long(std::hash<std::string>{}(patch::active()))},
                                      1, 32, s, run, [&](int) { run(); });
     if (nodes && (++gn_ & (gn_ - 1)) == 0)
       qlog::info("graph", "rank%d · draft graph %ld (B %d%s): %zu nodes", R_, gn_, B, drawn ? ", drawn" : "", nodes);

@@ -16,6 +16,16 @@
 //   sequence's last position in the step only), one partial (m, l, o) a chunk → the workspace; fold_k folds them in
 //   chunk order: M = max m_c, L = Σ l_c·ex2(m_c − M), o = Σ o_c·ex2(m_c − M) → Pol::fold_out
 // A tile in which a row sees no key is an exact no-op for that row: which rows share a CTA never changes a row's bits.
+// Decode-kind halves (a policy with kDecSplit 2 — Muse Glimmer's P2931; none other has it: their chunks as above): a
+// non-local chunk of tpc ≥ Pol::kDecSplitMin units (from the sequence's last position, as dec_tpc) as two halves at a
+// 64-key unit boundary (units [0, h) and [h, tpc) of the chunk, h = tpc / 2), each half the online softmax above from
+// (−inf, 0, 0) over its tiles in ascending order, the chunk's partial their merge (half_merge / half_o: M = max of the
+// halves that saw a key, each half weighted by ex2(m − M), L = l0·w0 + l1·w1, o = o0·w0 + o1·w1, each product and sum
+// rounded); shorter chunks as above. How the halves run never changes a bit: core_k and the decode turns kernel run
+// them in turn (at the second half's first tile a thread's first-half state goes to its stash in the workspace — L2,
+// A.px: 17 float4 a thread of the launch, element-major — and comes back at the item's end: no registers held across
+// the second half); the turns kernel's cluster form runs them on a cluster's two CTAs and merges through an L2 exchange
+// behind a cluster barrier (dec_turns.cuh).
 //
 // The policy (template argument Pol, the model's; functions static __device__ __forceinline__):
 //   Args                         the kernel's arguments (by value): R (pos, slot, seq [B + 1], M, B), q, ldq, kv (pages:
@@ -29,6 +39,8 @@
 //   kNv4KHalves                  NVFP4 rows only (kFmtNvfp4): the K rows' block map (dev.cuh nv4_sword)
 //   kRel, kDRel, kRelExtent      the relative bias (Inkling): r · P[:, d] for distances d < kRelExtent (local: any)
 //   kDecPf                       decode-kind: the tiles kDecPf ahead of the cp.async ring requested into L2 (0: none)
+//   kDecSplit (optional, 0)      decode-kind: 2 = a non-local chunk of ≥ kDecSplitMin units as two halves (above) —
+//                                Args then has px (the stash / exchange rows, dec_x_bytes); absent or 0: none
 //   int stages(int KF, bool PF)  cp.async stages of a tile
 //   int row_bytes<KF>(A)         bytes of a KV row (K [KvH] ‖ V [KvH], or the INT4 / NVFP4 record)
 //   pf_out(A, O, m, l, hr, srow, qh, t4)              prefill-kind: row hr of the warp's (qh, srow) — its final y
@@ -45,6 +57,9 @@
 // second reads from L2). The same items.
 #pragma once
 #include <cuda_runtime.h>
+
+#include <climits>
+#include <type_traits>
 
 #include "core/cache.h"
 #include "core/common.h"
@@ -71,6 +86,101 @@ __device__ __forceinline__ int dec_tpc(bool local, int pend) {
 template <class Pol>
 __device__ __forceinline__ int dec_clo(bool local, int p0, int tpc) {
   return local ? (max(0, p0 - (Pol::kWindow - 1)) / Pol::kTile) / tpc : 0;
+}
+// decode-kind halves (above): the policy's kDecSplit (0 when it has none); a chunk's units in its first half (0: none)
+template <class P, class = void>
+struct split_of {
+  static constexpr int v = 0;
+};
+template <class P>
+struct split_of<P, std::void_t<decltype(P::kDecSplit)>> {
+  static constexpr int v = P::kDecSplit;
+};
+template <class Pol>
+__device__ __forceinline__ int dec_half(bool local, int tpc) {
+  static_assert(split_of<Pol>::v == 0 || split_of<Pol>::v == 2, "kDecSplit: 0 or 2 halves");
+  if constexpr (split_of<Pol>::v == 0) return 0;
+  else return !local && tpc >= Pol::kDecSplitMin ? tpc / 2 : 0;
+}
+// a row's two half states (first, second) → the chunk's M, L and each half's o weight (a half without a key: l = 0)
+__device__ __forceinline__ void half_merge(float m0, float l0, float m1, float l1, float& M, float& L, float& w0,
+                                           float& w1) {
+  M = fmaxf(l0 > 0.f ? m0 : -INFINITY, l1 > 0.f ? m1 : -INFINITY);
+  w0 = l0 > 0.f ? ex2a(m0 - M) : 0.f;
+  w1 = l1 > 0.f ? ex2a(m1 - M) : 0.f;
+  L = __fadd_rn(__fmul_rn(l0, w0), __fmul_rn(l1, w1));
+}
+__device__ __forceinline__ float half_o(float o0, float w0, float o1, float w1) {
+  return __fadd_rn(__fmul_rn(o0, w0), __fmul_rn(o1, w1));
+}
+// (the stash's lines kept in L2 — createpolicy evict_last on the stores, evict_first on the loads: read once)
+__device__ __forceinline__ uint64_t l2_policy_last() {
+  uint64_t p;
+  asm volatile("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(p));
+  return p;
+}
+__device__ __forceinline__ uint64_t l2_policy_first() {
+  uint64_t p;
+  asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(p));
+  return p;
+}
+__device__ __forceinline__ void st_l2(float4* p, float4 v, uint64_t pol) {
+  asm volatile("st.global.L1::no_allocate.L2::cache_hint.v4.f32 [%0], {%1, %2, %3, %4}, %5;" ::"l"(p), "f"(v.x),
+               "f"(v.y), "f"(v.z), "f"(v.w), "l"(pol)
+               : "memory");
+}
+__device__ __forceinline__ float4 ld_l2(const float4* p, uint64_t pol) {
+  float4 v;
+  asm volatile("ld.global.L1::no_allocate.L2::cache_hint.v4.f32 {%0, %1, %2, %3}, [%4], %5;"
+               : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
+               : "l"(p), "l"(pol)
+               : "memory");
+  return v;
+}
+// in-turn halves: a thread's first-half state (O[16][4], then m0, m1, l0, l1) → its stash (17 float4, L2: element x at
+// xs[x·st] — xs = the stash + the thread's index in the launch, st = the launch's threads: a warp's stores and loads
+// 512 contiguous bytes), the state reset for the second half; at the item's end merge(stash, current) → current. A
+// second half without a tile: half_alone (merge(current, (−inf, 0, 0)) — the cluster form's merge with an empty half,
+// the same operations)
+__device__ __forceinline__ void half_put(float4* xs, size_t st, float m[2], float l[2], float O[16][4]) {
+  const uint64_t pol = l2_policy_last();
+#pragma unroll
+  for (int x = 0; x < 16; ++x) {
+    st_l2(xs + x * st, make_float4(O[x][0], O[x][1], O[x][2], O[x][3]), pol);
+    O[x][0] = O[x][1] = O[x][2] = O[x][3] = 0.f;
+  }
+  st_l2(xs + 16 * st, make_float4(m[0], m[1], l[0], l[1]), pol);
+  m[0] = m[1] = -INFINITY, l[0] = l[1] = 0.f;
+}
+__device__ __forceinline__ void half_get(const float4* xs, size_t st, float m[2], float l[2], float O[16][4]) {
+  const uint64_t pol = l2_policy_first();
+  const float4 q = ld_l2(xs + 16 * st, pol);
+  const float m0[2] = {q.x, q.y}, l0[2] = {q.z, q.w};
+  float w0[2], w1[2];
+#pragma unroll
+  for (int hr = 0; hr < 2; ++hr) half_merge(m0[hr], l0[hr], m[hr], l[hr], m[hr], l[hr], w0[hr], w1[hr]);
+#pragma unroll
+  for (int x = 0; x < 16; ++x) {
+    const float4 v = ld_l2(xs + x * st, pol);
+    O[x][0] = half_o(v.x, w0[0], O[x][0], w1[0]), O[x][1] = half_o(v.y, w0[0], O[x][1], w1[0]);
+    O[x][2] = half_o(v.z, w0[1], O[x][2], w1[1]), O[x][3] = half_o(v.w, w0[1], O[x][3], w1[1]);
+  }
+}
+__device__ __forceinline__ void half_alone(float m[2], float l[2], float O[16][4]) {
+  float w0[2], w1[2];
+#pragma unroll
+  for (int hr = 0; hr < 2; ++hr) half_merge(m[hr], l[hr], -INFINITY, 0.f, m[hr], l[hr], w0[hr], w1[hr]);
+#pragma unroll
+  for (int x = 0; x < 16; ++x)
+#pragma unroll
+    for (int e = 0; e < 4; ++e) O[x][e] = half_o(O[x][e], w0[e >> 1], 0.f, w1[e >> 1]);
+}
+// the workspace rows the halves need beyond the partials (A.px): the in-turn stash (17 float4 a thread of the launch)
+// or the cluster form's exchange (two parities × clusters × 2 CTAs × 256 threads × 9 float4) — the larger of the two
+// for launches of ≤ threads threads / ≤ clusters clusters
+constexpr size_t dec_x_bytes(int threads, int clusters) {
+  return size_t(threads) * 17 * 16 > size_t(clusters) * 2 * 2 * 256 * 9 * 16 ? size_t(threads) * 17 * 16
+                                                                              : size_t(clusters) * 2 * 2 * 256 * 9 * 16;
 }
 
 inline int num_sms() {
@@ -168,6 +278,12 @@ __global__ void __launch_bounds__(NW * 32, core_per_sm(NW, PF)) core_k(typename 
       ta = max(ta, ca * tpc * TPU), tb = min(tb, (ca + 1) * tpc * TPU - 1);
     }
     const int ntl = tb - ta + 1;
+    // decode-kind halves (kDecSplit): the second half's first tile (INT_MAX: no halves)
+    int t1 = INT_MAX;
+    if constexpr (!PF && split_of<Pol>::v != 0) {
+      const int h = dec_half<Pol>(local, tpc);
+      if (h) t1 = ((clo + c) * tpc + h) * TPU;
+    }
 
     // ---- this warp's rows ----
     const int wr0 = RT0 + 16 * warp;
@@ -180,6 +296,7 @@ __global__ void __launch_bounds__(NW * 32, core_per_sm(NW, PF)) core_k(typename 
     float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.f, 0.f}, O[16][4];
 #pragma unroll
     for (int i = 0; i < 16; ++i) O[i][0] = O[i][1] = O[i][2] = O[i][3] = 0.f;
+    bool hset = false;  // decode-kind halves: the first half's state in the stash (the second half started)
 
     // ---- tile loads (cp.async; keys outside [lo, hi] zero-filled) ----
     auto load = [&](int tile, int st) {
@@ -287,6 +404,16 @@ __global__ void __launch_bounds__(NW * 32, core_per_sm(NW, PF)) core_k(typename 
       gk::cp_commit();
     }
     for (int i = 0; i < ntl; ++i) {
+      if constexpr (!PF && split_of<Pol>::v != 0) {
+        // (at the loop's head: no branch inside the tile's body) the second half from (−inf, 0, 0) — tile i − 1's P·V
+        // ended the first, tile i's softmax comes below
+        // (a warp without rows: nothing to keep — its state stays empty, no row of it is written)
+        if (ta + i == t1 && wact) {
+          half_put(reinterpret_cast<float4*>(A.px) + size_t(blockIdx.x) * blockDim.x + tid,
+                   size_t(gridDim.x) * blockDim.x, m, l, O);
+          hset = true;
+        }
+      }
       // REL (P2904): this tile's rel words (the bias MMA's b operands) requested before the barrier
       uint32_t rw[GW / 8][2];
       if constexpr (REL) {
@@ -482,6 +609,15 @@ __global__ void __launch_bounds__(NW * 32, core_per_sm(NW, PF)) core_k(typename 
     gk::cp_wait<0>();
     __syncthreads();  // the next item's loads reuse the stages
     if constexpr (I4 && PF) had_frag(O, t4);  // o = H · Σ bf16(p)·(Hv) (decode-kind: the policy's fold_out)
+    if constexpr (!PF && split_of<Pol>::v != 0) {
+      // the chunk's partial: merge(first half, second half) — a second half without a tile: (−inf, 0, 0)
+      if (t1 != INT_MAX) {
+        if (hset)
+          half_get(reinterpret_cast<const float4*>(A.px) + size_t(blockIdx.x) * blockDim.x + tid,
+                   size_t(gridDim.x) * blockDim.x, m, l, O);
+        else half_alone(m, l, O);
+      }
+    }
 
     // ---- out: final y (prefill-kind) or this chunk's partials (decode-kind) ----
 #pragma unroll

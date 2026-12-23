@@ -14,8 +14,9 @@
 // Launch shape (scheduling only): G row groups of 8·NT rows (NT ≤ 8), nc = 48·q / G column parts (q = 1 or 2 CTAs an SM),
 // a CTA = W warps of one tile each (W = ⌈T / nc⌉ ≤ 24 at NT ≤ 4, else 16), ST stages (3 or 4) of CK k32 blocks (4 or 2)
 // in the CTA's shared memory. The choice (choose(), forward()): 25 … 128 rows, a shape with a CK 4 candidate (and ≥ 4
-// tiles an SM below 64 rows), the rule measured in glim-u4 (≥ 12 warps an SM, the larger NT, q 1); tests force each
-// candidate at any M (lin_mid_force).
+// tiles an SM below 64 rows), the rule measured in glim-u4 (≥ 12 warps an SM, the larger NT, q 1); with P900 tune a
+// model's table (core/tune.h kLinMid, tools/tune.py) picks per (form, shape, rows) first — a launch shape here, or none
+// (the decode kernel / P004) — at any 1 … 256 rows; tests force each candidate at any M (lin_mid_force).
 //
 // Bitwise: per warp the decode kernel's work at split 1 — its tile × NT n8 tiles of rows from the same staged code /
 // scale / x pieces (byte copies), the same dequant (big::dq_nvfp4 = lin_kernel's sc_fp4_cvt + dq_fp4), the same MMAs (k32
@@ -172,6 +173,7 @@ __global__ void __launch_bounds__(32 * max_warps<NT, MU>()) kernel(Args a) {
 struct Cfg {
   int nt, ck, st, q, groups, nc, w;  // NT, k32 blocks a stage, stages, CTAs an SM, row groups (gridDim.y), column parts,
                                      // warps a CTA (one tile each)
+  int mul = 1;                       // the row groups' multiple of ⌈M / 64⌉ it was made from (P900 tune's key: 10·mul + q)
 };
 
 int g_sms = 48, g_thr_sm = 1536;
@@ -232,7 +234,7 @@ inline std::vector<Cfg> cands(const Lin& L, int M, bool f32, bool pdl) {
       if (!ck) continue;
       const int regs = (g_regs[mu][nt - 1][ck == 4][f32][pdl] + 7) / 8 * 8;
       if (q * w * 32 * regs > 65536 || q * w * 32 > g_thr_sm) continue;
-      out.push_back(Cfg{nt, ck, st, q, gr, nc, w});
+      out.push_back(Cfg{nt, ck, st, q, gr, nc, w, mul});
     }
   }
   return out;
@@ -279,19 +281,30 @@ void launch(const Lin& L, const bf16* x, void* y, int M, const Cfg& c, cudaStrea
   else CUDA_CHECK(cudaLaunchKernelEx(&cfg, kernel<NT, CK, F32, false, false>, a));
 }
 
-// lin_forward's NVFP4 branch (P2924 on): false = not covered here (the caller's paths run)
+// the rule's choice for (L, M): −1 = not here (the caller's paths)
+inline int rule(const Lin& L, int M, const std::vector<Cfg>& cs) {
+  if (M < kMinRows || M > kMaxRowsTake || (L.npad / 16 < kSmallTiles * g_sms && M < 64)) return -1;
+  return choose(cs);
+}
+
+// lin_forward's NVFP4 branch (P2924 on): false = not covered here (the caller's paths run). tp: P900 tune's pick, looked
+// up by the caller (core/tune.h kLinMid, per form: forms 1 / 2 key their kNvMu kernels) — 0 / 1 not here, 10·m + q
+// that launch shape (absent at this M: the rule); −1 (no row): the rule
 template <bool F32>
-bool forward(const Lin& L, const bf16* x, void* y, int M, cudaStream_t s) {
+bool forward(const Lin& L, const bf16* x, void* y, int M, cudaStream_t s, int tp = -1) {
   if (!shape_ok(L, M)) return false;
-  if (g_force < 0 && (M < kMinRows || M > kMaxRowsTake || (L.npad / 16 < kSmallTiles * g_sms && M < 64))) return false;
+  if (g_force >= 0) tp = -1;
+  if (tp == 0 || tp == 1) return false;
   const auto cs = cands(L, M, F32, patch::on(patch::lin_pdl));
   if (cs.empty()) return false;
-  int b = 0;
+  int b = -1;
   if (g_force >= 0) {
     if (g_force >= int(cs.size())) qlog::fail("linear", "lin_mid candidate %d of %zu (M %d)", g_force, cs.size(), M);
     b = g_force;
   } else {
-    b = choose(cs);
+    for (int i = 0; i < int(cs.size()) && tp > 0; i++)
+      if (10 * cs[i].mul + cs[i].q == tp) b = i;
+    if (b < 0) b = rule(L, M, cs);
     if (b < 0) return false;
   }
   const Cfg& c = cs[b];

@@ -671,6 +671,28 @@ class FakeEngine:
         self.ck[k] = {"slot": slot, "q": q, "chunks": [self._alloc() for _ in range(need)], "dr": list(s.dr)}
         return True
 
+    def ckpt_save_at(self, slot, k, q):
+        """*opt* server.checkpoint_last: right after a LAST step of slot that read past q (this stand-in: q its last
+        row's position, the step the last call), its state at q into buffer k → False: no pool chunks (buffer k empty)"""
+        run = ("fill", "fill_ckpt", "step", "run", "spec_begin", "spec_round", "spec_copy", "spec_round_copy", "spec_draft",
+               "spec_last")
+        last = next((x for x in reversed(self.log) if x[0] in run), None)  # (a reset / ckpt_drop for room between)
+        self._rec("ckpt_save_at", (slot, k, q))
+        self._id(k, "ckpt_save_at")
+        s = self.slots[slot]
+        if (last is None or last[0] not in ("step", "run") or last[1][0] != iface.LAST or last[1][3] != [slot] or
+                q != len(s.toks) - 1 or q < 1):
+            self._bad(f"ckpt_save_at: slot {slot} at {q} (history {len(s.toks)}), after {last and last[0]}")
+        need = self.ckpt_need(q)
+        old = self.ck[k]
+        if self.pool_on and need > self._free() + (len(old["chunks"]) if old else 0):
+            self._ck_free(k)
+            return False
+        self._ck_free(k)
+        # (the drafter's rows below q, row q − 1 holding the token at q: what a fill ending at q with it leaves)
+        self.ck[k] = {"slot": slot, "q": q, "chunks": [self._alloc() for _ in range(need)], "dr": list(s.dr[:q])}
+        return True
+
     def ckpt_restore(self, slot, k):
         self._rec("ckpt_restore", (slot, k))
         self._id(k, "ckpt_restore")

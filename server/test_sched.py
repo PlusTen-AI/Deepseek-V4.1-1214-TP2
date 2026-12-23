@@ -19,6 +19,9 @@ Scenes:
            arrival that never comes holds a read the window at most
   inside   server.checkpoint_inside: the planned point inside a fill saved by fill_ckpt (one prompt fill, not two), the
            same tokens, drafts and restore point as cutting the fill; a refused save leaves its buffer free
+  last     server.checkpoint_last: a lone prompt's last step reads its last row too, the prompt-end checkpoint saved
+           after it by ckpt_save_at (no one-row LAST step) — the same tokens, drafts, checkpoints and resend restore as
+           the step of the last row alone, draft rounds and plain decoding; a refused save leaves its buffer free
   b1       a long session in one slot (prefill chunks with checkpoints, P146) whose own checkpoints fill the pool: every
            turn is placed and continues its history; an edited turn restores a checkpoint
   b2       ckpt_restore and ckpt_share answering −1: the request is placed again and read from 0, the same tokens
@@ -1882,6 +1885,51 @@ def scene_inside():
           f"refused save: {c.fin}, checkpoints {held}, free buffers {len(R.s.ck_free)} of 4")
 
 
+def scene_last():
+    """server.checkpoint_last: a lone prompt's last step reads its last row too and the prompt-end checkpoint (len − 1)
+    is saved after it (ckpt_save_at) instead of a fill ending at len − 1 and a step of the last row alone — the same
+    tokens and drafts (MTP-style drafter), draft rounds (step) and plain decoding (run); the same prompt resent restores
+    at len − 1; a prompt whose last piece starts at len − 1, a planned point inside it and a refused save as before"""
+    A = chat(1800, 81, msgs=4)  # (planned: 776 = L − 1,024 — ends a fill; the last piece then [776, L))
+    S = chat(300, 82, 1)  # (no planned point: one piece)
+    got = {}
+    for block in (4, 0):
+        for last in (False, True):
+            R = Run(slots=2, chunk=4096, checkpoints=16, block=block, mtp=True)
+            R.s.ck_last = last
+            dr = _drafts_by_slot(R.eng)
+            a = R.ask(A, 30).wait()
+            b = R.ask(S, 30).wait()
+            one = sum(1 for x in R.calls("step") + R.calls("run") if x[0] == iface.LAST and len(x[1]) == 1)
+            c = R.ask(S, 30).wait()
+            R.stop()
+            sv = R.calls("ckpt_save_at")
+            held = sorted(p for k in R.s.slots for p, _ in k.ck.values())
+            got[block, last] = (a.out, b.out, c.out, dr, held)
+            check(c.r.reuse == "via checkpoint" and c.r.cached == len(S) - 1,
+                  f"last {last} block {block}: resend {c.r.reuse} {c.r.cached} (the point {len(S) - 1})")
+            check(one == (0 if last else 2) and len(sv) == (2 if last else 0),
+                  f"last {last} block {block}: {one} one-row LAST steps, {len(sv)} ckpt_save_at")
+        x, y = got[block, False], got[block, True]
+        check(x[:3] == y[:3], f"last block {block}: tokens differ ({diff(x[0], y[0])}, {diff(x[1], y[1])})")
+        check(x[3] == y[3] and x[4] == y[4], f"last block {block}: drafts or checkpoints differ ({x[4]} / {y[4]})")
+    # the engine refuses the save (False, its buffer emptied): the buffer free in the books, the reply as before
+    R = Run(slots=1, chunk=4096, checkpoints=4, block=4)
+    R.s.ck_last = True
+    f = R.eng.ckpt_save_at
+
+    def refuse(sl, k, q):
+        f(sl, k, q)
+        R.eng._ck_free(k)
+        return False
+    R.eng.ckpt_save_at = refuse
+    c = R.ask(S, 10).wait()
+    R.stop()
+    held = sorted(p for p, _ in R.s.slots[0].ck.values())
+    check(c.fin == "length" and held == [] and len(R.s.ck_free) == 4,
+          f"refused save: {c.fin}, checkpoints {held}, free buffers {len(R.s.ck_free)} of 4")
+
+
 def _clock(log, slot, F=64):
     """a virtual clock over an engine log (a call costs F + its prompt rows; a decode round F) → the time slot's prompt
     gave its first token (its LAST step's end)"""
@@ -2360,7 +2408,7 @@ def scene_engines():
         settings.patch_names = keep
 
 
-SCENES = {"align": scene_align, "big": scene_big, "same": scene_same, "pack": scene_pack, "packrows": scene_packrows, "gather": scene_gather, "inside": scene_inside, "b1": scene_b1, "b2": scene_b2, "e2": scene_e2, "place": scene_place,
+SCENES = {"align": scene_align, "big": scene_big, "same": scene_same, "pack": scene_pack, "packrows": scene_packrows, "gather": scene_gather, "inside": scene_inside, "last": scene_last, "b1": scene_b1, "b2": scene_b2, "e2": scene_e2, "place": scene_place,
           "forced": scene_forced, "forcedopen": scene_forcedopen, "header": scene_header, "grammar": scene_grammar, "drain": scene_drain, "world1": lambda: scene_world(1), "world3": lambda: scene_world(3),
           "world4": lambda: scene_world(4), "ckdraft": scene_ckdraft, "media": scene_media, "mfree": scene_mfree,
           "pred": scene_pred, "sse": scene_sse, "lp": scene_lp, "reclaim": scene_reclaim, "idlerecl": scene_idlerecl, "hard": scene_hard, "mem503": scene_mem503, "norecl": scene_noreclaim, "ckroom": scene_ckroom,

@@ -33,6 +33,19 @@
 // form), 64 the decode-kind item order of core.cuh. PDL: launch_dependents + griddepcontrol.wait at entry (p380::enter;
 // core_k's PRE early loads are not done here).
 // Args needs what core_k reads for a decode-kind item: R, q, ldq, kv (pages, ring, ring_stride), kvw, local, po, pml, pv.
+// Decode-kind halves (a policy with kDecSplit 2: core.cuh, Muse Glimmer's P2931) — the same partials as core_k's in
+// either form:
+//  - CL 1: an item's halves in turn — at the turn whose P·V ends the first half (the second half's first block next) a
+//    thread's state goes to its stash slot (core.cuh half_put: L2) and a fresh one takes the second half; at the item's
+//    end the two merge (half_get);
+//  - CL 2 (the cluster form: thread-block clusters of 2, a launch with few items — B 1): a job is a chunk with halves —
+//    cluster CTA rank r runs half r — or, for a sequence without halves, two chunks (rank r: chunk 2j + r); a halves
+//    job then merges through an L2 exchange (ERNIE P2001's form on GB10 — distributed shared memory measured far slower
+//    there): each thread stores what its partner needs — its (m, l) and the o of the dims the partner owns (rank 0 dims
+//    0 … 63, rank 1 64 … 127): 8 + 1 float4, read by the thread of the same place (the same rows and dims) — into the
+//    job's parity of the exchange rows (element-major: a warp's 512 contiguous bytes), cluster barrier (release /
+//    acquire), each merges its dims (half_merge / half_o in half order) and writes them (rank 0 also m, l). Two
+//    parities: a CTA writes a parity again only past the next job's barrier, which its partner reaches after reading.
 #pragma once
 #include <cuda_runtime.h>
 
@@ -48,6 +61,12 @@ using pft::bar_sync;
 
 constexpr int NW = 8, TN = 32, NT = TN / 8, KT = TN / 16, RT = NW * 16;
 constexpr int kTileB = TN * 256;  // a tile's bf16 K (or V): 32 rows of 16 swizzled 16-B chunks
+
+// cluster barrier (every thread of both CTAs; release / acquire: the exchange rows stored before it are seen after it)
+__device__ __forceinline__ void cl_sync() {
+  asm volatile("barrier.cluster.arrive.release.aligned;\n" ::: "memory");
+  asm volatile("barrier.cluster.wait.acquire.aligned;\n" ::: "memory");
+}
 
 // NS tiles a turn: a block of TB = NS · 32 keys loaded, converted and buffered as one
 template <int KF, int NS>
@@ -65,9 +84,10 @@ struct Smem {
                                                               // 86,016
 };
 
-template <class Pol, int KF, bool PDL, int NS>
+template <class Pol, int KF, bool PDL, int NS, int CL>
 __global__ void __launch_bounds__(NW * 32, 1) dturns_k(typename Pol::Args A) {
   static_assert(!Pol::kRel, "the turns kernel has no relative bias");
+  static_assert(CL == 1 || (CL == 2 && split_of<Pol>::v == 2), "the cluster form: a policy with halves");
   using SM = Smem<KF, NS>;
   constexpr bool SL = SM::SL, NV = SM::NV;
   constexpr int TB = SM::TB;
@@ -85,9 +105,16 @@ __global__ void __launch_bounds__(NW * 32, 1) dturns_k(typename Pol::Args A) {
   const int RB = Pol::template row_bytes<KF>(A);
   const int pv = A.pv;
 
-  for (int it = blockIdx.x;; it += gridDim.x) {
-    // ---- the item: sequence b, row tile rt, KV head g, chunk c (core_k's decode-kind enumeration and order) ----
-    int b, rem = it, r0 = 0, n = 0, p0 = 0, tpc = 1, clo = 0, nch = 1;
+  // the cluster form: CTA rank cr of cluster it0 (jobs it0, it0 + clusters, …); else items blockIdx.x, + gridDim.x, …
+  const int cr = CL == 2 ? int(blockIdx.x & 1) : 0;
+  const int it0 = CL == 2 ? int(blockIdx.x >> 1) : int(blockIdx.x);
+  const int its = CL == 2 ? int(gridDim.x >> 1) : int(gridDim.x);
+  int jx = 0;  // the cluster form: this cluster's halves jobs so far (the exchange parity)
+  (void)jx;
+  for (int it = it0;; it += its) {
+    // ---- the item: sequence b, row tile rt, KV head g, chunk c (core_k's decode-kind enumeration and order; the
+    // cluster form: jobs — a chunk with halves, or chunks 2j, 2j + 1 without) ----
+    int b, rem = it, r0 = 0, n = 0, p0 = 0, tpc = 1, clo = 0, nch = 1, h = 0, nj = 1;
     bool found = false;
     for (b = 0; b < R.B; ++b) {
       r0 = R.seq[b], n = R.seq[b + 1] - r0;
@@ -97,7 +124,9 @@ __global__ void __launch_bounds__(NW * 32, 1) dturns_k(typename Pol::Args A) {
       const int pend = p0 + n - 1;
       tpc = dec_tpc<Pol>(local, pend), clo = dec_clo<Pol>(local, p0, tpc);
       nch = (pend / Pol::kTile) / tpc - clo + 1;
-      const int items = (kG * n + RT - 1) / RT * kKvH * nch;
+      h = dec_half<Pol>(local, tpc);
+      nj = CL == 2 && !h ? (nch + 1) / 2 : nch;
+      const int items = (kG * n + RT - 1) / RT * kKvH * nj;
       if (rem < items) {
         found = true;
         break;
@@ -110,13 +139,30 @@ __global__ void __launch_bounds__(NW * 32, 1) dturns_k(typename Pol::Args A) {
     if (pv & 64) {
       g = rem % kKvH, rt = (rem / kKvH) % nrt, c = rem / kKvH / nrt;
     } else {
-      g = rem % kKvH, c = (rem / kKvH) % nch, rt = rem / kKvH / nch;
+      g = rem % kKvH, c = (rem / kKvH) % nj, rt = rem / kKvH / nj;
     }
+    if (CL == 2 && !h) {  // two chunks a job: this CTA's (none past the last)
+      c = 2 * c + cr;
+      if (c >= nch) continue;
+    }
+    const bool xch = CL == 2 && h;  // a halves job of the cluster form: this CTA runs half cr, then the exchange
     const int RT0 = rt * RT, RTe = min(RT0 + RT, kG * n);
     const int Pf = p0 + RT0 / kG, Pl = p0 + (RTe - 1) / kG;
     const int lo = local ? max(0, Pf - (Pol::kWindow - 1)) : 0, hi = Pl;
     const int ca = clo + c;  // chunk ca: keys of 64-key units ca·tpc … (ca + 1)·tpc − 1
-    const int ta = max(lo / TN, ca * tpc * TPU), tb = min(hi / TN, (ca + 1) * tpc * TPU - 1);
+    int ta = max(lo / TN, ca * tpc * TPU), tb = min(hi / TN, (ca + 1) * tpc * TPU - 1);
+    // halves: the second half's first tile; the cluster form cuts the tiles to this CTA's half, CL 1 sets the first
+    // half aside at the turn that ends it (block vh: whole units a half, so a block never straddles)
+    int vh = INT_MAX;
+    if (h) {
+      const int t1 = (ca * tpc + h) * TPU;
+      if (CL == 2) {
+        if (cr == 0) tb = min(tb, t1 - 1);
+        else ta = max(ta, t1);
+      } else {
+        vh = (t1 - ta) / NS;  // (ta: the chunk's first tile — non-local, lo 0)
+      }
+    }
     const int ntl = max(0, tb - ta + 1);  // (0: no key of the chunk for these rows — core_k writes the empty partial)
     const int nv = (ntl + NS - 1) / NS;   // turn blocks: tiles ta + NS·v … ta + NS·v + NS − 1
 
@@ -131,6 +177,8 @@ __global__ void __launch_bounds__(NW * 32, 1) dturns_k(typename Pol::Args A) {
     float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.f, 0.f}, O[16][4];
 #pragma unroll
     for (int i = 0; i < 16; ++i) O[i][0] = O[i][1] = O[i][2] = O[i][3] = 0.f;
+    bool hset = false;  // CL 1 halves: the first half's state in the stash (the second half started)
+    (void)hset, (void)vh;
 
     auto raw = [&](int isv, int i) { return sm + (isv * SM::kNRaw + i % SM::kNRaw) * SM::kRaw; };
     auto conv = [&](int isv, int i) { return sm + SM::kConv + (2 * isv + (i & 1)) * SM::kBlkB; };
@@ -297,6 +345,16 @@ __global__ void __launch_bounds__(NW * 32, 1) dturns_k(typename Pol::Args A) {
       }
       if (grp == 0 || v < nv) bar_arrive(other, 256);  // (group 1's last one has no taker)
       if (v == nv) break;
+      if constexpr (CL == 1 && split_of<Pol>::v != 0) {
+        // this turn's P·V ended the first half (QK touches no state): the second from (−inf, 0, 0) before softmax(vh) —
+        // here, past the turn (the other group's turn runs meanwhile; vh == nv: the break above, half_alone at the end)
+        // (a warp without rows: nothing to keep — its state stays empty, no row of it is written)
+        if (v == vh && wact) {
+          half_put(reinterpret_cast<float4*>(A.px) + size_t(blockIdx.x) * (NW * 32) + tid,
+                   size_t(gridDim.x) * (NW * 32), m, l, O);
+          hset = true;
+        }
+      }
 
       // ---- softmax of this block's tiles in order (under the other group's turn; core_k's no-bias form) ----
       apd = false;
@@ -392,7 +450,67 @@ __global__ void __launch_bounds__(NW * 32, 1) dturns_k(typename Pol::Args A) {
     }
     gk::cp_wait<0>();
 
-    // ---- out: this chunk's partials (core_k's decode-kind out step) ----
+    // ---- halves: the chunk's partial = merge(first half, second half) ----
+    int d0 = 0, d1 = 16;  // the dims (dt) this CTA writes; the cluster form's halves jobs: rank cr's 8
+    if constexpr (CL == 1 && split_of<Pol>::v != 0) {
+      if (vh != INT_MAX) {  // (a second half without a turn: (−inf, 0, 0))
+        if (hset)
+          half_get(reinterpret_cast<const float4*>(A.px) + size_t(blockIdx.x) * (NW * 32) + tid,
+                   size_t(gridDim.x) * (NW * 32), m, l, O);
+        else half_alone(m, l, O);
+      }
+    }
+    if constexpr (CL == 2) {
+      if (xch) {
+        // the exchange rows of this job's parity: [parity][cluster][rank][9][thread] float4 (a warp's 512 contiguous B)
+        const int ncl = int(gridDim.x >> 1);
+        auto slot = [&](int r) {
+          return reinterpret_cast<float4*>(A.px) + ((size_t(jx & 1) * ncl + it0) * 2 + r) * (256 * 9) + tid;
+        };
+        float4* mine = slot(cr);
+        // (compile-time dims: the accumulators stay in registers) the dims the partner owns, then this CTA's merge
+        auto send = [&](auto P) {
+          constexpr int ps = decltype(P)::value;
+#pragma unroll
+          for (int k = 0; k < 8; ++k)
+            __stcg(mine + 256 * k, make_float4(O[ps + k][0], O[ps + k][1], O[ps + k][2], O[ps + k][3]));
+        };
+        if (cr == 0) send(std::integral_constant<int, 8>{});
+        else send(std::integral_constant<int, 0>{});
+        __stcg(mine + 256 * 8, make_float4(m[0], m[1], l[0], l[1]));
+        cl_sync();  // the partner's rows stored
+        const float4* rx = slot(cr ^ 1);
+        const float4 q = __ldcg(rx + 256 * 8);
+        const float pm[2] = {q.x, q.y}, pl[2] = {q.z, q.w};
+        d0 = 8 * cr, d1 = d0 + 8;
+        float w0[2], w1[2];
+#pragma unroll
+        for (int hr = 0; hr < 2; ++hr) {  // (the first half = rank 0's)
+          float M, L;
+          if (cr == 0) half_merge(m[hr], l[hr], pm[hr], pl[hr], M, L, w0[hr], w1[hr]);
+          else half_merge(pm[hr], pl[hr], m[hr], l[hr], M, L, w0[hr], w1[hr]);
+          m[hr] = M, l[hr] = L;
+        }
+        auto merge = [&](auto D) {
+          constexpr int d = decltype(D)::value;  // 0: rank 0 (its o the first half's), 8: rank 1
+#pragma unroll
+          for (int k = 0; k < 8; ++k) {
+            const float4 po = __ldcg(rx + 256 * k);
+            const float pe[4] = {po.x, po.y, po.z, po.w};
+#pragma unroll
+            for (int e = 0; e < 4; ++e)
+              O[d + k][e] = d == 0 ? half_o(O[d + k][e], w0[e >> 1], pe[e], w1[e >> 1])
+                                   : half_o(pe[e], w0[e >> 1], O[d + k][e], w1[e >> 1]);
+          }
+        };
+        if (cr == 0) merge(std::integral_constant<int, 0>{});
+        else merge(std::integral_constant<int, 8>{});
+        ++jx;
+      }
+    }
+
+    // ---- out: this chunk's partials (core_k's decode-kind out step; the cluster form's halves: rank cr's dims, rank
+    // 0 the (m, l)) ----
 #pragma unroll
     for (int hr = 0; hr < 2; ++hr) {
       const bool v = hr ? vB : vA;
@@ -402,26 +520,56 @@ __global__ void __launch_bounds__(NW * 32, 1) dturns_k(typename Pol::Args A) {
       float* op = A.po + idx * kHd;
 #pragma unroll
       for (int dt = 0; dt < 16; ++dt)
-        *reinterpret_cast<float2*>(op + 8 * dt + 2 * t4) = make_float2(O[dt][2 * hr], O[dt][2 * hr + 1]);
-      if (t4 == 0) *reinterpret_cast<float2*>(A.pml + idx * 2) = make_float2(m[hr], l[hr]);
+        if (dt >= d0 && dt < d1)
+          *reinterpret_cast<float2*>(op + 8 * dt + 2 * t4) = make_float2(O[dt][2 * hr], O[dt][2 * hr + 1]);
+      if (t4 == 0 && (CL == 1 || !xch || cr == 0))
+        *reinterpret_cast<float2*>(A.pml + idx * 2) = make_float2(m[hr], l[hr]);
     }
     __syncthreads();  // the next item's loads and conversions reuse the stages and buffers
   }
 }
 
-template <class Pol, int KF, bool PDL, int NS = 1>
+// CL 2: the cluster form (grid even — clusters of 2 CTAs; PDL as p380::launch)
+template <class Pol, int KF, bool PDL, int NS = 1, int CL = 1>
 void launch(const typename Pol::Args& a, int grid, cudaStream_t s) {
   constexpr int smem = Smem<KF, NS>::bytes;
   static_assert(smem <= kSmemBlock, "48 / 96 KiB a CTA (NVFP4 42 / 84 KiB)");
-  auto k = dturns_k<Pol, KF, PDL, NS>;
+  auto k = dturns_k<Pol, KF, PDL, NS, CL>;
   static bool set = false;
   if (!set) {
     CUDA_CHECK(cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
     set = true;
   }
-  if constexpr (PDL) p380::launch(k, dim3(grid), dim3(NW * 32), smem, s, a);
-  else k<<<grid, NW * 32, smem, s>>>(a);
+  if constexpr (CL == 2) {
+    if (grid & 1) qlog::fail("gqa", "the decode turns kernel's cluster form: an even grid (%d)", grid);
+    cudaLaunchAttribute at[2];
+    at[0].id = cudaLaunchAttributeClusterDimension;
+    at[0].val.clusterDim.x = 2, at[0].val.clusterDim.y = 1, at[0].val.clusterDim.z = 1;
+    at[1].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    at[1].val.programmaticStreamSerializationAllowed = 1;
+    cudaLaunchConfig_t cfg{dim3(grid), dim3(NW * 32), size_t(smem), s, at, PDL ? 2u : 1u};
+    CUDA_CHECK(cudaLaunchKernelEx(&cfg, k, a));
+  } else if constexpr (PDL) {
+    p380::launch(k, dim3(grid), dim3(NW * 32), smem, s, a);
+  } else {
+    k<<<grid, NW * 32, smem, s>>>(a);
+  }
   CUDA_CHECK(cudaGetLastError());
+}
+
+// the cluster form's clusters of 2 that can be resident at once (cudaOccupancyMaxActiveClusters; tests)
+template <class Pol, int KF, int NS>
+int max_clusters() {
+  constexpr int smem = Smem<KF, NS>::bytes;
+  auto k = dturns_k<Pol, KF, false, NS, 2>;
+  CUDA_CHECK(cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+  cudaLaunchAttribute at[1];
+  at[0].id = cudaLaunchAttributeClusterDimension;
+  at[0].val.clusterDim.x = 2, at[0].val.clusterDim.y = 1, at[0].val.clusterDim.z = 1;
+  cudaLaunchConfig_t cfg{dim3(2 * num_sms()), dim3(NW * 32), size_t(smem), nullptr, at, 1};
+  int n = 0;
+  CUDA_CHECK(cudaOccupancyMaxActiveClusters(&n, k, &cfg));
+  return n;
 }
 
 }  // namespace dtn

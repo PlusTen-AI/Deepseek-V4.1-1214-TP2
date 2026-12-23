@@ -168,8 +168,9 @@ class Transport {
   // P710 row exchange (optional: this default is the all-gather, a superset). all_gather's rows [M] in world parts of
   // h = ⌈M / world⌉ rows, part k = rows [k·h, (k + 1)·h) ∩ [0, M) (core/lanes.h Lanes::part: the rows rank k owns): a
   // rank's pieces of part k's rows go to rank k only. Afterwards rank k's own part holds every rank's pieces at their
-  // all_gather places (its own copied there too when src is another place); its other rows are not written. The same
-  // bytes in those rows as all_gather(p, np, M, …) — no arithmetic.
+  // all_gather places (its own copied there too when src is another place); its other rows are not written (the pair,
+  // RdmaAR: its own slot is, and rank 1 gets row h − 1 when M is odd — the gather's bytes). The same bytes in those
+  // rows as all_gather(p, np, M, …) — no arithmetic.
   virtual void exchange_rows(const AgPiece* p, int np, int M, cudaStream_t s, bool bg) { all_gather(p, np, M, s, bg); }
 
   // The head-keyed exchange (optional; the ring: kernels/comm/ring.h): np ≤ kA2aMaxPieces pieces of rows [M] (A2aPiece

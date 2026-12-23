@@ -1,9 +1,9 @@
 // delta.cuh — gated delta-rule linear attention (Gated DeltaNet, Kimi Delta Attention, Gated DeltaProduct): decode /
 // verify / commit as one kernel skeleton, each model's numerics as a policy. Included by the model's kernel file
-// (models/<m>/engine/src/kernels/<family>/<family>.cu: Qwen gdn, GLM kda, Mistral 5 Nano gdp), which defines its policy,
-// wraps the launches in its own API and keeps its prefill kernels (they take the device helpers below; a product-form
-// policy may take the library's prefill, delta_pf.cuh, or its wide form delta_pfw.cuh). Types: delta.h. Header-only: no
-// build list changes.
+// (models/<m>/engine/src/kernels/<family>/<family>.cu: Qwen gdn, GLM kda, Mistral 5 Nano / Flash gdp), which defines its
+// policy, wraps the launches in its own API and keeps its prefill kernels (they take the device helpers below; a
+// product-form policy may take the library's prefill, delta_pf.cuh, or its wide form delta_pfw.cuh). Types: delta.h.
+// Header-only: no build list changes.
 //
 // dec_kernel<P, SPEC, PEND> (from Qwen Plus gdn.cu: P2503's base kernel + P2504's fused commit; GLM's KDA decode was its
 // port with a per-channel decay): grid (H × NC, B), cluster HPK × NC = the HPK v-heads of one k-head × NC V-slices of
@@ -67,6 +67,12 @@
 //                              OGate::silu_before (mamba2) — u = o·(z·sigmoid(z)), core = bf16((u·rsqrt(Σu²/DV + eps))·w)
 //             kNormPerHead (false)  norm weight [DV] shared by the heads | [H][DV] one per head
 //             kPfTC  (8)       rows a chunk of the library prefill (delta_pf.cuh)
+//             kDecayLB (none)  Gate::softplus only: a lower bound of the log decay — g = A·softplus(a + dt_bias), then
+//                              g < kDecayLB ? kDecayLB : g (torch clamp_min: NaN kept), e^g = expf(g) (Mistral 5 Flash:
+//                              −20, params.json gdp.decay.lower_bound; the fork's F/gdp.py compute_log_decay /
+//                              F/gdp_log_decay.py tl.maximum). Absent: no bound — decay<P> compiles to the unbounded
+//                              softplus_eg as before (an `if constexpr` on the field's presence), so a policy without
+//                              it keeps its bits. With it, a value above the bound takes the same multiply and expf.
 // Fixed for every policy: q / k head dim 128, 4 conv taps, conv silu = bf16(c / (1 + __expf(−c))), 256 threads, the S
 // layout and reduction trees above, the commit's 64-row blocks.
 // Rank-local channel order of the pre-conv row (conv taps, conv state, record x): q [HK][128] | k [HK][U][128] |
@@ -123,6 +129,14 @@ __device__ __forceinline__ float softplus_eg(float a, float dtb, float A) {
   const float xa = a + dtb;
   const float sp = xa <= 20.f ? logf(1.f + expf(xa)) : xa;
   return expf(A * sp);
+}
+// Gate::softplus with a log-decay lower bound (policy kDecayLB): g = A · softplus(a + dtb) as softplus_eg, clamped from
+// below to lb (NaN kept, as torch clamp_min), e^g = expf(g)
+__device__ __forceinline__ float softplus_eg_lb(float a, float dtb, float A, float lb) {
+  const float xa = a + dtb;
+  const float sp = xa <= 20.f ? logf(1.f + expf(xa)) : xa;
+  const float g = A * sp;
+  return expf(g < lb ? lb : g);
 }
 // conv1d (4 taps) + silu, rounded to bf16. Conv::fma: fp32 fma chain in tap order; Conv::bfp: products rounded to bf16
 __device__ __forceinline__ float silu_bf(float acc) { return bfr(acc / (1.f + __expf(-acc))); }
@@ -199,6 +213,11 @@ PLUS_DELTA_OPT(OptOGate, kOGate, OGate, OGate::sig_after)
 PLUS_DELTA_OPT(OptNormPerHead, kNormPerHead, bool, false)
 PLUS_DELTA_OPT(OptPfTC, kPfTC, int, 8)
 #undef PLUS_DELTA_OPT
+// presence-only optional field (no default value: absent = the code path without it)
+template <class P, class = void>
+struct HasDecayLB : std::false_type {};
+template <class P>
+struct HasDecayLB<P, std::void_t<decltype(P::kDecayLB)>> : std::true_type {};
 
 template <class P>
 struct Shape {
@@ -240,8 +259,13 @@ __device__ __forceinline__ float sig(float x) {
 }
 template <class P>
 __device__ __forceinline__ float decay(float x, float dtb, float a) {  // e^g from the raw gate input x
-  if constexpr (P::kGate == Gate::softplus) return softplus_eg(x, dtb, a);
-  else return ex2(lbsig_g2(x, dtb, a, P::kGateLB));
+  if constexpr (P::kGate == Gate::softplus) {
+    if constexpr (HasDecayLB<P>::value) return softplus_eg_lb(x, dtb, a, P::kDecayLB);
+    else return softplus_eg(x, dtb, a);
+  } else {
+    static_assert(!HasDecayLB<P>::value, "kDecayLB: Gate::softplus only");
+    return ex2(lbsig_g2(x, dtb, a, P::kGateLB));
+  }
 }
 // the gated norm: the value its sum of squares runs over (o, or mamba2's o·silu(z)), and one output element
 template <class P>

@@ -430,10 +430,12 @@ void Comm::own_rows(const AgPiece* p, int np, int M, cudaStream_t s) {
   }
 }
 // P710 exchange_rows (comm.h): the ring's row exchange when it takes the pieces as they are (ring_gather's rule: every
-// address, stride, offset and width a multiple of 16, a row within the staging); else — world 2, the scratch form —
-// the all-gather of the same rows (every row complete: a superset of the rows a rank reads)
+// address, stride, offset and width a multiple of 16, a row within the staging); world 2 over RDMA (ag_rows' rule:
+// P076 or P716) the pair's exchange (RdmaAR::exchange_rows: half the bytes); else — NCCL, the scratch form — the
+// all-gather of the same rows (every row complete: a superset of the rows a rank reads)
 void Comm::xg_rows(const AgPiece* p, int np, int M, cudaStream_t s, bool bg) {
   if (M <= 0) return;
+  if (world_ == 2 && use_rdma() && (patch::on(patch::rdma_gather) || rows_rdma_)) return rd_->exchange_rows(p, np, M, s, bg);
   if (world_ > 2 && np >= 1 && np <= kAgMaxPieces) {
     uint64_t bits = 0;
     size_t W = 0;

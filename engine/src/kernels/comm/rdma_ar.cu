@@ -1428,8 +1428,10 @@ void ar_run(RdmaAR::Impl& I, const bf16* src, bf16* buf, size_t n, cudaStream_t 
 }
 
 // P076: rows in calls of ≤ max_elems·2 stream bytes; each call takes the AR's path for its size (LL lines up to
-// ag_ll_max, then fused, then large)
-static void ag_run(RdmaAR::Impl& I, const AgPiece* pc, int np, int M, cudaStream_t s, bool bg) {
+// ag_ll_max, then fused, then large). s0 / d0 (the world-2 row exchange, RdmaAR::exchange_rows; 0 / 0: the gather):
+// row m of the call sends source row s0 + m (this rank's own slot of that row written too, as the gather does) and
+// places the peer's row m in the peer's slot of row d0 + m
+static void ag_run(RdmaAR::Impl& I, const AgPiece* pc, int np, int M, cudaStream_t s, bool bg, int s0 = 0, int d0 = 0) {
   const size_t fused_max = bg ? std::min(I.ag_fused_max, kFusedMax) : I.ag_fused_max;
   if (np < 1 || np > kAgMaxPieces || M < 0) qlog::fail("rdma", "all_gather: %d pieces, %d rows", np, M);
   if (M == 0) return;
@@ -1456,9 +1458,10 @@ static void ag_run(RdmaAR::Impl& I, const AgPiece* pc, int np, int M, cudaStream
     g.W = W, g.np = np, g.fast = pl.fast;
     for (int j = 0, pre = 0; j < np; j++) {
       const AgPiece& q = pc[j];
-      char* d = static_cast<char*>(q.dst) + size_t(m0) * q.dst_ld + q.off;
-      g.src[j] = static_cast<const char*>(q.src) + size_t(m0) * q.src_ld;
-      g.own[j] = d + I.rank * q.stride, g.peer[j] = d + (1 - I.rank) * q.stride;
+      char* d = static_cast<char*>(q.dst) + size_t(s0 + m0) * q.dst_ld + q.off;
+      char* e = static_cast<char*>(q.dst) + size_t(d0 + m0) * q.dst_ld + q.off;
+      g.src[j] = static_cast<const char*>(q.src) + size_t(s0 + m0) * q.src_ld;
+      g.own[j] = d + I.rank * q.stride, g.peer[j] = e + (1 - I.rank) * q.stride;
       g.sld[j] = q.src_ld, g.dld[j] = q.dst_ld, g.pre[j] = pre;
       pre += q.width;
     }
@@ -1512,6 +1515,23 @@ void RdmaAR::reduce_scatter_bf16(bf16* buf, size_t n, cudaStream_t s) {  // P261
   ar_run<false>(*d_, buf + size_t(1 - r) * n, buf + size_t(r) * n, n, s);
 }
 void RdmaAR::all_gather(const AgPiece* p, int np, int M, cudaStream_t s, bool bg) { ag_run(*d_, p, np, M, s, bg); }
+// P710 at world 2 (rdma_ar.h): h = ⌈M / 2⌉ rows a part; both ranks send h rows (one call shape on both sides) — rank 1
+// its rows [0, h) (rank 0's part), rank 0 its rows [M − h, M) (rank 1's part [h, M), and row h − 1 too when M is odd)
+// — so each peer slot gets its own part's rows (rank 1 also row h − 1 for an odd M, the gather's bytes). The own slot:
+// the sent rows by the call (the gather's own write), the own part's rows copied here (nothing when in place).
+void RdmaAR::exchange_rows(const AgPiece* p, int np, int M, cudaStream_t s, bool bg) {
+  if (np < 1 || np > kAgMaxPieces || M < 0) qlog::fail("rdma", "exchange_rows: %d pieces, %d rows", np, M);
+  if (M == 0) return;
+  const int r = d_->rank, h = (M + 1) / 2, o0 = r * h, on = std::min(M, o0 + h) - o0;
+  for (int j = 0; j < np && on > 0; j++) {
+    const AgPiece& q = p[j];
+    const char* src = static_cast<const char*>(q.src) + size_t(o0) * q.src_ld;
+    char* own = static_cast<char*>(q.dst) + size_t(o0) * q.dst_ld + q.off + r * q.stride;
+    if (own != src || q.src_ld != q.dst_ld)
+      CUDA_CHECK(cudaMemcpy2DAsync(own, q.dst_ld, src, q.src_ld, q.width, on, cudaMemcpyDeviceToDevice, s));
+  }
+  ag_run(*d_, p, np, h, s, bg, r ? 0 : M - h, r ? M - h : 0);
+}
 void RdmaAR::all_reduce_f32(float* buf, size_t n, cudaStream_t s) {
   ar_run<true>(*d_, reinterpret_cast<bf16*>(buf), reinterpret_cast<bf16*>(buf), 2 * n, s);
 }

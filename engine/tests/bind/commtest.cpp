@@ -85,6 +85,13 @@ int ag(std::vector<torch::Tensor> src, std::vector<torch::Tensor> dst, std::vect
   C->all_gather_rows(v.data(), int(v.size()), M, cur());
   return -1;
 }
+int xg(std::vector<torch::Tensor> src, std::vector<torch::Tensor> dst, std::vector<int64_t> off,
+       std::vector<int64_t> stride, int M, bool async) {  // P710 exchange_rows (comm.h)
+  auto v = pieces(src, dst, off, stride);
+  if (async) return C->exchange_rows_async(v.data(), int(v.size()), M, cur());
+  C->exchange_rows(v.data(), int(v.size()), M, cur());
+  return -1;
+}
 void ag_flat(torch::Tensor send, torch::Tensor recv) {  // recv = [rank0 | rank1]
   if (is_f32(send)) C->all_gather_f32(send.data_ptr<float>(), recv.data_ptr<float>(), send.numel(), cur());
   else C->all_gather_bf16(reinterpret_cast<PLUS_NS::bf16*>(send.data_ptr()), reinterpret_cast<PLUS_NS::bf16*>(recv.data_ptr()),
@@ -253,6 +260,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("ar_async", &ar_async);
   m.def("join", &join);
   m.def("ag", &ag);
+  m.def("xg", &xg);
   m.def("ag_flat", &ag_flat);
   m.def("time_ar", &time_ar);
   m.def("time_ag", &time_ag);
