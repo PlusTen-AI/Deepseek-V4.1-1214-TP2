@@ -38,18 +38,22 @@ thinking, a DSML block written in BPE is content. Parser.feed turns each such id
 surrogate — decoded text is valid UTF-8 and never holds one) and back into its letters when text is emitted; a block is
 parsed by the encoder's parse_tool_calls on its text with the markers as the tags and a value's written ｜DSML｜ kept
 out of its way (parse_block).
-A parameter without its string= attribute (`<｜DSML｜ parameter name="q">8</…>`, a slip the 1214 model makes — the
-official parser refuses the block): only when parse_tool_calls fails, each such parameter gets string="false" when its
-value is strict finite JSON and string="true" otherwise, and the block is parsed again (the behaviour of dsgx10's
-frontend/src/encoding.rs format_param_value — NOTICE; no code taken). A V3.2 block ("\\n\\n<｜DSML｜function_calls"
-… "</｜DSML｜function_calls>", unspaced invoke / parameter tags — a prompt example copied, Mia 2x issue #266): only when
-parse_tool_calls fails, the tags get the encoder's spacing (the parameters only when none of the block is spaced
-already: all unspaced or all spaced, as Mia 2x patch 0116) and the block is parsed again. A string="false" value that
-is not strict JSON (parse_tool_calls takes it and writes arguments that are not JSON): that parameter is read as
-string="true", its value text (vLLM's and SGLang's DeepSeek parsers: json.loads, else the literal text). Each fallback
-logs one qlog warning. An unspaced parameter tag inside a V4.1 " calls" block stays refused (text): no other server
-takes it (SGLang drops the invoke, vLLM the parameter, Mia 2x refuses a mixed spelling). Anything else the official
-parser refuses stays text as before.
+Edge cases (boss 12-23: the maker's server parser first, then the open servers' common rule, ours only where neither
+has one or following it would run a broken call or kill the request). DeepSeek's production parser is deepseek-recipe
+(the card: "parses model output back into … tool calls"; deepseek-recipe/src/stream/output_parser.rs @ 935817c), the
+encoder's parse_tool_calls the reference. Taken as deepseek-recipe takes them: unspaced invoke / parameter tags (it
+reads the words "invoke name=" / "parameter name=" after the ｜DSML｜ token, a space or not — V3.2's function_calls
+block, Mia 2x issue #266, and a slip inside a V4.1 block): only when parse_tool_calls fails, the tags get the encoder's
+spacing and the block is parsed again; a call to a tool the request did not declare: passed (a warning logged); the end
+token after every invoke closed but before the block's end: the calls (it sends each invoke as it closes). Ours, where
+deepseek-recipe would send arguments that are not JSON: an invoke still open at the end token → no calls, no text; a
+parameter without its string= attribute → the block is text (encoding.py refuses it; the 1.0.9 fill-in is gone); a
+string="false" value that is not strict JSON → that parameter read as string="true", its value text (vLLM's and
+SGLang's DeepSeek parsers: json.loads, else the literal text). A history call's arguments that are not a JSON object:
+the encoder's {"arguments": <the text>}, as deepseek-recipe, with a warning. Each fallback logs one qlog warning.
+A call block opened inside the thinking (no </think> before it) ends the thinking and is the reply's calls, as
+deepseek-recipe reads it (boss 12-23; encoding.py would refuse the reply). Anything else the official parser refuses
+stays text as before.
 
 P808 tool_grammar (common server/grammar.py, xgrammar in the image): Chat.call_grammar / grammar_vocab give the call
 block in the encoder's own spelling (encoding.py:566-574, 662-693 — not xgrammar's built-in DeepSeek styles, whose
@@ -97,14 +101,14 @@ M_EOS, M_THINK, M_THINK_END, M_DSML = MARK[EOS], MARK[THINK], MARK[THINK_END], M
 M_BLOCKS = tuple((s.replace(DSML, M_DSML), e.replace(DSML, M_DSML)) for s, e in BLOCKS)
 M_INVOKE = INVOKE.replace(DSML, M_DSML)
 M_INVOKE_V32 = f"<{M_DSML}invoke"  # (V3.2's unspaced invoke)
-# a parameter header written without string= (in the encoder parser's text: tags' DSML as letters, values' as _LIT)
-_NO_STRING = re.compile(f'(<{PARAM} name="[^"]*")>(.*?)(</{PARAM}>)', flags=re.DOTALL)
 # a string="false" parameter (its value checked for strict JSON)
 _TYPED = re.compile(f'(<{PARAM} name="[^"]*" string=)"false"(>)(.*?)(</{PARAM}>)', flags=re.DOTALL)
-# V3.2's unspaced tags (in a function_calls block only): invoke always, parameter when every one of the block's is so
+# a block's invoke tags (spaced or not), in the parser's marked text
+_INVOKE_OPEN = re.compile(f"<{M_DSML} ?invoke\\b")
+_INVOKE_CLOSE = re.compile(f"</{M_DSML} ?invoke>")
+# unspaced invoke / parameter tags (V3.2's spelling, or a slip inside a V4.1 block)
 _V32_INVOKE = re.compile(f"(</?{DSML})(invoke)\\b")
 _V32_PARAM = re.compile(f"(</?{DSML})(parameter)\\b")
-_V4_PARAM = f"{DSML}{enc.tool_parameter_tag_name}"
 
 
 def _strict_json(v):
@@ -126,20 +130,13 @@ def _strict_json(v):
         return False
 
 
-def _fill_string(text):
-    """the block's text with string= added to each parameter header that lacks it: "false" for a strict JSON value,
-    else "true" (module doc)"""
-    return _NO_STRING.sub(lambda m: f'{m[1]} string="{"false" if _strict_json(m[2]) else "true"}">{m[2]}{m[3]}', text)
-
-
-def _v32_spaced(text):
-    """a V3.2 function_calls block's inside in the encoder's spacing: <｜DSML｜invoke → <｜DSML｜ invoke, and
-    <｜DSML｜parameter → <｜DSML｜ parameter when no parameter of the block is spaced already (Mia 2x 0116: all
-    unspaced or all spaced, never mixed — a mixed block is left as it is, which the official parser refuses)"""
-    text = _V32_INVOKE.sub(r"\1 \2", text)
-    if _V4_PARAM not in text:
-        text = _V32_PARAM.sub(r"\1 \2", text)
-    return text
+def _spaced(text):
+    """a block's inside with every unspaced invoke / parameter tag in the encoder's spacing (<｜DSML｜invoke →
+    <｜DSML｜ invoke, <｜DSML｜parameter → <｜DSML｜ parameter, mixed or not): deepseek-recipe's parser — DeepSeek's
+    production one (the card) — reads the tags by their words "invoke name=" / "parameter name=" after the ｜DSML｜
+    token, a space before them or not (deepseek-recipe/src/stream/output_parser.rs Stage::ToolCalls /
+    ToolCallArguments, 935817c)"""
+    return _V32_PARAM.sub(r"\1 \2", _V32_INVOKE.sub(r"\1 \2", text))
 
 
 def _typed_as_text(text):
@@ -148,29 +145,23 @@ def _typed_as_text(text):
     return _TYPED.sub(lambda m: m[0] if _strict_json(m[3]) else f'{m[1]}"true"{m[2]}{m[3]}{m[4]}', text)
 
 
-def parse_block(marked, v32=False):
+def parse_block(marked):
     """a call block's marked text (after its opening, up to and including its end) → the encoder's calls
     (tool_calls_to_openai_format's input); ValueError / AssertionError: a block the official parser does not take
-    (also after the fallbacks). Fallbacks, each only where the official parser fails (module doc): v32 (a V3.2
-    function_calls block) → the encoder's spacing; string= left out → filled; a string="false" value that is not strict
-    JSON (the official arguments would not be JSON) → text."""
+    (also after the fallbacks). Fallbacks, each only where the encoder's parser fails and DeepSeek's production parser
+    (deepseek-recipe) or the DeepSeek servers' (vLLM, SGLang) read the block (module doc): unspaced tags → the
+    encoder's spacing; a string="false" value that is not strict JSON (the official arguments would not be JSON) →
+    text."""
     text = marked.replace(DSML, _LIT).translate(_UNMARK)
     try:
         _, _, calls = enc.parse_tool_calls(0, text)
     except (ValueError, AssertionError):
-        fixed = _v32_spaced(text) if v32 else text
-        try:
-            _, _, calls = enc.parse_tool_calls(0, fixed)
-        except (ValueError, AssertionError):
-            filled = _fill_string(fixed)
-            if filled == fixed:
-                raise
-            _, _, calls = enc.parse_tool_calls(0, filled)
-            if qlog:
-                qlog.warn("parse", "a tool parameter without string= taken (strict JSON as JSON, else text)")
-            fixed = filled
-        if v32 and fixed is not text and qlog:
-            qlog.warn("parse", "a V3.2 function_calls block taken (unspaced tags read as the V4.1 ones)")
+        fixed = _spaced(text)
+        if fixed == text:
+            raise
+        _, _, calls = enc.parse_tool_calls(0, fixed)
+        if qlog:
+            qlog.warn("parse", "unspaced DSML tags read as the encoder's (deepseek-recipe reads them so)")
         text = fixed
     if not all(_strict_json(c["arguments"]) for c in calls):
         typed = _typed_as_text(text)
@@ -246,10 +237,31 @@ def normalize_messages(messages):
         for k in ("name", "tool_calls", "tool_call_id", "reasoning_content", "task"):
             if m.get(k) is not None:
                 n[k] = m[k]
+        if role == "assistant" and isinstance(n.get("tool_calls"), list) and qlog:
+            for tc in n["tool_calls"]:
+                f = tc.get("function") if isinstance(tc, dict) else None
+                if isinstance(f, dict) and not _args_object(f.get("arguments")):
+                    # the encoder writes them as {"arguments": <the text>} (encode_arguments_to_dsml), as
+                    # deepseek-recipe does with its warning (v4/mod.rs parse_tool_call_arguments)
+                    qlog.warn("chat", "a history tool call's arguments are not a JSON object: rendered as the "
+                              "encoder writes them ({\"arguments\": text})", key=("chat", "history-args"))
         if "reasoning_content" not in n and isinstance(m.get("reasoning"), str):
             n["reasoning_content"] = m["reasoning"]
         out.append(n)
     return out
+
+
+def _args_object(a):
+    """the encoder takes a history call's arguments as an object: a dict, or a JSON (or twice-encoded JSON) object
+    string (encode_arguments_to_dsml)"""
+    for _ in range(2):
+        if not isinstance(a, str):
+            break
+        try:
+            a = json.loads(a)
+        except (ValueError, RecursionError):
+            return False
+    return isinstance(a, dict)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -267,6 +279,7 @@ class Rendered:
 
 class Chat:
     media_tokens = 0  # a request's image tokens at most (server.max_media_tokens, set by main.py; 0 = no cap)
+    tool_std = True   # P808: a tool schema xgrammar cannot compile → aliases / that tool unconstrained, never a 400
 
     def __init__(self, model_dir, plain_specials=True):
         self.model_dir, self.plain, self._media = model_dir, plain_specials, None
@@ -490,6 +503,8 @@ class Parser:
 
     def __init__(self, chat, thinking, tools=None, suppress=False, max_calls=None):
         self.c, self.tools, self.suppress = chat, (tools or None), bool(tools) and suppress
+        self.names = {enc._tool_name_for_encoding(dict(t["function"], namespace=t.get("namespace")))
+                      for t in self.tools or ()}  # (the request's names as the encoder writes them: "ns::name")
         self.state = "reasoning" if thinking else "content"
         self.det = Detok(chat, skip=False)
         self.buf, self.block, self.start, self.end = "", "", "", None
@@ -509,7 +524,7 @@ class Parser:
         if end != M_BLOCKS[0][1] and text.endswith(end):  # V4's name: parsed as the encoder's block
             text = text[:-len(end)] + M_BLOCKS[0][1]
         try:
-            calls = parse_block(text, v32=end == M_BLOCKS[2][1])
+            calls = parse_block(text)
         except (ValueError, AssertionError) as e:
             if M_INVOKE not in self.block and M_INVOKE_V32 not in self.block:  # no call begun (cut right after the
                 # opening, length): nothing to show
@@ -523,6 +538,11 @@ class Parser:
         if self.suppress:
             return
         for c in enc.tool_calls_to_openai_format(calls):
+            f = c["function"]
+            name = f["name"] if c.get("namespace") is None else f"{c['namespace']}::{f['name']}"
+            if name not in self.names and qlog:  # passed as deepseek-recipe and encoding.py pass it (no name check)
+                qlog.warn("parse", f"tool call to {name!r}, which the request does not declare: passed through",
+                          key=("parse", "undeclared"))
             if self.max_calls is not None and self.ncall >= self.max_calls:
                 break
             call = {"id": f"chatcmpl-tool-{os.urandom(16).hex()}", "type": "function", "function": c["function"]}
@@ -544,6 +564,15 @@ class Parser:
                 if b:
                     self.first = False
                 i, j = b.find(M_THINK_END), b.find(M_EOS)
+                # with tools offered a call block opened inside the thinking ends it and is the reply's calls, as
+                # deepseek-recipe opens the tool calls from its reasoning stage too (output_parser.rs Stage::Reasoning)
+                blk = [(b.find(s), s, e) for s, e in M_BLOCKS] if self.tools is not None else []
+                blk = min([x for x in blk if x[0] >= 0], default=None, key=lambda x: x[0])
+                if blk is not None and all(k < 0 or blk[0] < k for k in (i, j)):
+                    k, s, e = blk
+                    self._emit(ev, "reasoning", b[:k])
+                    self.buf, self.block, self.start, self.end, self.state = b[k + len(s):], "", s, e, "block"
+                    continue
                 if i >= 0 and (j < 0 or i < j):
                     self._emit(ev, "reasoning", b[:i])
                     self.buf, self.state = b[i + 1:], "content"
@@ -552,8 +581,9 @@ class Parser:
                     self._emit(ev, "reasoning", b[:j])
                     self.state = "done"
                     continue
-                self._emit(ev, "reasoning", b)  # (the markers are one character each: nothing to hold back)
-                self.buf = ""
+                h = _hold(b, [s for s, _ in M_BLOCKS]) if self.tools is not None and not final else 0
+                self._emit(ev, "reasoning", b[:len(b) - h])  # (a block's opening may still be coming: held)
+                self.buf = b[len(b) - h:]
                 return
             if self.state == "content":
                 hits = [(b.find(M_EOS), "eos", M_EOS, None)]
@@ -580,20 +610,31 @@ class Parser:
             if self.state == "block":
                 self.block += b
                 self.buf = ""
-                i = self.block.find(self.end)
-                if i >= 0:
+                i, j = self.block.find(self.end), self.block.find(M_EOS)
+                if i >= 0 and (j < 0 or i < j):
                     rest = self.block[i + len(self.end):]
                     self.block = self.block[:i + len(self.end)]
                     self._calls(ev, self.start, self.end)
                     self.block, self.state, self.buf = "", "after", rest
                     continue
-                if final == "length":  # cut off inside the block by max_tokens: no calls, no text (the content
-                    # before the block stays) — muse-inference's rule (serving/tool_parsers/atem.py detect_and_parse)
+                if j < 0 and final == "length":  # cut off inside the block by max_tokens: no calls, no text (the
+                    # content before the block stays) — muse-inference's rule (serving/tool_parsers/atem.py
+                    # detect_and_parse)
                     if qlog:
-                        qlog.warn("parse", "tool block cut by max_tokens: no call")
+                        qlog.warn("parse", "tool block cut by max_tokens: every call of the reply dropped")
                     self.block, self.state = "", "after"
-                elif final:  # the reply ended otherwise inside the block: what parse_tool_calls makes of it, or text
-                    self._calls(ev, self.start, self.end)
+                elif j >= 0 or final:  # the reply ended (its end token) inside the block: every invoke closed → the
+                    # calls, as deepseek-recipe streams each invoke at its close; one left open (deepseek-recipe would
+                    # send it with unclosed arguments) → no calls, no text
+                    self.block = self.block[:j] if j >= 0 else self.block
+                    opened = len(_INVOKE_OPEN.findall(self.block))
+                    closed = len(_INVOKE_CLOSE.findall(self.block))
+                    if opened > closed:
+                        if qlog:
+                            qlog.warn("parse", "the reply ended inside a tool call: every call of the reply dropped")
+                    elif opened:
+                        self.block = self.block.rstrip("\n") + "\n" + self.end
+                        self._calls(ev, self.start, self.end)
                     self.block, self.state = "", "after"
                 return
             if self.state == "after":  # only the end token may follow the block (vLLM drops the rest)

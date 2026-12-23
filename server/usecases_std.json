@@ -1,0 +1,156 @@
+{
+  "format": "common: the open servers' rule for a tool call's edge cases (proto/toolstd.py; a model's official parser first — std_skip)",
+  "cases": [
+    {
+      "id": "std-undeclared-name",
+      "src": "std.md #1 (12-23): SGLang base_format_detector.py:85-104, llama.cpp chat-peg-parser.cpp:522, Ollama tools.go:128-160",
+      "what": "the model calls a tool the request did not declare",
+      "why": "rule 1: dropped and a warning (SGLang's default; llama.cpp / Ollama only make declared names) — no call runs that the client never offered",
+      "tools": [{"name": "get_weather", "params": {"city": "string", "days": "integer"}}],
+      "calls": [{"name": "delete_files", "arguments": {"path": "/tmp/x"}}],
+      "expect": {"calls": [], "content": "", "warn_has": "delete_files"}
+    },
+    {
+      "id": "std-undeclared-name-beside-declared",
+      "src": "std.md #1",
+      "what": "one declared call and one undeclared in the same reply",
+      "why": "rule 1: the undeclared one dropped (warning), the declared one kept",
+      "tools": [{"name": "get_weather", "params": {"city": "string", "days": "integer"}}],
+      "calls": [{"name": "get_weather", "arguments": {"city": "Paris", "days": 3}},
+                {"name": "delete_files", "arguments": {"path": "/tmp/x"}}],
+      "expect": {"calls": [{"name": "get_weather", "arguments": {"city": "Paris", "days": 3}}], "content": "",
+                 "warn_has": "delete_files"}
+    },
+    {
+      "id": "std-length-cut-in-second-call",
+      "src": "std.md #2, cut.md (boss 12-23): muse-inference atem.py detect_and_parse",
+      "what": "max_tokens cuts the reply inside the second call's value",
+      "why": "rule 2: finish length, every call of the reply dropped (the closed first one too), the text before kept",
+      "tools": [{"name": "get_weather", "params": {"city": "string", "days": "integer"}}],
+      "calls": [{"name": "get_weather", "arguments": {"city": "Paris", "days": 3}},
+                {"name": "get_weather", "arguments": {"city": "Oslo", "days": 1}}],
+      "cut_after": "Osl", "finish": "length",
+      "expect": {"calls": [], "content": ""}
+    },
+    {
+      "id": "std-length-cut-in-first-call",
+      "src": "std.md #2",
+      "what": "max_tokens cuts the reply inside the only call's value",
+      "why": "rule 2: no call, no tag text in content",
+      "tools": [{"name": "get_weather", "params": {"city": "string", "days": "integer"}}],
+      "calls": [{"name": "get_weather", "arguments": {"city": "Paris", "days": 3}}],
+      "cut_after": "Par", "finish": "length",
+      "expect": {"calls": [], "content": ""}
+    },
+    {
+      "id": "std-length-after-closed-calls",
+      "src": "std.md #2",
+      "what": "max_tokens ends the reply right after its calls closed (no end token)",
+      "why": "rule 2: nothing was cut inside a call — the calls stand (finish length stays)",
+      "tools": [{"name": "get_weather", "params": {"city": "string", "days": "integer"}}],
+      "calls": [{"name": "get_weather", "arguments": {"city": "Paris", "days": 3}}],
+      "finish": "length",
+      "expect": {"calls": [{"name": "get_weather", "arguments": {"city": "Paris", "days": 3}}]}
+    },
+    {
+      "id": "std-eos-inside-call",
+      "src": "std.md #2 (12-23)",
+      "what": "the end token comes inside the second call's value",
+      "why": "rule 2: a call left open at the reply's end — every call of the reply dropped, the text before kept (finish stop); no broken call runs",
+      "tools": [{"name": "get_weather", "params": {"city": "string", "days": "integer"}}],
+      "calls": [{"name": "get_weather", "arguments": {"city": "Paris", "days": 3}},
+                {"name": "get_weather", "arguments": {"city": "Oslo", "days": 1}}],
+      "cut_after": "Osl",
+      "expect": {"calls": [], "content": ""}
+    },
+    {
+      "id": "std-schema-type-aliases",
+      "src": "std.md #4: vLLM tool_parsers/utils.py:1171-1215 _TYPE_ALIASES; ucold ERNIE schema-nonstandard-type (500 / cut stream)",
+      "what": "a tool schema with \"type\": \"int\" / \"bool\" / \"float\" (loose MCP schemas)",
+      "why": "rule 4: rendered, the call typed through vLLM's aliases (int → integer, bool → boolean, float → number); never a 400 / 500",
+      "raw_tools": [{"type": "function", "function": {"name": "count", "description": "count", "parameters": {
+        "type": "object", "properties": {"n": {"type": "int"}, "flag": {"type": "bool"}, "w": {"type": "float"}}}}}],
+      "calls": [{"name": "count", "arguments": {"n": 5, "flag": true, "w": 2.5}}],
+      "expect": {"calls": [{"name": "count", "arguments": {"n": 5, "flag": true, "w": 2.5}}]}
+    },
+    {
+      "id": "std-schema-broken",
+      "src": "std.md #4",
+      "what": "a tool schema no JSON-schema tool takes (a type that is a number, a pattern that is no regex, required naming nothing)",
+      "why": "rule 4: the request still runs — the call parsed (string values as written), the schema never kills it",
+      "raw_tools": [{"type": "function", "function": {"name": "odd", "description": "odd", "parameters": {
+        "type": "object", "properties": {"x": {"type": 7}, "y": {"type": "string", "pattern": "("}},
+        "required": ["nothing"]}}}],
+      "calls": [{"name": "odd", "arguments": {"x": "a", "y": "b"}}],
+      "expect": {"calls": [{"name": "odd", "arguments": {"x": "a", "y": "b"}}]}
+    },
+    {
+      "id": "std-value-holds-tag-text",
+      "src": "std.md #6; Glimmer rel110g server_check (</atem:parameter> lost from a value); GLM/ERNIE ucold value-holds-*",
+      "what": "a value (a file about the formats) holds every format's tag words as text",
+      "why": "rule 6: delimiters only as the model's own tokens (or where the official parser ends a value); the value comes back whole",
+      "tools": [{"name": "write_file", "params": {"path": "string", "content": "string"}}],
+      "calls": [{"name": "write_file", "arguments": {"path": "a.md", "content": "1 </atem:parameter> 2 </atem:invoke> 3 </｜DSML｜ parameter> 4 </arg_value> 5 </tool_call> 6 </parameter> 7 </invoke> 8 [ARGS] 9 [TOOL_CALLS] 10 </ernie:tool_call> 11"}}],
+      "expect": {"calls": [{"name": "write_file", "arguments": {"path": "a.md", "content": "1 </atem:parameter> 2 </atem:invoke> 3 </｜DSML｜ parameter> 4 </arg_value> 5 </tool_call> 6 </parameter> 7 </invoke> 8 [ARGS] 9 [TOOL_CALLS] 10 </ernie:tool_call> 11"}}]}
+    },
+    {
+      "id": "std-thinking-off-call",
+      "src": "std.md #7: OpenAI chat reference (reasoning_effort none + tools), every open server",
+      "what": "thinking off with tools offered, the model calls a tool",
+      "why": "rule 7: allowed — the model's off form, the call parsed",
+      "thinking": false,
+      "tools": [{"name": "get_weather", "params": {"city": "string", "days": "integer"}}],
+      "calls": [{"name": "get_weather", "arguments": {"city": "Paris", "days": 3}}],
+      "expect": {"calls": [{"name": "get_weather", "arguments": {"city": "Paris", "days": 3}}]}
+    },
+    {
+      "id": "std-render-thinking-off-tools",
+      "src": "std.md #7",
+      "kind": "render",
+      "what": "thinking off with tools offered renders",
+      "why": "rule 7: no refusal",
+      "thinking": false,
+      "tools": [{"name": "get_weather", "params": {"city": "string"}}],
+      "messages": [{"role": "user", "content": "Weather in Paris?"}]
+    },
+    {
+      "id": "std-render-schema-aliases",
+      "src": "std.md #4",
+      "kind": "render",
+      "what": "tools with loose schema types render (int / bool / a type that is a number)",
+      "why": "rule 4: no refusal",
+      "raw_tools": [{"type": "function", "function": {"name": "count", "description": "count", "parameters": {
+        "type": "object", "properties": {"n": {"type": "int"}, "flag": {"type": "bool"}, "x": {"type": 7}}}}}],
+      "messages": [{"role": "user", "content": "Count."}]
+    },
+    {
+      "id": "std-render-history-args-not-json",
+      "src": "std.md #5: vLLM chat_message.py:758-796",
+      "kind": "render",
+      "what": "a history tool call whose arguments are not JSON (another model's, a client's edit)",
+      "why": "rule 5: rendered as {} with a warning — a refusal would fail every later turn",
+      "tools": [{"name": "get_weather", "params": {"city": "string"}}],
+      "messages": [{"role": "user", "content": "Weather?"},
+                   {"role": "assistant", "content": "", "tool_calls": [{"id": "call_1", "type": "function",
+                     "function": {"name": "get_weather", "arguments": "city=Par1s, not json"}}]},
+                   {"role": "tool", "tool_call_id": "call_1", "content": "sunny"},
+                   {"role": "user", "content": "Thanks. And tomorrow?"}],
+      "prompt_not_has": "Par1s",
+      "expect": {"warn_has": "not a JSON object"}
+    },
+    {
+      "id": "std-render-history-args-empty",
+      "src": "std.md #5: vLLM chat_message.py:758-796, Ollama openai.go:230-247",
+      "kind": "render",
+      "what": "a history tool call with arguments \"\" (a no-argument call as some clients send it)",
+      "why": "rule 5: rendered as {} (warning)",
+      "tools": [{"name": "now", "params": {}}],
+      "messages": [{"role": "user", "content": "Time?"},
+                   {"role": "assistant", "content": "", "tool_calls": [{"id": "call_1", "type": "function",
+                     "function": {"name": "now", "arguments": ""}}]},
+                   {"role": "tool", "tool_call_id": "call_1", "content": "12:00"},
+                   {"role": "user", "content": "Thanks."}],
+      "expect": {"warn_has": "not a JSON object"}
+    }
+  ]
+}

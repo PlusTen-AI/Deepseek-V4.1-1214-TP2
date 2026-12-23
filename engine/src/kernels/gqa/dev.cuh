@@ -1,8 +1,8 @@
 // dev.cuh — device helpers of the GQA attention library (kernels/gqa): ex2, packed loads, the transposed ldmatrix, the
-// e4m3 ↔ bf16 conversions of an FP8 KV row, and the Hadamard-rotated INT4 KV format (store, read-back, the rotation of
-// a warp's vector / of an MMA accumulator). Ergo and Inkling-2-Small's attention (models/*/kernels/attn) and the core
-// skeleton (core.cuh) use them; none rounds anything beyond what its name says. Moved here from the two engines'
-// attn.cu (12-14 C1), the code unchanged.
+// e4m3 ↔ bf16 conversions of an FP8 KV row, the Hadamard-rotated INT4 KV format (store, read-back, the rotation of
+// a warp's vector / of an MMA accumulator) and the NVFP4 KV format (store, exact read-back; Muse Glimmer's global
+// layers). Ergo and Inkling-2-Small's attention (models/*/kernels/attn) and the core skeleton (core.cuh) use them; none
+// rounds anything beyond what its name says. Moved here from the two engines' attn.cu (12-14 C1), the code unchanged.
 //
 // INT4 KV (a head vector of 128 dims; Inkling's full layers, attn.h "INT4"): H = the 128-point Sylvester Hadamard / √128,
 // applied as the butterfly stages of index bits 0 … 6 in that order ((a, b) → (a + b, a − b), fp32, each rounded), then
@@ -144,6 +144,81 @@ __device__ __forceinline__ void kv4_group(const uint4 c, float sc, uint8_t* row,
   const uint32_t w[4] = {c.x, c.y, c.z, c.w};
 #pragma unroll
   for (int i = 0; i < 4; ++i) *reinterpret_cast<uint4*>(row + (((4 * grp + i) ^ (key & 7)) << 4)) = kv4_word(w[i], sc);
+}
+
+// ---- NVFP4 KV (kFmtNvfp4) -------------------------------------------------------------------------------------------
+// muse-inference's NVFP4 KV cache (ExecuTorch backends/cuda/triton/kernels/nvfp4_kv.py @3c0b0e2a: 1-60 the format,
+// 320-345 _quantize_row_store, 172-230 the exact read-back; nvfp4_quantized_gemm.py:197-232 _nvfp4_block_scale at the
+// unit global scale): a head vector of 128 in 8 blocks of 16, per block
+//   s = e4m3_rn(min(max(fl(amax · fp32(1/6)), 0), 448)),  r = s > 0 ? fl(1 ⊘ s) : 0 (IEEE),
+//   code = e2m1_rn(fl(x · r)) (cvt.rn.satfinite: ±6 saturating, the sign from the sign bit — a negative that rounds to
+//   zero is code 8, −0), +0 codes where s = 0;
+// read back as e2m1 · e4m3 (≤ 6 significant bits, magnitudes 2^-10 … 2688: exact in f16 and in bf16 — muse's
+// cvt.rn.f16x2.e2m1x2 · mul.rn.f16x2, then bf16).
+// A row: INT4's record geometry — K codes [KvH][64] ‖ V codes [KvH][64] ‖ the scales [KvH][K 8 ‖ V 8] (16 B a KV head)
+// at 2·KvH·kI4Codes; byte b of a head's codes = dims 2b (low nibble), 2b + 1 (high) in the row's dim order. Blocks: V
+// (and K when KH is false) dims 16b … 16b + 15; KH (the policy's kNv4KHalves): K rows held in NEOX halves whose model
+// forms the blocks in the interleaved order (its dims 2i, 2i + 1 = dims i, 64 + i here) — block b = dims 8b … 8b + 7
+// and 64 + 8b … 64 + 8b + 7 (Muse Glimmer: muse-inference interleaves every layer's q / k rows at conversion,
+// examples/models/muse-glimmer/loaders/convert_hf_checkpoint.py:69, 296-298, 519-525, and quantizes K in that order).
+// A 16-B code group grp (dims 32·grp … 32·grp + 31: chunks 4·grp + i, i < 4) reads one 4-byte scale word of the KV
+// head's 16-B scale piece: nv4_sword its byte offset, nv4_sbyte chunk i's byte in it.
+constexpr float kNv4Sixth = 1.0f / 6.0f;  // fp32(1/6) (muse's _SIXTH 0.1666666716337204)
+template <bool KH>
+__host__ __device__ __forceinline__ int nv4_sword(int isv, int grp) {
+  return isv ? 8 + 4 * (grp >> 1) : KH ? 4 * (grp & 1) : 4 * (grp >> 1);
+}
+template <bool KH>
+__host__ __device__ __forceinline__ int nv4_sbyte(int isv, int grp, int i) {
+  return KH && !isv ? i : 2 * (grp & 1) + (i >> 1);
+}
+// a warp's head vector (lane: dims 4·lane + i, i < 4, the bf16 values in fp32) → this lane's 16 bits of codes (byte 0:
+// dims 4·lane, + 1; byte 1: + 2, + 3) and its block's scale byte (KH: block (lane & 15) >> 1 — lanes l, l ^ 1, l ^ 16,
+// l ^ 17; else block lane >> 2 — lanes l … l ^ 3); every lane must call it (the block max's shuffles)
+template <bool KH>
+__device__ __forceinline__ uint32_t nv4_pack(const float x[4], int lane, uint32_t& sbyte) {
+  float am = fmaxf(fmaxf(fabsf(x[0]), fabsf(x[1])), fmaxf(fabsf(x[2]), fabsf(x[3])));
+  am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 1));
+  am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, KH ? 16 : 2));
+  const float raw = fminf(fmaxf(__fmul_rn(am, kNv4Sixth), 0.f), 448.f);
+  const uint32_t b = __nv_cvt_float_to_fp8(raw, __NV_SATFINITE, __NV_E4M3);
+  __nv_fp8_e4m3 f;
+  f.__x = uint8_t(b);
+  const float s = float(f);
+  const float r = s > 0.f ? __fdiv_rn(1.f, s) : 0.f;
+  float v[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) v[i] = s > 0.f ? __fmul_rn(x[i], r) : 0.f;  // (+0 codes where s = 0)
+  uint16_t c01, c23;
+  asm("{ .reg .b8 t; cvt.rn.satfinite.e2m1x2.f32 t, %2, %1; cvt.u16.u8 %0, t; }" : "=h"(c01) : "f"(v[0]), "f"(v[1]));
+  asm("{ .reg .b8 t; cvt.rn.satfinite.e2m1x2.f32 t, %2, %1; cvt.u16.u8 %0, t; }" : "=h"(c23) : "f"(v[2]), "f"(v[3]));
+  sbyte = b;
+  return (uint32_t(c01) & 0xFFu) | (uint32_t(c23) & 0xFFu) << 8;
+}
+// one code byte (two e2m1, the low nibble first) × an f16 scale held twice → bf16x2 (exact)
+__device__ __forceinline__ uint32_t nv4_bf2(uint32_t byte, uint32_t sd) {
+  uint32_t h;
+  asm("{ .reg .b8 t; cvt.u8.u32 t, %1; cvt.rn.f16x2.e2m1x2 %0, t; }" : "=r"(h) : "r"(byte & 0xFFu));
+  asm("mul.rn.f16x2 %0, %0, %1;" : "+r"(h) : "r"(sd));
+  const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&h));
+  return gk::pack_bf16x2(f.x, f.y);
+}
+// one code group (16 B: dims 32·grp …) of a K (isv 0) or V (1) head and its scale word → the four 16-B chunks 4·grp …
+// of a bf16 row (the tiles' swizzle)
+template <bool KH>
+__device__ __forceinline__ void nv4_group(const uint4 c, uint32_t sw, uint8_t* row, int isv, int grp, int key) {
+  uint32_t h01, h23;  // the word's scales as f16 pairs (bytes 0, 1 | 2, 3)
+  asm("{.reg .b16 lo, hi;\n mov.b32 {lo, hi}, %2;\n cvt.rn.f16x2.e4m3x2 %0, lo;\n cvt.rn.f16x2.e4m3x2 %1, hi;}\n"
+      : "=r"(h01), "=r"(h23)
+      : "r"(sw));
+  const uint32_t w[4] = {c.x, c.y, c.z, c.w};
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const int sb = nv4_sbyte<KH>(isv, grp, i);
+    const uint32_t sd = __byte_perm(sb < 2 ? h01 : h23, 0, (sb & 1) ? 0x3232 : 0x1010);  // that scale's f16 twice
+    *reinterpret_cast<uint4*>(row + (((4 * grp + i) ^ (key & 7)) << 4)) =
+        make_uint4(nv4_bf2(w[i], sd), nv4_bf2(w[i] >> 8, sd), nv4_bf2(w[i] >> 16, sd), nv4_bf2(w[i] >> 24, sd));
+  }
 }
 
 }  // namespace gqa

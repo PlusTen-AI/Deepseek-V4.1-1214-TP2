@@ -228,6 +228,10 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0, guide=None, v
     # its tool)
     fi = getattr(chat, "force_ids", None)
     force_tools = fi is not None and "tools" in __import__("inspect").signature(fi).parameters
+    # MODEL (Chat.none_drops_tools, optional, default False): tool_choice "none" renders the prompt without the tools
+    # and parses the reply as one without tools offered (e.g. Muse Glimmer: its official server, and SGLang); False:
+    # vLLM's — the tools rendered, a call the reply writes dropped
+    none_drops = bool(getattr(chat, "none_drops_tools", False))
 
     async def off(fn, *a, **kw):
         """fn(*a, **kw) in the prep thread; the event loop serves the other requests meanwhile (the tokenizer lets go
@@ -562,7 +566,10 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0, guide=None, v
             b = await parse(await req.body())
             if "messages" in b:
                 thinking, level = thinking_mode(b)
-                rd = await off(chat.render, normalize_messages(b["messages"]), normalize_tools(b.get("tools")), thinking,
+                tl = normalize_tools(b.get("tools"))
+                if none_drops and b.get("tool_choice") == "none":
+                    tl = None
+                rd = await off(chat.render, normalize_messages(b["messages"]), tl, thinking,
                                level, b.get("chat_template_kwargs"),
                                add_generation_prompt=b.get("add_generation_prompt", True))
                 ids = await encode(rd)
@@ -599,6 +606,8 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0, guide=None, v
             thinking, level = thinking_mode(b)
             tl = normalize_tools(b.get("tools"))
             tc, named = tool_choice(b, tl)
+            if none_drops and tc == "none":
+                tl = None  # (the tools neither rendered nor parsed)
             kw = chat.template_kwargs(b)  # chat_template_kwargs + the model's options from other fields (chat_model)
             one_call = bool(tl) and tc != "none" and (tc == "named" or b.get("parallel_tool_calls") is False)
             rd = await off(chat.render, normalize_messages(b["messages"]), tl, thinking, level, kw)

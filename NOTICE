@@ -47,8 +47,10 @@ This product includes code ported from or written after:
     acceptance of the `<｜DSML｜ tool_calls>` block name besides `calls` (server/chat_model.py; the behaviour, no
     code).
   DeepSeek-V4.1-Flash-1214 for 4x DGX Sparks (dsgx10, MIT, Andy Shu) frontend/src/encoding.rs — the reply parser's
-    reading of a tool parameter written without string= (strict finite JSON as JSON, else text) and of control tokens
-    only by their token ids (server/chat_model.py; the behaviour, no code).
+    reading of control tokens only by their token ids (server/chat_model.py; the behaviour, no code).
+  deepseek-recipe (https://github.com/deepseek-ai/deepseek-recipe @ 935817c, MIT, DeepSeek) src/stream/output_parser.rs —
+    the reply parser's reading of unspaced invoke / parameter tags and of a block whose end tag is missing
+    (server/chat_model.py; the behaviour, no code).
 
 The image installs xgrammar 0.2.9 (https://github.com/mlc-ai/xgrammar, Apache-2.0) for the tool-call grammar (P808,
 server/grammar.py); it is not part of this repository.

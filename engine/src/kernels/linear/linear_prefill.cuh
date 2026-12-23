@@ -9,7 +9,8 @@
 // a CTA computes a BN × BM tile (weight rows × activation rows) through a cp.async multistage pipeline; activation k32
 // blocks sit in shared memory as [block][row][64 B] (a lane's 16-B fragment load is conflict-free), weights in their
 // packed (tile, block) order. NVFP4: the decode kernel's dequant (sc_fp4_cvt + dq_fp4: e2m1 · s · 2^-8, exact) and its
-// one fp32 scale of the (split-summed) result by gs before the output rounding.
+// one fp32 scale of the (split-summed) result by gs before the output rounding; kNvMu (forms 1 / 2): its muse operands
+// (sc_fp4_mu + dq_fp4_mu) and no scale.
 #pragma once
 
 namespace big {
@@ -34,6 +35,7 @@ struct Args {
   int M, N, K, KB, kb_split, tiles;  // tiles = npad / 16 (valid weight tiles)
   int MT, NT;                        // CTA tiles along activation rows / weight rows
   float gs = 1.f;                    // NVFP4: global scale · 2^8, applied to the fp32 sums
+  float mr = 0.f, mg = 0.f;          // kNvMu: the block factor's multiplier / divisor (nv_mr, nv_mg)
 };
 
 // NVFP4 A fragments of one 16-row tile and k32 block (lin_kernel's): the lane's codes of rows g ‖ g+8 (8 B at lane·8)
@@ -47,6 +49,19 @@ __device__ __forceinline__ void dq_nvfp4(const uint8_t* tile, const uint8_t* sca
   sc_fp4_cvt(sv, lo, hi);
   dq_fp4(w.x, lo, lo, ag);
   dq_fp4(w.y, hi, hi, ah);
+  A0[0] = ag[0], A0[1] = ah[0], A0[2] = ag[1], A0[3] = ah[1];
+  A1[0] = ag[2], A1[1] = ah[2], A1[2] = ag[3], A1[3] = ah[3];
+}
+// kNvMu (forms 1 / 2): the same bytes → lin_kernel's kNvMu operands (sc_fp4_mu + dq_fp4_mu, same slots)
+__device__ __forceinline__ void dq_nvfp4_mu(const uint8_t* tile, const uint8_t* scales, int lane, float mr, float mg,
+                                            uint32_t (&A0)[4], uint32_t (&A1)[4]) {
+  const int g = lane >> 2, t = lane & 3;
+  const uint2 w = *reinterpret_cast<const uint2*>(tile + lane * 8);
+  const uint32_t sv = *reinterpret_cast<const uint16_t*>(scales + (t >> 1) * 16 + 2 * g);
+  uint32_t l1, h1, l15, h15, ag[4], ah[4];
+  sc_fp4_mu(sv, mr, mg, l1, h1, l15, h15);
+  dq_fp4_mu(w.x, l1, l15, ag);
+  dq_fp4_mu(w.y, h1, h15, ah);
   A0[0] = ag[0], A0[1] = ah[0], A0[2] = ag[1], A0[3] = ah[1];
   A1[0] = ag[2], A1[1] = ah[2], A1[2] = ag[3], A1[3] = ah[3];
 }
@@ -128,6 +143,8 @@ __global__ void __launch_bounds__(WN * WM * 32, 1) kernel(Args a) {
           dq4(w.w, s1, A1[i][1], A1[i][3]);
         } else if constexpr (FMT == WMat::NVFP4) {
           dq_nvfp4(st + (ti * kKbs + kbl) * TB, st + C::WST + (ti * kKbs + kbl) * C::SB, lane, A0[i], A1[i]);
+        } else if constexpr (FMT == kNvMu) {
+          dq_nvfp4_mu(st + (ti * kKbs + kbl) * TB, st + C::WST + (ti * kKbs + kbl) * C::SB, lane, a.mr, a.mg, A0[i], A1[i]);
         } else {
           const uint8_t* b = st + (ti * kKbs + kbl) * TB;
           const uint4 u = *reinterpret_cast<const uint4*>(b + lane * 16), v = *reinterpret_cast<const uint4*>(b + 512 + lane * 16);
@@ -270,6 +287,8 @@ __global__ void __launch_bounds__(320, 1) kernel(Args a) {  // S ≤ 5
         dq4(w.w, s1, A1[i][1], A1[i][3]);
       } else if constexpr (FMT == WMat::NVFP4) {
         dq_nvfp4(st + ti * TB, st + WSZ + ti * SB, lane, A0[i], A1[i]);
+      } else if constexpr (FMT == kNvMu) {
+        dq_nvfp4_mu(st + ti * TB, st + WSZ + ti * SB, lane, a.mr, a.mg, A0[i], A1[i]);
       } else {
         const uint8_t* b = st + ti * TB;
         const uint4 u = *reinterpret_cast<const uint4*>(b + lane * 16), v = *reinterpret_cast<const uint4*>(b + 512 + lane * 16);
@@ -319,7 +338,7 @@ bool launch(const Lin& L, const bf16* x, void* y, int M, cudaStream_t s) {
   const int S = L.split, st = stages<FMT>(S);
   if (st == 0 || S > 5) return false;
   Args a{static_cast<const uint8_t*>(L.w), L.s, x, y, M, L.n, L.k, L.k / 32, L.k / 32 / S, L.npad / 16,
-         cdiv(M, BM), cdiv(L.npad, BN), L.gs};
+         cdiv(M, BM), cdiv(L.npad, BN), L.gs, nv_mr(L), nv_mg(L)};
   const int smem = std::max(st * stage_bytes<FMT>(S), S * BM * PF * 4);
   if (st == 3) kernel<FMT, 3, F32><<<a.MT * a.NT, WN * 32 * S, smem, s>>>(a);
   else kernel<FMT, 2, F32><<<a.MT * a.NT, WN * 32 * S, smem, s>>>(a);
@@ -337,7 +356,7 @@ template <int FMT, int WN, int WM, int ST, bool F32>
 void launch(const Lin& L, const bf16* x, void* y, int M, cudaStream_t s) {
   using C = Cfg<FMT, WN, WM, ST>;
   Args a{static_cast<const uint8_t*>(L.w), L.s, x, y, M, L.n, L.k, L.k / 32, L.k / 32 / L.split, L.npad / 16,
-         cdiv(M, C::BM), cdiv(L.npad, C::BN), L.gs};
+         cdiv(M, C::BM), cdiv(L.npad, C::BN), L.gs, nv_mr(L), nv_mg(L)};
   kernel<FMT, WN, WM, ST, F32><<<a.MT * a.NT, C::NTH, C::SMEM, s>>>(a);
   CUDA_CHECK(cudaGetLastError());
 }
@@ -364,6 +383,8 @@ void init() {
   sp::set_smem<WMat::BF16, false>(), sp::set_smem<WMat::BF16, true>();
   set_smem_all<WMat::NVFP4, false>(), set_smem_all<WMat::NVFP4, true>();
   sp::set_smem<WMat::NVFP4, false>(), sp::set_smem<WMat::NVFP4, true>();
+  set_smem_all<kNvMu, false>(), set_smem_all<kNvMu, true>();
+  sp::set_smem<kNvMu, false>(), sp::set_smem<kNvMu, true>();
 }
 
 // true if a prefill kernel takes this shape (K-split shapes need S ≤ 5 and their partials in shared memory; an NVFP4

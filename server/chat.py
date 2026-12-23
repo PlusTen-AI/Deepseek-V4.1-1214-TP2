@@ -35,6 +35,7 @@ from dataclasses import dataclass
 
 import chat_model as M  # MODEL: the template's markers, efforts and parser (server/chat_model.py)
 from proto import render as hr
+from proto import toolstd
 from proto.stream import Detok, add_call, qlog  # noqa: F401  (Detok: app.py's)
 from proto.tokens import SpanTokenizer
 
@@ -202,7 +203,7 @@ class Prompt(list):
 
 def _tool_calls(i, calls):
     """Assistant tool_calls as vLLM gives them to the template: arguments parsed from their JSON string into an object
-    (empty, invalid or not an object → {})."""
+    (empty, invalid or not an object → {} and a warning: proto/toolstd.py rule 5)."""
     out = []
     for tc in calls:
         if not isinstance(tc, dict):
@@ -212,17 +213,7 @@ def _tool_calls(i, calls):
             raise ValueError("chat completions only support assistant tool_calls of type 'function'.")
         if not isinstance(f.get("name"), str):
             raise ValueError(f"messages[{i}].tool_calls: each call needs function.name")
-        a = f.get("arguments")
-        if not a:
-            a = {}
-        elif isinstance(a, str):
-            try:
-                a = json.loads(a)
-            except ValueError:
-                a = {}
-        if not isinstance(a, dict):
-            a = {}
-        out.append(dict(tc, function=dict(f, arguments=a)))
+        out.append(dict(tc, function=dict(f, arguments=toolstd.history_arguments(f.get("arguments")))))
     return out
 
 

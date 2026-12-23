@@ -35,12 +35,21 @@ struct Cand {
 //   o = bf16(b0 · x_m); o = bf16(o + d0 · x_m); o = bf16(o + bf16(b1 · x_p)); o = bf16(o + d1 · x_p)
 // x_p = x[m − 1] inside the sequence's block, 0 for its first row (m % block == 0). base = the side's base_kernel
 // [2][H] bf16. y must not be x. H % 8 == 0, group % 8 == 0.
+// muse (Config::muse_round; default off = the z-lab points above): Meta muse-inference's DFlashGroupedConv._convolve
+// (examples/models/muse-glimmer/model/dflash2.py — coefficients = base.float() + delta.float(), output = c0 · x_m, output
+// = output + c1 · x_p, one .to(bf16)), torch eager's separate fp32 operations in its order (no FMA):
+//   c0 = b0 + d0; c1 = b1 + d1; o = c0 · x_m; o = o + c1 · x_p; y = bf16(o)
 void conv2(const bf16* x, const bf16* coef, int side, const bf16* base, int M, int block, int H, int group, bf16* y,
-           cudaStream_t s, bool pdl = false);
+           cudaStream_t s, bool pdl = false, bool muse = false);
 
 // A rank's records (kernels/sample sample_cands: [M][kSparseRec], the vocabulary part's candidates from the top —
 // larger logit first, ties to the lower id) → its first kSelTop: out [M][kSelTop]
-void cand_pack(const SparseCand* rec, int M, Cand* out, cudaStream_t s, bool pdl = false);
+// muse (Config::muse_round): Meta muse-inference's candidates — the top kSelTop of the bf16 head values (ET muse-glimmer
+// model/dflash_model.py:553-568 _draft_output: lm_head(h).float() of the bf16 head output; source_transformations/
+// cuda.py:497-535 dflash2_top_candidates: a tied cutoff keeps the lowest token ids): the record's
+// kSparseK entries re-ranked by (bf16 of the logit, larger first; ties to the lower id), x = that bf16 value. Exact
+// unless the bf16 value of the record's last entry equals the kSelTop-th's (a tie group past kSparseK fp32 places)
+void cand_pack(const SparseCand* rec, int M, Cand* out, cudaStream_t s, bool pdl = false, bool muse = false);
 // The W ranks' lists all [M][W][kSelTop] (ids distinct) → the row's kSelTop best in the same order: ids [M][kSelTop],
 // x [M][kSelTop] = bf16 of the logit as fp32 (the maker's unary is a bf16 tensor). NaN ranks as −inf.
 void cand_merge(const Cand* all, int W, int M, int* ids, float* x, cudaStream_t s, bool pdl = false);
@@ -55,8 +64,10 @@ void sel_index(const int* ids, const int* anchor, int B, int block, int row0, in
 // (hidden_projection of the block rows), x [M][kSelTop]:
 //   S[b · N + t][p][c] = bf16(x[row][c] + bf16(Σ_r bf16(prow[p][r] · hp[row][r]) · srow[c][r]))   (fp32; r in order)
 // row = b · block + row0 + t. S [B · N][kSelTop][kSelTop] fp32. At t = 0 every p is the anchor's row.
+// muse (Config::muse_round): Meta muse-inference's CandidateSelector.forward — unary.float() + pair.float(), S kept fp32
+// (no last bf16 rounding): S = x[row][c] + bf16(Σ_r …) (the pair term as above). bf16(S muse) == S off, bitwise.
 void sel_edges(const bf16* prow, const bf16* srow, const float* x, const bf16* hp, int B, int block, int row0, int N,
-               int rank, float* S, cudaStream_t s, bool pdl = false);
+               int rank, float* S, cudaStream_t s, bool pdl = false, bool muse = false);
 // The walk. p = the slot of prev[b] among draft t − 1's candidates (0 at t = 0: prev is the anchor).
 // greedy step t: the candidate with the largest S[b · N + t][p][·] (ties: the lower token id; NaN as −inf) →
 //   prev[b] = drafts[b · nd + t] = its id, qp[b · nd + t] = 1

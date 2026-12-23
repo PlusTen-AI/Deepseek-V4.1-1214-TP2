@@ -29,7 +29,8 @@
 // NVFP4 (W4A16: a checkpoint's W4A16_NVFP4 tensors through lin_upload / lin_load_nvfp4, or lin_make_nvfp4's copy of a
 // bf16 matrix): every M — the decode kernel at M ≤ 64, above it the tiled kernels of linear_prefill.cuh (base) and
 // p004_gemm_tune.cuh (P004 on) with the decode kernel's operands (e2m1 · e4m3 · 2^-8 exact in bf16), chains, split sums
-// and one fp32 scale by g · 2^8 before the output rounding: every row bitwise the decode kernel's.
+// and one fp32 scale by g · 2^8 before the output rounding: every row bitwise the decode kernel's. Forms 1 / 2
+// (lin_nvfp4_muse, Lin::nv_dec): the same kernels with muse-inference's operands bf16(fl(e2m1 · c)) and no scale.
 // Several checkpoint tensors can be fused along N at upload (vLLM's local output order):
 //   e.g. qkv = q_proj ‖ k_proj ‖ v_proj   ·  gate_up = gate_proj ‖ up_proj   (MODEL: the fusions this model uses)
 // Contract (all kernels in this engine): deterministic and batch-invariant — a row's result never depends on M or on
@@ -54,6 +55,13 @@ struct Lin {
   int npad = 0;           // n rounded up to the 64-row CTA tile (zero rows)
   int split = 1;          // K splits (fixed per shape at upload, summed in fixed order; never depends on M)
   float gs = 1.f;         // NVFP4: global scale · 2^8
+  // NVFP4 weight decode form (lin_nvfp4_muse; default 0 = every other engine): 0 the exact operands e2m1 · e4m3 · 2^-8
+  // and one fp32 scale by gs on the sums (vLLM / SGLang); 1 / 2 Meta muse-inference's CudaNVFP4Tensor 16-bit decode:
+  // each weight w = bf16(fp32(e2m1 · c)) with c = fl(e4m3 · mscale) (1: a ModelOpt W4A16 without global_scale — the
+  // per_tensor_scale multiply) or c = fl(e4m3 / mscale) (2: the IEEE quotient by the quantizer's global scale), the
+  // sums not scaled
+  int nv_dec = 0;
+  float mscale = 0.f;
   // P013 lin_pack12 (bf16 only): 12-bit copy for the decode kernel, layout in p013_pack12.cuh; null when not built
   uint8_t* pk = nullptr;       // device: 768 B per (16-row tile, k32 block)
   uint8_t* pk_base = nullptr;  // device: per row exponent window base, npad bytes
@@ -96,6 +104,13 @@ Lin lin_make_nvfp4(int n, int k, const bf16* w, int split = 1);
 // byte j; e4m3 scales [n][k / 16]; global scale g — w = e2m1 · e4m3 · g); host pointers. split as lin_make_nvfp4's (1:
 // as before; 0 = from the shape).
 Lin lin_load_nvfp4(int n, int k, const uint8_t* codes, const uint8_t* scales, float g, int split = 1);
+// An NVFP4 Lin → muse-inference's 16-bit weight decode (Lin::nv_dec 1: c = e4m3 · scale; div: 2, c = e4m3 / scale):
+// every kernel of the Lin (decode, base prefill, P004, P2924; a pair / parts call of NVFP4 Lins runs them one Lin at a
+// time — P114 / P670 are bf16-only) then reads the same bf16 operands, so every row stays bitwise the decode kernel's.
+// No copy (the kernels decode the stored codes and scales). scale in [2^-100, 2^100] (else it fails). Call after the
+// load, before any forward; a Lin left in form 0 is unchanged.
+#define PLUS_LIN_NV_MUSE 1
+void lin_nvfp4_muse(Lin& L, float scale, bool div);
 void lin_free(Lin& L);
 
 // x [M, k] bf16 row-major, 16-byte aligned; M ≤ kMaxRows. No workspace or global state (split-K partials are reduced
@@ -107,6 +122,14 @@ void lin_forward_f32(const Lin& L, const bf16* x, float* y, int M, cudaStream_t 
 // = lin_forward(…, LinCopy::kInt8): the INT8 copy at any M. M > 64 the tiled INT8 GEMM — every row's bits as at M ≤ 64.
 void lin_forward_q8(const Lin& L, const bf16* x, bf16* y, int M, cudaStream_t s);
 void lin_forward_q8_f32(const Lin& L, const bf16* x, float* y, int M, cudaStream_t s);
+// Meta muse-inference's nvfp4_mxfp8 (act_dtype mxfp8 — SM120 block-scaled FP8 MMA) on an NVFP4 Lin in form 2
+// (lin_nvfp4_muse div): the activations → MXFP8 per row (e4m3, one ue8m0 a 32-k group: e = ceil(log2(fl(amax / 448)))
+// in [−126, 127], element e4m3_rn_satfinite(x · 2^−e)), the weights converted to MXFP8 in the kernel per 32-k group —
+// no copy (c = fl(e4m3 / mscale) a 16-block, e = ceil(log2(fl(fl(6 · max|c|) / 448))), w8 = e4m3_rn_satfinite(
+// bf16(fp32(e2m1 · c)) · 2^−e)) — fp32 accumulate in a fixed order, y = bf16(acc) once (the weights carry the global
+// scale). Any M ≥ 1; each row a function of its own x only (batch- and chunk-invariant).
+#define PLUS_LIN_MX8 1
+void lin_forward_mx8(const Lin& L, const bf16* x, bf16* y, int M, cudaStream_t s);
 // P114 lin_pair: two Lins on the same x (same K and split, e.g. P700's column halves) as one launch when the patch is
 // on and the shapes allow (M ≤ 32, P772 lin_small64: ≤ 64; one wave); otherwise lin_forward_f32(A), then
 // lin_forward_f32(B). Same bits.

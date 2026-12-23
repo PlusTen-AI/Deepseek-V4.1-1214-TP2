@@ -13,6 +13,8 @@
 //            (exact): sc_fp4's bits for every normal scale; kernels/linear's NVFP4 copies (drafter / draft lm_head)
 //   dq_pair  cvt.rn.bf16x2.e4m3x2 (exact, subnormal and zero scales included) × 2^119 (exact), A = e2m1 · s · 2^-7; the
 //            fp32 sum then carries 2^-7, so the global scale is applied as acc · (g · kLift) (b12x native_nvfp4_scales)
+//   sc_fp4_mu + dq_fp4_mu  Meta muse-inference's 16-bit decode (kernels/linear forms 1 / 2): A = bf16(fl(e2m1 · c)) with
+//            the global scale inside c (fp32 per block), the sums not scaled — rounded operands, not the exact ones
 //
 // Pair layout (Pairs<H, I>, packed at load by k_pack): a "pair" = two 16-row tiles T0, T1 one warp computes together
 //   gate/up pair i (I/16 an expert): T0 = gate rows 16i … 16i+15, T1 = up rows 16i … (h = SwiGLU of the pair in registers)
@@ -78,6 +80,69 @@ __device__ __forceinline__ void dq_fp4(uint32_t q, uint32_t lo, uint32_t hi, uin
     a[j] = hmul2((w & 0x80008000u) | ((w & 0x70007000u) >> 6), (j & 1) ? hi : lo);
   }
 }
+// ---- device: Meta muse-inference's 16-bit decode (kernels/linear NVFP4 forms 1 / 2, lin_nvfp4_muse) ---------------------
+// muse's W4A16 weights (executorch backends/cuda/triton/kernels nvfp4_quantized_gemm.py:336-385 _block_factor /
+// _decode_pair, nvfp4_small_m_gemm.py:20-45, 360-382 _decode_permute_scaled): w = bf16(fl(e2m1 · c)), c the fp32 factor of
+// the 16-block (sc_fp4_mu), the sums not scaled afterwards. muse's own small-M form, used here: per block B1 = bf16(c) and
+// B15 = bf16(fl(1.5 · c)); a code is a signed power of two P (0, 0.5, 1, 1, 2, 2, 4, 4 for magnitudes 0 … 7) times B15
+// (codes 1.5, 3, 6) or B1 (the rest) — 0, B1 / 2, B1, B15, 2·B1, 2·B15, 4·B1, 4·B15: exact products while they stay
+// in BF16's normal range (lin_nvfp4_muse's scale range keeps them there), each the once-rounded e2m1 · c
+// (fl(3c) = 2·fl(1.5c), fl(c / 2) = c / 2 exactly).
+// prmt in sign mode (selector nibbles with bit 3 set): byte i = the msb of the selected byte, replicated
+template <uint32_t SEL>
+__device__ __forceinline__ uint32_t prmt_sign(uint32_t a, uint32_t b) {
+  uint32_t d;
+  asm("prmt.b32 %0, %1, %2, %3;" : "=r"(d) : "r"(a), "r"(b), "n"(SEL));
+  return d;
+}
+__device__ __forceinline__ uint32_t e4m3x2_bf16x2(uint32_t two) {  // low 16 bits: 2 e4m3 bytes → bf16x2, exact
+  uint32_t b;
+  asm("{ .reg .b16 l, u; mov.b32 {l, u}, %1; cvt.rn.bf16x2.e4m3x2 %0, l; }" : "=r"(b) : "r"(two));
+  return b;
+}
+__device__ __forceinline__ uint32_t pk_bf16x2(float lo, float hi) {  // RN, subnormals kept
+  uint32_t d;
+  asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(d) : "f"(hi), "f"(lo));
+  return d;
+}
+// a block's fp32 factor from its e4m3 value s: c = fl(s · mr) (mg = 0: form 1, mr = the multiplier) or the IEEE
+// quotient s / mg (form 2: mr = RN(1 / mg)) by Markstein's correction of q = fl(s · mr) — muse's _block_factor DIV_PTS
+// (equal to the quotient for every e4m3 s and every divisor whose quotients and residuals stay normal: lin_nvfp4_muse's
+// range; checked exhaustively over the significands)
+__device__ __forceinline__ float mu_factor(float s, float mr, float mg) {
+  const float q = __fmul_rn(s, mr);
+  return mg != 0.f ? __fmaf_rn(__fmaf_rn(-q, mg, s), mr, q) : q;
+}
+// e4m3 scales of rows r / r+8 (low 16 bits, as sc_fp4) → bf16x2 broadcasts of B1 (b1lo row r, b1hi row r+8) and B15
+__device__ __forceinline__ void sc_fp4_mu(uint32_t two, float mr, float mg, uint32_t& b1lo, uint32_t& b1hi, uint32_t& b15lo,
+                                          uint32_t& b15hi) {
+  const uint32_t b = e4m3x2_bf16x2(two);
+  const float c0 = mu_factor(__uint_as_float(b << 16), mr, mg), c1 = mu_factor(__uint_as_float(b & 0xffff0000u), mr, mg);
+  const float d0 = __fmul_rn(c0, 1.5f), d1 = __fmul_rn(c1, 1.5f);
+  b1lo = pk_bf16x2(c0, c0), b1hi = pk_bf16x2(c1, c1), b15lo = pk_bf16x2(d0, d0), b15hi = pk_bf16x2(d1, d1);
+}
+// a lane's word (8 e2m1 codes, nibbles from the low end [k6,k4,k2,k0,k7,k5,k3,k1], all of one row and 16-block) and its
+// row's broadcasts s1 (B1) / s15 (B15) → dq_fp4's words 2H, 2H + 1: H = 0 (k0,k1), (k2,k3); H = 1 (k4,k5), (k6,k7).
+// The magnitudes of the half's 4 nibble pairs index byte tables (prmt): P's high and low bytes and the B15 mask; the
+// sign bits are copied into the high bytes (prmt sign mode); the bytes are interleaved into the two words.
+template <int H>
+__device__ __forceinline__ void dq_fp4_mu2(uint32_t q, uint32_t s1, uint32_t s15, uint32_t& w0, uint32_t& w1) {
+  // nibbles (low end first) H 0: [k2 k0 k3 k1] (q's bytes 1, 3), H 1: [k6 k4 k7 k5] (bytes 0, 2), sign bits cleared
+  const uint32_t x = __byte_perm(q & 0x77777777u, 0u, H ? 0x0020 : 0x0031);
+  const uint32_t sg = prmt_sign<H ? 0xEAC8u : 0xFBD9u>(q << 4, q);  // the same nibbles' signs: 0x00 / 0xFF a byte
+  const uint32_t hb = __byte_perm(0x3F3F3F00u, 0x40404040u, x) | (sg & 0x80808080u);  // bf16 0, .5, 1, 1, 2, 2, 4, 4: high
+  const uint32_t lb = __byte_perm(0x80800000u, 0x80800000u, x);                       // … and low bytes
+  const uint32_t mk = __byte_perm(0xFF000000u, 0xFF00FF00u, x);                       // 0xFF: magnitudes 3, 5, 7
+  const uint32_t m0 = __byte_perm(mk, 0u, 0x3311), m1 = __byte_perm(mk, 0u, 0x2200);  // per bf16 half
+  w0 = hmul2(__byte_perm(lb, hb, 0x7351), (s15 & m0) | (s1 & ~m0));  // nibbles 1, 3 of x: (k0, k1) / (k4, k5)
+  w1 = hmul2(__byte_perm(lb, hb, 0x6240), (s15 & m1) | (s1 & ~m1));  // nibbles 0, 2: (k2, k3) / (k6, k7)
+}
+// all four words (dq_fp4's a[0 … 3])
+__device__ __forceinline__ void dq_fp4_mu(uint32_t q, uint32_t s1, uint32_t s15, uint32_t a[4]) {
+  dq_fp4_mu2<0>(q, s1, s15, a[0], a[1]);
+  dq_fp4_mu2<1>(q, s1, s15, a[2], a[3]);
+}
+
 // both tiles of a pair at k-step 2g + h (one cvt pair, shared by the two tiles): A = e2m1 · s · 2^-7 exactly
 __device__ __forceinline__ void dq_pair(const uint4& w, uint32_t sw, int h, uint32_t a0[4], uint32_t a1[4]) {
   uint32_t b;

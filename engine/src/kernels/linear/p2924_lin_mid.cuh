@@ -21,7 +21,9 @@
 // scale / x pieces (byte copies), the same dequant (big::dq_nvfp4 = lin_kernel's sc_fp4_cvt + dq_fp4), the same MMAs (k32
 // blocks ascending, k16 step 0 then step 1, one fp32 accumulator from 0), then lin_kernel's epilogue arithmetic at S = 1
 // (v = acc, v *= gs, one rounding to bf16 — or the fp32). An MMA column is one row's chain, so which rows and tiles a CTA
-// holds never changes a value.
+// holds never changes a value. NVFP4 forms 1 / 2 (L.nv_dec, lin_nvfp4_muse): the MU instances — big::dq_nvfp4_mu (the
+// decode kernel's kNvMu operands) and v = acc (no scale); ≤ 16 warps a CTA (registers ≤ 128 a thread: the muse decode's
+// byte tables and B15 broadcasts), so a shape of 17 … 24 warps keeps the decode kernel / P004 there.
 #pragma once
 
 namespace mid {
@@ -32,7 +34,7 @@ constexpr int kMaxRowsTake = 128;  // the choice: above, P004 (run 2: at 192 / 2
 constexpr int kSmallTiles = 4;     // a Lin of < 4 tiles an SM takes the choice only from 64 rows (run 2: drafter q TP2,
                                    // T 128, at 32 / 48 rows the decode kernel 39.3 / 46.7 µs, here ≥ 43.3 / 50.3)
 constexpr int kMinTilesSm = 2;   // a Lin of fewer than 2 tiles an SM (T < 96) keeps the decode kernel / P004
-template <int NT> constexpr int max_warps() { return NT <= 4 ? 24 : 16; }  // registers: ≤ 85 / ≤ 128 a thread
+template <int NT, bool MU = false> constexpr int max_warps() { return NT <= 4 && !MU ? 24 : 16; }  // registers: ≤ 85 / ≤ 128 a thread
 
 struct Args {
   const uint8_t* w;  // packed codes [tile][k32 block][256 B]
@@ -42,15 +44,16 @@ struct Args {
   int M, N, K, KB, T;        // T = npad / 16 tiles
   int nc, rows;              // column parts (gridDim.x), rows a group (8·NT; gridDim.y groups)
   int ST, WST, SST, STAGE;   // stages (3 or 4); a stage: codes [W][CK][256], scales [W][CK][32], x pieces
-  float gs;                  // global scale · 2^8, applied to the fp32 sums
+  float gs;                  // global scale · 2^8, applied to the fp32 sums (not MU's)
+  float mr, mg;              // MU: the block factor's multiplier / divisor (nv_mr, nv_mg)
 };
 
 // PDL (P061 lin_pdl): launched as a programmatic dependent — the first ST − 1 stages' codes and scales requested before
 // griddepcontrol.wait, the activation after it (plain loads into the same stage slots: the cp.async groups stay one a
 // stage), each warp's next chunks into L2 right after the wait (lin_kernel's PDL = 1 order). CK (k32 blocks a stage) is
 // a template argument so the block loop unrolls and the next block's loads / dequant overlap this block's MMAs.
-template <int NT, int CK, bool F32, bool PDL>
-__global__ void __launch_bounds__(32 * max_warps<NT>()) kernel(Args a) {
+template <int NT, int CK, bool F32, bool PDL, bool MU>
+__global__ void __launch_bounds__(32 * max_warps<NT, MU>()) kernel(Args a) {
   constexpr int TB = Fmt<WMat::NVFP4>::TB, SB = Fmt<WMat::NVFP4>::SB, PT = CK * (TB / 16);  // 256, 32, pieces a tile
   extern __shared__ __align__(16) uint8_t sm[];
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
@@ -130,7 +133,8 @@ __global__ void __launch_bounds__(32 * max_warps<NT>()) kernel(Args a) {
 #pragma unroll
       for (int kbl = 0; kbl < CK; kbl++) {
         uint32_t A0[4], A1[4];
-        big::dq_nvfp4(st + (warp * CK + kbl) * TB, st + a.WST + (warp * CK + kbl) * SB, lane, A0, A1);
+        if constexpr (MU) big::dq_nvfp4_mu(st + (warp * CK + kbl) * TB, st + a.WST + (warp * CK + kbl) * SB, lane, a.mr, a.mg, A0, A1);
+        else big::dq_nvfp4(st + (warp * CK + kbl) * TB, st + a.WST + (warp * CK + kbl) * SB, lane, A0, A1);
         uint4 xv[NT];
 #pragma unroll
         for (int nt = 0; nt < NT; nt++)
@@ -156,7 +160,8 @@ __global__ void __launch_bounds__(32 * max_warps<NT>()) kernel(Args a) {
     for (int e = 0; e < 4; e++) {
       const int mm = m + (e & 1), nn = n + (e >> 1) * 8;
       if (mm >= a.M || nn >= a.N) continue;
-      const float v = acc[nt][e] * a.gs;
+      float v = acc[nt][e];
+      if constexpr (!MU) v *= a.gs;
       if constexpr (F32) static_cast<float*>(a.y)[size_t(mm) * a.N + nn] = v;
       else static_cast<bf16*>(a.y)[size_t(mm) * a.N + nn] = __float2bfloat16_rn(v);
     }
@@ -170,29 +175,30 @@ struct Cfg {
 };
 
 int g_sms = 48, g_thr_sm = 1536;
-int g_regs[8][2][2][2] = {};  // [NT − 1][CK 2 / 4][F32][PDL] registers a thread
+int g_regs[2][8][2][2][2] = {};  // [MU][NT − 1][CK 2 / 4][F32][PDL] registers a thread
 int g_force = -1;             // tests (lin_mid_force): −1 the rule's choice, ≥ 0 candidate index of cands()
 
-template <int NT, int CK, bool F32, bool PDL>
+template <int NT, int CK, bool F32, bool PDL, bool MU>
 void set1() {
-  CUDA_CHECK(cudaFuncSetAttribute(kernel<NT, CK, F32, PDL>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBlock));
+  CUDA_CHECK(cudaFuncSetAttribute(kernel<NT, CK, F32, PDL, MU>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBlock));
   cudaFuncAttributes fa{};
-  CUDA_CHECK(cudaFuncGetAttributes(&fa, kernel<NT, CK, F32, PDL>));
-  g_regs[NT - 1][CK == 4][F32][PDL] = fa.numRegs;
+  CUDA_CHECK(cudaFuncGetAttributes(&fa, kernel<NT, CK, F32, PDL, MU>));
+  g_regs[MU][NT - 1][CK == 4][F32][PDL] = fa.numRegs;
 }
-template <int... I>
+template <bool MU, int... I>
 void set_all(std::integer_sequence<int, I...>) {
-  (set1<I + 1, 2, false, false>(), ...), (set1<I + 1, 2, false, true>(), ...);
-  (set1<I + 1, 2, true, false>(), ...), (set1<I + 1, 2, true, true>(), ...);
-  (set1<I + 1, 4, false, false>(), ...), (set1<I + 1, 4, false, true>(), ...);
-  (set1<I + 1, 4, true, false>(), ...), (set1<I + 1, 4, true, true>(), ...);
+  (set1<I + 1, 2, false, false, MU>(), ...), (set1<I + 1, 2, false, true, MU>(), ...);
+  (set1<I + 1, 2, true, false, MU>(), ...), (set1<I + 1, 2, true, true, MU>(), ...);
+  (set1<I + 1, 4, false, false, MU>(), ...), (set1<I + 1, 4, false, true, MU>(), ...);
+  (set1<I + 1, 4, true, false, MU>(), ...), (set1<I + 1, 4, true, true, MU>(), ...);
 }
 void init() {
   int dev = 0;
   CUDA_CHECK(cudaGetDevice(&dev));
   CUDA_CHECK(cudaDeviceGetAttribute(&g_sms, cudaDevAttrMultiProcessorCount, dev));
   CUDA_CHECK(cudaDeviceGetAttribute(&g_thr_sm, cudaDevAttrMaxThreadsPerMultiProcessor, dev));
-  set_all(std::make_integer_sequence<int, 8>{});
+  set_all<false>(std::make_integer_sequence<int, 8>{});
+  set_all<true>(std::make_integer_sequence<int, 8>{});
 }
 
 inline bool shape_ok(const Lin& L, int M) {
@@ -206,7 +212,7 @@ inline int stage_bytes(int w, int nt, int ck) { return w * ck * (Fmt<WMat::NVFP4
 inline std::vector<Cfg> cands(const Lin& L, int M, bool f32, bool pdl) {
   std::vector<Cfg> out;
   if (!shape_ok(L, M)) return out;
-  const int T = L.npad / 16, KB = L.k / 32, g0 = cdiv(M, 64);
+  const int T = L.npad / 16, KB = L.k / 32, g0 = cdiv(M, 64), mu = L.nv_dec != 0;
   for (int mul : {1, 2, 4}) {
     const int groups = g0 * mul;
     if (groups > 8 || cdiv(M, groups) < 8 || (mul > 1 && cdiv(cdiv(M, groups), 8) == cdiv(cdiv(M, groups / 2), 8))) continue;
@@ -214,7 +220,7 @@ inline std::vector<Cfg> cands(const Lin& L, int M, bool f32, bool pdl) {
     for (int q = 1; q <= 2; q++) {
       if ((g_sms * q) % groups) continue;
       const int nc = std::min(T, g_sms * q / groups), w = cdiv(T, nc);
-      if (w > (nt <= 4 ? 24 : 16)) continue;
+      if (w > (nt <= 4 && !mu ? 24 : 16)) continue;  // max_warps
       const int budget = q == 1 ? kSmemBlock : 102400 / 2 - 1024;
       static constexpr int kStCk[4][2] = {{4, 4}, {3, 4}, {4, 2}, {3, 2}};
       int st = 0, ck = 0;
@@ -224,7 +230,7 @@ inline std::vector<Cfg> cands(const Lin& L, int M, bool f32, bool pdl) {
           break;
         }
       if (!ck) continue;
-      const int regs = (g_regs[nt - 1][ck == 4][f32][pdl] + 7) / 8 * 8;
+      const int regs = (g_regs[mu][nt - 1][ck == 4][f32][pdl] + 7) / 8 * 8;
       if (q * w * 32 * regs > 65536 || q * w * 32 > g_thr_sm) continue;
       out.push_back(Cfg{nt, ck, st, q, gr, nc, w});
     }
@@ -248,7 +254,7 @@ template <int NT, int CK, bool F32>
 void launch(const Lin& L, const bf16* x, void* y, int M, const Cfg& c, cudaStream_t s) {
   const int WST = c.w * CK * Fmt<WMat::NVFP4>::TB, SST = c.w * CK * Fmt<WMat::NVFP4>::SB;
   Args a{static_cast<const uint8_t*>(L.w), L.s, x, y, M, L.n, L.k, L.k / 32, L.npad / 16, c.nc, 8 * NT,
-         c.st, WST, SST, stage_bytes(c.w, NT, CK), L.gs};
+         c.st, WST, SST, stage_bytes(c.w, NT, CK), L.gs, nv_mr(L), nv_mg(L)};
   cudaLaunchConfig_t cfg = {};
   cfg.gridDim = dim3(c.nc, c.groups);
   cfg.blockDim = dim3(32 * c.w);
@@ -264,8 +270,13 @@ void launch(const Lin& L, const bf16* x, void* y, int M, const Cfg& c, cudaStrea
   }
   cfg.attrs = at;
   cfg.numAttrs = pdl ? 1 : 0;
-  if (pdl) CUDA_CHECK(cudaLaunchKernelEx(&cfg, kernel<NT, CK, F32, true>, a));
-  else CUDA_CHECK(cudaLaunchKernelEx(&cfg, kernel<NT, CK, F32, false>, a));
+  if (L.nv_dec) {  // forms 1 / 2: the MU instances
+    if (pdl) CUDA_CHECK(cudaLaunchKernelEx(&cfg, kernel<NT, CK, F32, true, true>, a));
+    else CUDA_CHECK(cudaLaunchKernelEx(&cfg, kernel<NT, CK, F32, false, true>, a));
+    return;
+  }
+  if (pdl) CUDA_CHECK(cudaLaunchKernelEx(&cfg, kernel<NT, CK, F32, true, false>, a));
+  else CUDA_CHECK(cudaLaunchKernelEx(&cfg, kernel<NT, CK, F32, false, false>, a));
 }
 
 // lin_forward's NVFP4 branch (P2924 on): false = not covered here (the caller's paths run)

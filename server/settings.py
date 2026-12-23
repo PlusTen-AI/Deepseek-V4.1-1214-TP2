@@ -357,6 +357,19 @@ def patches_env(s, root=REPO, overrides=(), env=None):
     return ",".join(x for x in (fmt(files), env.get(f"{env_prefix(root)}_PATCHES", ""), fmt(over)) if x)
 
 
+def posix_tz(zz):
+    """`date +%Z%z` ("KST+0900", "+0530+0530", "UTC+0000") → a POSIX TZ ("KST-9", "<+0530>-5:30", "UTC0"); "" when it
+    is not that form (POSIX: the sign is west of Greenwich, a name not of 3+ letters quoted in <>)"""
+    m = re.fullmatch(r"(.*?)([+-])(\d\d)(\d\d)", zz or "")
+    if not m:
+        return ""
+    name, sign, h, mi = m.group(1), m.group(2), int(m.group(3)), int(m.group(4))
+    if not re.fullmatch(r"[A-Za-z]{3,}", name):
+        name = f"<{sign}{m.group(3)}{m.group(4)}>" if not re.fullmatch(r"[A-Za-z0-9+-]{3,}", name) else f"<{name}>"
+    off = ("" if (h, mi) == (0, 0) or sign == "-" else "-") + str(h) + (f":{mi:02d}" if mi else "")
+    return name + off
+
+
 def worker_addrs(s):
     """The (first) worker's CX7 address(es): cluster.worker_addr, else the host part of cluster.worker (cluster.nodes:
     its first entry's address). [] at world 1 (no worker)."""

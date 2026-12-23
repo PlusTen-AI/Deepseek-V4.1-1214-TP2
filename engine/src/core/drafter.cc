@@ -279,12 +279,15 @@ Source st_source(const std::string& file) {
 }
 
 namespace {
-// rows [r0, r0 + nr) × columns [c0, c0 + nc) of NVFP4 tensors, stacked along N in order → one Lin (one global scale)
+// rows [r0, r0 + nr) × columns [c0, c0 + nc) of NVFP4 tensors, stacked along N in order → one Lin (one global scale).
+// muse (Config::muse_round): the Lin in muse-inference's 16-bit decode, c = fl(e4m3 · g) with g the stored _scale_2
+// (kernels/linear lin_nvfp4_muse form 1 — ET dflash_loader.py:476-535: per_tensor_scale = weight_scale_2, no
+// global_scale; the fused parts share g, so each row's weights are those of its own tensor)
 struct Cut {
   const Tensor* t;
   int64_t r0, nr, c0, nc;
 };
-Lin nvfp4_of(const std::vector<Cut>& cuts, const char* what, double* bytes) {
+Lin nvfp4_of(const std::vector<Cut>& cuts, const char* what, double* bytes, bool muse) {
   int64_t N = 0;
   const int64_t K = cuts.at(0).nc;
   const float g = cuts[0].t->g;
@@ -310,7 +313,9 @@ Lin nvfp4_of(const std::vector<Cut>& cuts, const char* what, double* bytes) {
     n0 += c.nr;
   }
   *bytes += double(cw.size() + cs.size());
-  return lin_load_nvfp4(int(N), int(K), cw.data(), cs.data(), g);
+  Lin L = lin_load_nvfp4(int(N), int(K), cw.data(), cs.data(), g);
+  if (muse) lin_nvfp4_muse(L, g, false);
+  return L;
 }
 bf16* vec_bf16(const Tensor& t, int64_t n, const char* what, double* bytes) {
   if (t.fmt != kTBF16 || numel(t.shape) != n) qlog::fail("drafter", "%s: bf16 [%lld] expected", what, (long long)n);
@@ -319,8 +324,8 @@ bf16* vec_bf16(const Tensor& t, int64_t n, const char* what, double* bytes) {
 }
 // a whole matrix [n, k] in its stored format: NVFP4 → its 4-bit Lin (as before); BF16 (a part the checkpoint's packer
 // left unquantized) → a bf16 Lin (kernels/linear lin_make: the same decode kernel family, 64-row passes)
-Lin whole_of(const Tensor& t, int64_t n, int64_t k, const char* what, double* bytes) {
-  if (t.fmt == kTNVFP4) return nvfp4_of({{&t, 0, n, 0, k}}, what, bytes);
+Lin whole_of(const Tensor& t, int64_t n, int64_t k, const char* what, double* bytes, bool muse) {
+  if (t.fmt == kTNVFP4) return nvfp4_of({{&t, 0, n, 0, k}}, what, bytes, muse);
   if (t.fmt != kTBF16 || t.shape != std::vector<int64_t>{n, k})
     qlog::fail("drafter", "%s: NVFP4 or bf16 [%lld, %lld] expected", what, (long long)n, (long long)k);
   *bytes += double(n) * double(k) * 2;
@@ -346,6 +351,7 @@ void Drafter::load(const Init& in, const Source& src, const Hooks& hooks, cudaSt
   slots_ = in.slots, crows_ = in.ctx_rows, kf8_ = in.k_fp8, vf8_ = in.v_fp8, wm_ = in.whole_m;
   const Config& c = C_;
   const bool sel = c.markov == Markov::kSelector;
+  const bool mz = c.muse_round;  // every NVFP4 Lin below in muse-inference's 16-bit decode (nvfp4_of)
   if (c.kind != Backbone::kQwen3 || (c.markov != Markov::kVanilla && !sel)) qlog::fail("drafter", "kind not built");
   if (sel && (c.sel_topk != kSelTop || c.mrank < 16 || c.mrank > kSelRank || c.mrank % 16 || c.anchor_first ||
               c.confidence || c.draw_trunc || c.vocab_real != c.vocab))
@@ -385,31 +391,31 @@ void Drafter::load(const Init& in, const Source& src, const Hooks& hooks, cudaSt
     Layer& Ly = L_[l];
     {
       const Tensor q = src(p + "self_attn.q_proj.weight");
-      Ly.q = nvfp4_of({{&q, at(q, 0, qh_ * D, "q_proj"), qh_ * D, 0, H}}, "q_proj", &wbytes_);
+      Ly.q = nvfp4_of({{&q, at(q, 0, qh_ * D, "q_proj"), qh_ * D, 0, H}}, "q_proj", &wbytes_, mz);
     }
     ks[l] = src(p + "self_attn.k_proj.weight"), vs[l] = src(p + "self_attn.v_proj.weight");
-    Ly.k = nvfp4_of({{&ks[l], at(ks[l], 0, kvh_ * D, "k_proj"), kvh_ * D, 0, H}}, "k_proj", &wbytes_);
-    Ly.v = nvfp4_of({{&vs[l], at(vs[l], 0, kvh_ * D, "v_proj"), kvh_ * D, 0, H}}, "v_proj", &wbytes_);
+    Ly.k = nvfp4_of({{&ks[l], at(ks[l], 0, kvh_ * D, "k_proj"), kvh_ * D, 0, H}}, "k_proj", &wbytes_, mz);
+    Ly.v = nvfp4_of({{&vs[l], at(vs[l], 0, kvh_ * D, "v_proj"), kvh_ * D, 0, H}}, "v_proj", &wbytes_, mz);
     {
       const Tensor o = src(p + "self_attn.o_proj.weight");
-      Ly.o = nvfp4_of({{&o, 0, H, at(o, 1, qh_ * D, "o_proj"), qh_ * D}}, "o", &wbytes_);
+      Ly.o = nvfp4_of({{&o, 0, H, at(o, 1, qh_ * D, "o_proj"), qh_ * D}}, "o", &wbytes_, mz);
     }
     {
       const Tensor ga = src(p + "mlp.gate_proj.weight"), up = src(p + "mlp.up_proj.weight");
       Ly.gu = nvfp4_of({{&ga, at(ga, 0, I_, "gate_proj"), I_, 0, H}, {&up, at(up, 0, I_, "up_proj"), I_, 0, H}},
-                       "gate_up", &wbytes_);
+                       "gate_up", &wbytes_, mz);
     }
     {
       const Tensor dn = src(p + "mlp.down_proj.weight");
-      Ly.down = nvfp4_of({{&dn, 0, H, at(dn, 1, I_, "down_proj"), I_}}, "down", &wbytes_);
+      Ly.down = nvfp4_of({{&dn, 0, H, at(dn, 1, I_, "down_proj"), I_}}, "down", &wbytes_, mz);
     }
     if (c.conv_group) {  // DFlash2: the two convs' kernel_projection (whole: the conv runs on full rows) + base_kernel
       const double w0 = wbytes_;
       const int64_t CG = 4 * H / c.conv_group;
       const Tensor ka = src(p + "attention_conv.kernel_projection.weight");
       const Tensor km = src(p + "mlp_conv.kernel_projection.weight");
-      Ly.ca = whole_of(ka, CG, H, "attention_conv", &wbytes_);
-      Ly.cm = whole_of(km, CG, H, "mlp_conv", &wbytes_);
+      Ly.ca = whole_of(ka, CG, H, "attention_conv", &wbytes_, mz);
+      Ly.cm = whole_of(km, CG, H, "mlp_conv", &wbytes_, mz);
       Ly.cab = vec_bf16(src(p + "attention_conv.base_kernel"), 4 * H, "attention_conv.base_kernel", &wbytes_);
       Ly.cmb = vec_bf16(src(p + "mlp_conv.base_kernel"), 4 * H, "mlp_conv.base_kernel", &wbytes_);
       pbytes_[1] += wbytes_ - w0;
@@ -433,13 +439,13 @@ void Drafter::load(const Init& in, const Source& src, const Hooks& hooks, cudaSt
     const int64_t k0 = pre_ ? 0 : R_ * kvh_ * D;  // (the extents were checked above: Ly.k / Ly.v)
     for (int l = 0; l < c.layers; l++)
       kc.push_back({&ks[l], k0, kvh_ * D, 0, H}), vc.push_back({&vs[l], k0, kvh_ * D, 0, H});
-    kc_ = nvfp4_of(kc, "context k", &wbytes_);
-    vc_ = nvfp4_of(vc, "context v", &wbytes_);
+    kc_ = nvfp4_of(kc, "context k", &wbytes_, mz);
+    vc_ = nvfp4_of(vc, "context v", &wbytes_, mz);
   }
   ks.clear(), vs.clear();
   {
     const Tensor fc = src("fc.weight");
-    fc_ = nvfp4_of({{&fc, at(fc, 0, Hp_, "fc"), Hp_, 0, int64_t(c.ntaps) * H}}, "fc", &wbytes_);
+    fc_ = nvfp4_of({{&fc, at(fc, 0, Hp_, "fc"), Hp_, 0, int64_t(c.ntaps) * H}}, "fc", &wbytes_, mz);
   }
   hnorm_ = vec_bf16(src("hidden_norm.weight"), H, "hidden_norm", &wbytes_);
   norm_ = vec_bf16(src("norm.weight"), H, "norm", &wbytes_);
@@ -447,7 +453,7 @@ void Drafter::load(const Init& in, const Source& src, const Hooks& hooks, cudaSt
               // or bf16 as stored
     const double w0 = wbytes_;
     const Tensor hp = src("candidate_selector.hidden_projection.weight");
-    hp_ = whole_of(hp, c.mrank, H, "hidden_projection", &wbytes_);
+    hp_ = whole_of(hp, c.mrank, H, "hidden_projection", &wbytes_, mz);
     auto table = [&](const char* name, uint8_t*& cc, uint8_t*& cs, float& g, bf16*& tb) {
       const Tensor t = src(name);
       if ((t.fmt != kTNVFP4 && t.fmt != kTBF16) || t.shape != std::vector<int64_t>{c.vocab, c.mrank})
@@ -471,7 +477,7 @@ void Drafter::load(const Init& in, const Source& src, const Hooks& hooks, cudaSt
     w1c_ = dup<uint8_t>(w1.w.data(), w1.w.size()), w1s_ = dup<uint8_t>(w1.sc.data(), w1.sc.size()), w1g_ = w1.g;
     wbytes_ += double(w1.w.size() + w1.sc.size());
     const Tensor w2 = src("markov_head.markov_w2.weight");
-    w2_ = nvfp4_of({{&w2, at(w2, 0, Vp_, "markov_w2"), Vp_, 0, c.mrank}}, "markov_w2", &wbytes_);
+    w2_ = nvfp4_of({{&w2, at(w2, 0, Vp_, "markov_w2"), Vp_, 0, c.mrank}}, "markov_w2", &wbytes_, mz);
     pbytes_[2] += wbytes_ - w0;
   }
   if (c.confidence) {
@@ -649,7 +655,7 @@ void Drafter::selector(int B, bool drawn, bool gc, bool pdl, Spec* sp, cudaStrea
   const Config& c = C_;
   const int M = c.block * B, row0 = 1, N = nd_, n = B * N * kSelTop;
   sample_cands(base_, M, Vp_, R_ * Vp_, rec_, s);  // this rank's vocabulary part: its candidates from the top
-  cand_pack(rec_, M, cpk_, s, pdl);
+  cand_pack(rec_, M, cpk_, s, pdl, c.muse_round);  // (muse: the top 16 of the bf16 values)
   if (W_ > 1) {
     const long long w = (long long)sizeof(Cand) * kSelTop;
     const AgPiece pc{cpk_, call_, w, w * W_, 0, w, int(w)};
@@ -662,7 +668,7 @@ void Drafter::selector(int B, bool drawn, bool gc, bool pdl, Spec* sp, cudaStrea
   else nvfp4_rows(pcc_, pcs_, pcg_, c.mrank, pidx_, n, prow_, nullptr, s, pdl);
   if (scb_) take_rows(scb_, c.mrank, sidx_, n, srow_, s, pdl);
   else nvfp4_rows(scc_, scs_, scg_, c.mrank, sidx_, n, srow_, nullptr, s, pdl);
-  sel_edges(prow_, srow_, ux_, hpr_, B, c.block, row0, N, c.mrank, S_, s, pdl);
+  sel_edges(prow_, srow_, ux_, hpr_, B, c.block, row0, N, c.mrank, S_, s, pdl, c.muse_round);
   for (int t = 0; t < N; t++) {
     if (!drawn) {
       // P809: the walk row (from the predecessor, before the pick moves prev_) → its softmax at the pick, T 1
@@ -698,7 +704,7 @@ void Drafter::forward(int B, int hmax, bool drawn, bool gc, bool pdl, bool agree
     const bf16* x = h_;
     if (cvn) {
       lin(Ly.ca, h_, coef_, M, s);
-      conv2(h_, coef_, 0, Ly.cab, M, c.block, H, c.conv_group, cv_, s, pdl);
+      conv2(h_, coef_, 0, Ly.cab, M, c.block, H, c.conv_group, cv_, s, pdl, c.muse_round);
       x = cv_;
     }
     lin(Ly.q, x, q_, M, s), lin(Ly.k, x, k_, M, s), lin(Ly.v, x, v_, M, s);
@@ -708,12 +714,12 @@ void Drafter::forward(int B, int hmax, bool drawn, bool gc, bool pdl, bool agree
     lin(Ly.o, o_, part_, M, s);
     ar(part_, HB, s);
     pend = part_;
-    if (cvn) conv2(part_, coef_, 1, Ly.cab + 2 * H, M, c.block, H, c.conv_group, cv_, s, pdl), pend = cv_;
+    if (cvn) conv2(part_, coef_, 1, Ly.cab + 2 * H, M, c.block, H, c.conv_group, cv_, s, pdl, c.muse_round), pend = cv_;
     add_norm(res_, pend, Ly.post_ln, M, H, c.eps, h_, s, pdl);
     x = h_;
     if (cvn) {
       lin(Ly.cm, h_, coef_, M, s);
-      conv2(h_, coef_, 0, Ly.cmb, M, c.block, H, c.conv_group, cv_, s, pdl);
+      conv2(h_, coef_, 0, Ly.cmb, M, c.block, H, c.conv_group, cv_, s, pdl, c.muse_round);
       x = cv_;
     }
     lin(Ly.gu, x, gu_, M, s);
@@ -721,7 +727,7 @@ void Drafter::forward(int B, int hmax, bool drawn, bool gc, bool pdl, bool agree
     lin(Ly.down, act_, part_, M, s);
     ar(part_, HB, s);
     pend = part_;
-    if (cvn) conv2(part_, coef_, 1, Ly.cmb + 2 * H, M, c.block, H, c.conv_group, cv_, s, pdl), pend = cv_;
+    if (cvn) conv2(part_, coef_, 1, Ly.cmb + 2 * H, M, c.block, H, c.conv_group, cv_, s, pdl, c.muse_round), pend = cv_;
   }
   add_norm(res_, pend, norm_, M, H, c.eps, h_, s, pdl);   // H: the final norm's rows
   hk_.head(h_, M, base_, s);                              // base logits of every block row (this rank's part)

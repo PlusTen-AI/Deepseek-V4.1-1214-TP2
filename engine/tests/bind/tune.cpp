@@ -55,6 +55,9 @@ int upload(const std::string& dir, const std::string& table, int rank, int world
 std::vector<std::vector<int>> mid_cands(int h, int M, bool f32) { return lin_mid_cands(g_lin.at(h), M, f32); }
 void mid_force(int c) { lin_mid_force(c); }
 #endif
+#ifdef PLUS_LIN_NV_MUSE  // NVFP4 forms 1 / 2 (tests/test_lin_nvfp4.py --muse): div → form 2 (c = e4m3 / scale)
+void nv_muse(int h, double scale, bool div) { lin_nvfp4_muse(g_lin.at(h), float(scale), div); }
+#endif
 void free_lin(int h) { lin_free(g_lin.at(h)); }
 void patch_set(const std::string& name, bool on) { patch::set(name, on); }
 void p004_tile(int t) { lin_p004_tile(t); }
@@ -165,6 +168,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 #ifdef PLUS_LIN_MID
   m.def("mid_cands", &mid_cands);
   m.def("mid_force", &mid_force);
+#endif
+#ifdef PLUS_LIN_NV_MUSE
+  m.def("nv_muse", &nv_muse);
 #endif
   m.def("free_lin", &free_lin);
   m.def("patch_set", &patch_set);

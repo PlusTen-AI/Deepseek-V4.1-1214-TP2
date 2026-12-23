@@ -17,7 +17,8 @@
 // 16-k block, gs = 1 / input_scale,
 //   sf  = e4m3_rn(min(gs · (amax · fp32(1/6)), 448)),   os = sf ≠ 0 ? 1 / (sf · (1 / gs)) : 0,
 //   q   = e2m1_rn(clamp(x · os, ±6))                    (cvt.rn.satfinite = the reference's thresholds)
-// and the GEMM output = acc · α, α = weight_scale_2 · input_scale (upstream's g_alphas).
+// and the GEMM output = acc · α, α = weight_scale_2 · input_scale (upstream's g_alphas). block_scale_div: the same byte
+// with muse-inference's os = fl(gs / sf) (the common gemm library's GemmLin::os_div, default off).
 #pragma once
 #include <cstring>
 
@@ -46,6 +47,19 @@ __device__ __forceinline__ uint32_t block_scale(float amax, float gs, float rgs,
   f.__x = uint8_t(b);
   const float sf = float(f);
   os = sf != 0.f ? __frcp_rn(__fmul_rn(sf, rgs)) : 0.f;
+  return b;
+}
+// The same scale byte with Meta muse-inference's multiplier (backends/cuda/triton/kernels/nvfp4_quantized_gemm.py:
+// 197-232 _nvfp4_block_scale / _block_scale_values, the "qat" convention): os = sf ≠ 0 ? fl(gs / sf) (the IEEE quotient)
+// : 0 — the caller stores +0 codes where sf = 0 (muse: x · os masked to +0.0 there). block_scale above stays as it is
+// (GLM's verified arithmetic); this one is for a GEMM whose GemmLin::os_div is set (Muse Glimmer).
+__device__ __forceinline__ uint32_t block_scale_div(float amax, float gs, float& os) {
+  const float v = fminf(__fmul_rn(gs, __fmul_rn(amax, kInv6)), 448.0f);
+  const uint32_t b = __nv_cvt_float_to_fp8(v, __NV_SATFINITE, __NV_E4M3);
+  __nv_fp8_e4m3 f;
+  f.__x = uint8_t(b);
+  const float sf = float(f);
+  os = sf != 0.f ? __fdiv_rn(gs, sf) : 0.f;
   return b;
 }
 // two values → one byte of e2m1 codes (x0 in the low nibble), x · os rounded to nearest even, saturating at ±6

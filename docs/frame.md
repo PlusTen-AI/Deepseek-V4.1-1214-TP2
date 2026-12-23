@@ -296,6 +296,11 @@ verifies — so the drafter's formats and rounding points are free; they are kep
   - `conv_group` (> 0; DFlash2): two-tap grouped dynamic convolutions over the block rows around every layer's
     attention and MLP — x = norm(res) → coef = kernel_projection(x) → conv side 0 → the sublayer → its all-reduce →
     conv side 1 → the residual add; context rows pass no conv.
+  - `muse_round` (DFlash2, default off): the conv and the selector's scores at Meta muse-inference's rounding points
+    (the conv's fp32 coefficients and taps rounded to bf16 once; S = u + bf16(pair) kept fp32) in place of z-lab's
+    bf16 points — kernels/dsk/dfl2.h conv2 / sel_edges `muse` —, the candidates ranked by their bf16 value (cand_pack
+    `muse`), and the drafter's NVFP4 linears in muse's 16-bit weight decode (kernels/linear `lin_nvfp4_muse` form 1,
+    c = e4m3 · weight_scale_2).
   - `window` (a sliding window: the cache is then a ring per slot), `causal`, and `row_window` (optional; non-causal
     with a window only): row j's first key is p + j − window + 1 — the row's own bound — in place of the anchor's
     p − window + 1.

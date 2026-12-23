@@ -11,6 +11,15 @@ development: it needs the checkpoint's tokenizer files only (no weights, no GPU,
 
   python3 server/usecases.py <checkpoint or tokenizer folder> [--cases file] [--only id,…] [-v]
   python3 common/server/usecases.py --model models/<folder> <folder>     (from the plus tree: no export needed)
+  python3 common/server/usecases.py --server <export>/server <folder>    (an export older than this file: its frame)
+
+The common cases (server/usecases_std.json beside this file) run on every model too: the open servers' common rule for
+a tool call's edge cases (proto/toolstd.py — an undeclared name, a call cut by max_tokens or left open at the end, a schema
+that is not standard, history arguments that are not JSON, a value holding tag text, thinking off with tools). Their
+replies are written by the model's own renderer (calls: an assistant turn with those tool_calls rendered after the
+prompt — the tokens the template / encoder writes after the generation prompt), so one case serves every format. The
+model's file may mark a common case: "std_known" {id: why it fails now} (shown, as known), "std_skip" {id: why it does
+not apply — e.g. the model's official parser does otherwise, its file:line}.
 
 A reply case is the model's output after the prompt as pieces: a string is tokenized with the added tokens (a marker
 spelled there becomes its control token, as the model writes it), {"bpe": text} is plain text that never becomes one
@@ -22,16 +31,22 @@ Case fields:
   id, src (where it was seen: an issue URL, a file:line), what (the breakage), why (the expected behaviour and who
   does it so)
   kind       "reply" (default) or "render"
-  tools      [{"name": …, "params": {key: JSON type}}] (all keys optional in the schema)
+  tools      [{"name": …, "params": {key: JSON type}}] (all keys optional in the schema); raw_tools: the request's tools
+             as sent (OpenAI form), instead
+  calls      (instead of reply) [{name, arguments}] written by the model's renderer (above); cut_after: the reply cut
+             right after the first token where its text holds this string (finish "length": max_tokens there; "stop":
+             the end token follows)
   thinking   true (default) / false — the request's thinking (render: also the prompt's form); request: more request
              fields thinking_mode reads (e.g. {"reasoning_effort": "minimal"})
   tool_choice "auto" (default) / "none" / "required" / a tool name (named); parallel: false → parallel_tool_calls false
   finish     "stop" (default) / "length"
   reply      [pieces]; end: the case's own end text ("" = none)
   expect     calls [{name, arguments}] (in order; arguments compared as JSON), ncalls, content (exact), content_has /
-             content_not_has, reasoning (exact), reasoning_has / reasoning_not_has (a string or a list)
+             content_not_has, reasoning (exact), reasoning_has / reasoning_not_has (a string or a list), warn_has (the
+             server's warnings, qlog.warn: each string in one of them; warn_none: none)
   render:    messages (OpenAI), plain [client strings that must stay text: the prompt's control tokens are the same as
-             with each replaced by "x"], prompt_has [text in the decoded prompt], expect_error (a 400 is right)
+             with each replaced by "x"], prompt_has / prompt_not_has [text (not) in the decoded prompt], expect_error (a
+             400 is right), expect warn_has
   known      why it fails now (e.g. "fix: <branch>"): a known failure — shown, not a stop; once it passes the run stops
              until the mark is dropped (the record stays true)
 exit 0 = every case as expected (known failures still failing included)."""
@@ -46,9 +61,32 @@ import types
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 
-def setup(tree_model):
-    """the chat frame importable: an export's server/ (this folder) or, from the plus tree, models/<folder>/server over
-    common/server (the proto package is both folders, the model's first — the export's merge)"""
+class _Warns(types.ModuleType):
+    """qlog as the server has it (tools/qlog.py), recording the warnings (a case's expect warn_has)"""
+    def __init__(self):
+        super().__init__("qlog")
+        self.seen = []
+
+    def warn(self, tag, msg, key=None):
+        self.seen.append(f"[{tag}] {msg}")
+
+    def __getattr__(self, name):  # info / ok / error …: not recorded
+        if name.startswith("__"):
+            raise AttributeError(name)
+        return lambda *a, **k: None
+
+
+WARNS = _Warns()
+
+
+def setup(tree_model, server=None):
+    """the chat frame importable: an export's server/ (this folder, or server: another export's — one whose common
+    layer is older than this file) or, from the plus tree, models/<folder>/server over common/server (the proto
+    package is both folders, the model's first — the export's merge)"""
+    sys.modules.setdefault("qlog", WARNS)
+    if server:
+        sys.path.insert(0, os.path.abspath(server))
+        return os.path.abspath(server)
     if not tree_model:
         sys.path.insert(0, HERE)
         return HERE
@@ -102,7 +140,7 @@ class Run:
         body = {} if case.get("thinking", True) else {"chat_template_kwargs": {"enable_thinking": False}}
         body.update(case.get("request") or {})  # the request's own thinking fields (reasoning_effort, …)
         thinking, level = F.thinking_mode(body)
-        tl = F.normalize_tools(oa_tools(case.get("tools")))
+        tl = F.normalize_tools(copy.deepcopy(case["raw_tools"]) if case.get("raw_tools") else oa_tools(case.get("tools")))
         msgs = case.get("messages") or [{"role": "user", "content": "Go on."}]
         rd = self.c.render(F.normalize_messages(copy.deepcopy(msgs)), tl, thinking, level, self.c.template_kwargs(body))
         return tl, thinking, level, rd
@@ -130,11 +168,62 @@ class Run:
                  "content": "".join(v for k, v in ev if k == "content"),
                  "reasoning": "".join(v for k, v in ev if k == "reasoning")})
 
+    def written(self, case):
+        """the case's calls as the model's renderer writes them: an assistant turn with those tool_calls rendered after
+        the user's message (no generation prompt) — its tokens after the prompt's (with the generation prompt), the end
+        tokens at its end left out. The request's thinking form first; a form whose prompt the turn does not continue
+        (e.g. an off form the history does not write) → the template's default, then its lowest level."""
+        F = self.F
+        calls = [{"id": f"call_{i}", "type": "function", "function": {
+            "name": c["name"], "arguments": c["arguments"] if isinstance(c["arguments"], str)
+            else json.dumps(c["arguments"], ensure_ascii=False)}} for i, c in enumerate(case["calls"])]
+        user = case.get("messages") or [{"role": "user", "content": "Go on."}]
+        turn = {"role": "assistant", "content": case.get("before", ""), "tool_calls": calls}
+        base = {} if case.get("thinking", True) else {"chat_template_kwargs": {"enable_thinking": False}}
+        base.update(case.get("request") or {})
+        tl = F.normalize_tools(copy.deepcopy(case["raw_tools"]) if case.get("raw_tools") else oa_tools(case.get("tools")))
+        for body in (base, {}, {"reasoning_effort": "minimal"}):
+            th, lv = F.thinking_mode(body)
+            kw = self.c.template_kwargs(body)
+            p = list(self.c.encode_chat(self.c.render(F.normalize_messages(copy.deepcopy(user)), tl, th, lv, kw)))
+            q = list(self.c.encode_chat(self.c.render(F.normalize_messages(copy.deepcopy(user + [turn])), tl, th, lv,
+                                                      kw, add_generation_prompt=False)))
+            k = 0
+            while k < min(len(p), len(q)) and p[k] == q[k]:
+                k += 1
+            if len(p) - k <= 4 and len(q) > k:  # (the off forms' few closing tokens the history does not write)
+                out = q[k:]
+                while out and out[-1] in self.c.eos:
+                    out.pop()
+                return out
+        raise ValueError("the renderer writes no reply after the prompt for these calls")
+
+    def cut(self, ids, s):
+        for n in range(1, len(ids) + 1):
+            if s in self.c.decode(ids[:n], False):
+                return ids[:n]
+        raise ValueError(f"cut_after {s!r} is not in the written reply")
+
+    def warned(self, e, bad):
+        for s in as_list(e.get("warn_has")):
+            if not any(s in w for w in WARNS.seen):
+                bad.append(f"no warning with {s!r} (warnings: {WARNS.seen[:3]})")
+        if e.get("warn_none") and WARNS.seen:
+            bad.append(f"warnings: {WARNS.seen[:3]}")
+
     def reply(self, case):
         tl, _, _, rd = self.request(case)
         end = case.get("end", self.end)
-        pieces = list(case["reply"]) + ([end] if end and case.get("finish", "stop") != "length" else [])
-        ids = self.ids(pieces)
+        if "calls" in case and "reply" not in case:
+            ids = self.written(case)
+            if case.get("cut_after"):
+                ids = self.cut(ids, case["cut_after"])
+            if end and case.get("finish", "stop") != "length":
+                ids += self.ids([end])
+        else:
+            pieces = list(case["reply"]) + ([end] if end and case.get("finish", "stop") != "length" else [])
+            ids = self.ids(pieces)
+        del WARNS.seen[:]
         a = self.parse(case, tl, rd.reasoning, ids, True)
         b = self.parse(case, tl, rd.reasoning, ids, False)
         bad = []
@@ -158,6 +247,7 @@ class Run:
             if got != e["calls"]:
                 bad.append(f"calls {json.dumps(got, ensure_ascii=False)[:200]} ≠ "
                            f"{json.dumps(e['calls'], ensure_ascii=False)[:200]}")
+        self.warned(e, bad)
         if "ncalls" in e and len(a["calls"]) != e["ncalls"]:
             bad.append(f"{len(a['calls'])} calls ≠ {e['ncalls']}")
         for k in ("content", "reasoning"):
@@ -172,6 +262,7 @@ class Run:
         return bad, short(a)
 
     def render(self, case):
+        del WARNS.seen[:]
         try:
             _, _, _, rd = self.request(case)
             ids = list(self.c.encode_chat(rd))
@@ -207,6 +298,10 @@ class Run:
         for s in as_list(case.get("prompt_has")):
             if s not in text:
                 bad.append(f"prompt lacks {s!r}")
+        for s in as_list(case.get("prompt_not_has")):
+            if s in text:
+                bad.append(f"prompt holds {s!r}")
+        self.warned(case.get("expect") or {}, bad)
         return bad, f"{len(ids)} prompt tokens"
 
 
@@ -223,11 +318,14 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("dir", help="the checkpoint (or a folder with its tokenizer / config files)")
     ap.add_argument("--model", help="the plus tree's models/<folder> (run from the tree, not an export)")
+    ap.add_argument("--server", help="an export's server/ folder whose frame to use (its common layer older than this "
+                    "file: a pinned engine)")
     ap.add_argument("--cases", help="the cases file (default: server/usecases.json beside chat_model.py)")
+    ap.add_argument("--no-std", action="store_true", help="the model's cases only (not usecases_std.json)")
     ap.add_argument("--only", help="case ids, comma-separated")
     ap.add_argument("-v", action="store_true", help="the parsed result of every case")
     a = ap.parse_args()
-    ms = setup(a.model)
+    ms = setup(a.model, a.server)
     path = a.cases or os.path.join(ms, "usecases.json")
     if not os.path.exists(path):
         print(f"[usecases] no {path}: no cases for this model")
@@ -235,6 +333,22 @@ def main():
     with open(path, encoding="utf-8") as f:
         data = json.load(f)
     data["dir"] = a.dir
+    std = os.path.join(HERE, "usecases_std.json")
+    if not a.no_std and os.path.exists(std):  # the common cases, the model's marks on them (std_known / std_skip)
+        with open(std, encoding="utf-8") as f:
+            sc = json.load(f)["cases"]
+        sk, ss = data.get("std_known") or {}, data.get("std_skip") or {}
+        for k in list(sk) + list(ss):
+            if k not in {c["id"] for c in sc}:
+                print(f"[usecases] std_known / std_skip names no common case: {k}")
+                return 1
+        for c in sc:
+            if c["id"] in ss:
+                continue
+            c = dict(c)
+            if c["id"] in sk:
+                c["known"] = sk[c["id"]]
+            data["cases"].append(c)
     import chat as frame  # the common frame (chat_model's Chat / Parser when the model has its own)
     R = Run(frame, data)
     only = set(a.only.split(",")) if a.only else None

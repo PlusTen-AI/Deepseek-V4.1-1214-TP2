@@ -234,6 +234,11 @@ max_media_tokens = 0
 # addresses only (no loopback, private, link-local or reserved address, a redirect checked the same way), the model's
 # size cap and a deadline from connect to last byte (server/mediaurl.py); false = data: URLs only (a URL is a 400).
 fetch_urls = true
+# The containers' local time: false = UTC (the image's, no TZ given); true = the node's own offset at start, given as a
+# POSIX TZ (e.g. "KST-9": no zoneinfo needed in the image) — what a chat template's strftime_now (the current date in
+# a system prompt) and the logs' clock read. A model whose official server dates its prompts by the server's local
+# time turns it on in its serve.model.toml.
+host_tz = false
 start_timeout = 900     # ./start.sh: seconds to wait until every rank is ready
 # Optional API key: clients then send "Authorization: Bearer <key>" for /v1/*. Put it in serve.local.toml or the
 # environment (XX_SERVER_API_KEY), not on a command line.

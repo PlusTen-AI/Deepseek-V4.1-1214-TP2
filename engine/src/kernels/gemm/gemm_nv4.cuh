@@ -28,7 +28,12 @@
 //   · stores: bf16(v) | fp32 v | bf16(bf16(v) + e) | glu: h = bf16(silu(g')·u'), g = bf16(v_g), u = bf16(v_u), g' =
 //     min(g, L), u' = clamp(u, ±L) (L = gemm_model().glu_limit, +inf: none), silu(x) = x / (1 + expf(−x)) fp32, one
 //     rounding (GLM moe.cu swiglu: the formula of SGLang's SiluAndMul) | gluq: that bf16 h → NVFP4 by the next weight's
-//     gs / rgs (q16's arithmetic; a 16-feature block always lies in one CTA: no cross-CTA quantization).
+//     gs / rgs (q16's arithmetic; a 16-feature block always lies in one CTA: no cross-CTA quantization);
+//   · two hooks a weight sets, both off by default (every other engine's bits as before): GemmLin::glu_f32 — g, u the
+//     fp32 v_g, v_u themselves (gin; muse-inference's gated epilogue), h = bf16(silu(g')·u') as above; GemmLin::os_div —
+//     the activation quantizer's multiplier os = fl(gs / sf) with +0 codes where sf = 0 (F4::block_scale_div; muse's
+//     _block_scale_values) instead of 1 / (sf · rgs), in gemm_act_quant_nv4 (the weight's own) and gluq (the next
+//     weight's).
 // Weight bytes (gemm_make): codes [npad/16][k/64][32 lanes][16 B] (kPackNat on the byte rows: a0 a1 a2 a3 = row g bytes
 // 4t … | row g+8 4t … | row g 16+4t … | row g+8 16+4t …, the A fragment of fmt_nvfp4_a4.cuh), scales [npad/16][k/64][16
 // rows][4 B] (a lane's sfa = row g + 8·(lane & 1)'s word). Activation: codes [M][ldx] (k/2 bytes a row), scales [M][ldxs
@@ -66,42 +71,49 @@ __device__ __forceinline__ float glu(float g, float u, float L) {
   if (u < -L) u = -L;
   return __fmul_rn(__fdiv_rn(g, __fadd_rn(1.0f, expf(-g))), u);
 }
+// A SwiGLU input from its scaled fp32 accumulator v = fl(acc · α): bf16(v) (SGLang's SiluAndMul on the GEMM's bf16
+// output — the default) or, f32 set (GemmLin::glu_f32: Meta muse-inference's fused gate / up epilogue,
+// backends/cuda/triton/kernels/nvfp4_gated_gemm.py:40-45 _silu_mul, :150-156 — gate and up stay fp32), v itself
+__device__ __forceinline__ float gin(float v, int f32) { return f32 ? v : bf16r(v); }
 
 // One 16-k block of an activation row (fp32 values of bf16 numbers) → NVFP4 with the GEMM's gs / rgs: returns the ue4m3
 // scale byte, codes = 8 bytes (two e2m1 a byte, the lower k in the low nibble). gemm_act_quant_nv4's arithmetic (GLM
-// k_pf_xquant: amax from 0, F4::block_scale, F4::e2m1x2) — a producer that calls it writes the same bytes.
-__device__ __forceinline__ uint32_t q16(const float (&v)[16], float gs, float rgs, uint2& codes) {
+// k_pf_xquant: amax from 0, F4::block_scale, F4::e2m1x2) — a producer that calls it writes the same bytes. div (the
+// weight's GemmLin::os_div, default false): F4::block_scale_div's os = fl(gs / sf) and +0 codes where sf = 0 (muse).
+__device__ __forceinline__ uint32_t q16(const float (&v)[16], float gs, float rgs, uint2& codes, int div = 0) {
   float am = 0.f;
 #pragma unroll
   for (int i = 0; i < 16; i++) am = fmaxf(am, fabsf(v[i]));
   float os;
-  const uint32_t sb = F4::block_scale(am, gs, rgs, os);
+  const uint32_t sb = div ? F4::block_scale_div(am, gs, os) : F4::block_scale(am, gs, rgs, os);
   uint32_t q0 = 0, q1 = 0;
 #pragma unroll
   for (int j = 0; j < 4; j++) {
     q0 |= F4::e2m1x2(v[2 * j], v[2 * j + 1], os) << (8 * j);
     q1 |= F4::e2m1x2(v[8 + 2 * j], v[9 + 2 * j], os) << (8 * j);
   }
+  if (div && sb == 0) q0 = q1 = 0;
   codes = make_uint2(q0, q1);
   return sb;
 }
 // The same block spread over a warp as lane (g, t) holding features g (v0) and g + 8 (v1) of one token (a row pair of
 // an m16 accumulator tile) — kernels/expert pair_chain.cuh quant_h16 (GLM's gate/up epilogue): the maximum over the 8 g
 // lanes (exact: the same as q16's), codes paired with lane g ^ 1 into bytes; byte blk·8 + … of hrow, scale hsrow[blk];
-// every lane calls it (shuffles)
+// every lane calls it (shuffles); div: as q16's
 __device__ __forceinline__ void q16_lanes(float v0, float v1, float gs, float rgs, int lane, bool ok, uint8_t* hrow,
-                                          uint8_t* hsrow, int blk) {
+                                          uint8_t* hsrow, int blk, int div = 0) {
   float am = fmaxf(fabsf(v0), fabsf(v1));
   am = fmaxf(am, __shfl_xor_sync(~0u, am, 4));
   am = fmaxf(am, __shfl_xor_sync(~0u, am, 8));
   am = fmaxf(am, __shfl_xor_sync(~0u, am, 16));
   float os;
-  const uint32_t sb = F4::block_scale(am, gs, rgs, os);
+  const uint32_t sb = div ? F4::block_scale_div(am, gs, os) : F4::block_scale(am, gs, rgs, os);
   const float p0 = __shfl_xor_sync(~0u, v0, 4), p1 = __shfl_xor_sync(~0u, v1, 4);
   const int r = lane >> 2;
   if (ok && !(r & 1)) {
-    hrow[8 * blk + (r >> 1)] = uint8_t(F4::e2m1x2(v0, p0, os));
-    hrow[8 * blk + 4 + (r >> 1)] = uint8_t(F4::e2m1x2(v1, p1, os));
+    const bool z = div && sb == 0;  // (muse: +0 codes where the scale is 0)
+    hrow[8 * blk + (r >> 1)] = z ? uint8_t(0) : uint8_t(F4::e2m1x2(v0, p0, os));
+    hrow[8 * blk + 4 + (r >> 1)] = z ? uint8_t(0) : uint8_t(F4::e2m1x2(v1, p1, os));
     if (r == 0) hsrow[blk] = uint8_t(sb);
   }
 }
@@ -109,7 +121,7 @@ __device__ __forceinline__ void q16_lanes(float v0, float v1, float gs, float rg
 // ---- activation quantization: x bf16 [M][ldx] → codes [M][ldq], scales [M][ldqs bytes]; one thread a 16-k block ----
 template <int D = 0>
 __global__ void __launch_bounds__(256) k_quant(const bf16* __restrict__ x, int ldx, int M, int nb, float gs, float rgs,
-                                               uint8_t* q, int ldq, uint8_t* qs, int ldqs) {
+                                               uint8_t* q, int ldq, uint8_t* qs, int ldqs, int div) {
   pdl_wait();
   pdl_launch();
   const long i = (long)blockIdx.x * 256 + threadIdx.x;
@@ -122,7 +134,7 @@ __global__ void __launch_bounds__(256) k_quant(const bf16* __restrict__ x, int l
 #pragma unroll
   for (int j = 0; j < 8; j++) v[2 * j] = bf16_lo(w[j]), v[2 * j + 1] = bf16_hi(w[j]);
   uint2 c;
-  const uint32_t sb = q16(v, gs, rgs, c);
+  const uint32_t sb = q16(v, gs, rgs, c, div);
   *reinterpret_cast<uint2*>(q + (size_t)r * ldq + 8 * b) = c;
   qs[(size_t)r * ldqs + b] = uint8_t(sb);
 }
@@ -137,10 +149,11 @@ struct DecArgs {
   int ldy;
   const bf16* e;  // kEpiAdd [M][lde]
   int lde;
-  uint8_t* q;  // kEpiGluQ: codes [M][ldq], scales [M][ldqs bytes], the next weight's gs / rgs
+  uint8_t* q;  // kEpiGluQ: codes [M][ldq], scales [M][ldqs bytes], the next weight's gs / rgs (and os_div: qdiv)
   uint8_t* qs;
   int ldq, ldqs;
   float qgs, qrgs;
+  int gf32, qdiv;  // glu: GemmLin::glu_f32 of this weight (gin); kEpiGluQ: the next weight's os_div (q16)
   int kb;  // code bytes a row (k / 2)
   int H, M, pfn;
   const uint8_t* x;  // activation codes [M][ldx], scales [M][ldxs bytes]
@@ -271,12 +284,12 @@ __global__ void __launch_bounds__(128) k_dec(DecArgs a) {
       float v[16];
 #pragma unroll
       for (int j = 0; j < 16; j++) {
-        const float hg = bf16r(__fmul_rn(fold(m * kPS + j0 + j), a.a0));
-        const float hu = bf16r(__fmul_rn(fold(m * kPS + 32 + j0 + j), a.a1));
+        const float hg = gin(__fmul_rn(fold(m * kPS + j0 + j), a.a0), a.gf32);
+        const float hu = gin(__fmul_rn(fold(m * kPS + 32 + j0 + j), a.a1), a.gf32);
         v[j] = bf16r(glu(hg, hu, a.lim));
       }
       uint2 c;
-      const uint32_t sb = q16(v, a.qgs, a.qrgs, c);
+      const uint32_t sb = q16(v, a.qgs, a.qrgs, c, a.qdiv);
       const int f = blk * 32 + j0;
       *reinterpret_cast<uint2*>(a.q + (size_t)tok * a.ldq + (f >> 1)) = c;
       a.qs[(size_t)tok * a.ldqs + (f >> 4)] = uint8_t(sb);
@@ -284,7 +297,8 @@ __global__ void __launch_bounds__(128) k_dec(DecArgs a) {
   } else if (a.glu) {
     for (int it = zl * 128 + tid; it < Mv * 32; it += S * 128) {
       const int m = it >> 5, j = it & 31, tok = t0 + m;
-      const float hg = bf16r(__fmul_rn(fold(m * kPS + j), a.a0)), hu = bf16r(__fmul_rn(fold(m * kPS + 32 + j), a.a1));
+      const float hg = gin(__fmul_rn(fold(m * kPS + j), a.a0), a.gf32);
+      const float hu = gin(__fmul_rn(fold(m * kPS + 32 + j), a.a1), a.gf32);
       reinterpret_cast<bf16*>(a.y)[(size_t)tok * a.ldy + blk * 32 + j] = __float2bfloat16_rn(glu(hg, hu, a.lim));
     }
   } else {
@@ -325,6 +339,7 @@ struct PfArgs {
   const uint8_t* ws;
   int n, npad, glu, epi, ntiles, mtiles, M, kb;
   float a0, a1, lim, qgs, qrgs;
+  int gf32, qdiv;  // as DecArgs's
   void* y;
   int ldy;
   const bf16* e;
@@ -436,11 +451,12 @@ __global__ void __launch_bounds__(PfCfg<BN, BM, ST>::NTH, BN >= 256 ? 1 : 2) k_p
 #pragma unroll
           for (int cc = 0; cc < 2; cc++) {
             const int tl = wcol * 32 + nn * 8 + 2 * t + cc;
-            const float v0 = bf16r(glu(bf16r(__fmul_rn(acc[mi][nn][cc], a.a0)),
-                                       bf16r(__fmul_rn(acc[mi + 2][nn][cc], a.a1)), a.lim));
-            const float v1 = bf16r(glu(bf16r(__fmul_rn(acc[mi][nn][cc + 2], a.a0)),
-                                       bf16r(__fmul_rn(acc[mi + 2][nn][cc + 2], a.a1)), a.lim));
-            q16_lanes(v0, v1, a.qgs, a.qrgs, lane, true, hq + tl * (BN / 4), hs + tl * (BN / 32), wrow * 2 + mi);
+            const float v0 = bf16r(glu(gin(__fmul_rn(acc[mi][nn][cc], a.a0), a.gf32),
+                                       gin(__fmul_rn(acc[mi + 2][nn][cc], a.a1), a.gf32), a.lim));
+            const float v1 = bf16r(glu(gin(__fmul_rn(acc[mi][nn][cc + 2], a.a0), a.gf32),
+                                       gin(__fmul_rn(acc[mi + 2][nn][cc + 2], a.a1), a.gf32), a.lim));
+            q16_lanes(v0, v1, a.qgs, a.qrgs, lane, true, hq + tl * (BN / 4), hs + tl * (BN / 32), wrow * 2 + mi,
+                      a.qdiv);
           }
     }
     __syncthreads();
@@ -467,7 +483,8 @@ __global__ void __launch_bounds__(PfCfg<BN, BM, ST>::NTH, BN >= 256 ? 1 : 2) k_p
           for (int c = 0; c < 4; c++) {
             const int tl = wcol * 32 + nn * 8 + 2 * t + (c & 1), fl = wrow * 32 + mi * 16 + g + 8 * (c >> 1);
             H[tl * C::HR + fl] = __float2bfloat16_rn(
-                glu(bf16r(__fmul_rn(acc[mi][nn][c], a.a0)), bf16r(__fmul_rn(acc[mi + 2][nn][c], a.a1)), a.lim));
+                glu(gin(__fmul_rn(acc[mi][nn][c], a.a0), a.gf32), gin(__fmul_rn(acc[mi + 2][nn][c], a.a1), a.gf32),
+                    a.lim));
           }
     }
     __syncthreads();
@@ -549,7 +566,8 @@ __device__ __forceinline__ void epi64(const PfArgs& a, float (&acc)[4][8][4], ui
           for (int c = 0; c < 4; c++) {
             const int tl = wcol * 64 + nj * 8 + 2 * t + (c & 1), fl = wrow * 32 + mi * 16 + g + 8 * (c >> 1);
             H[tl * HR + fl] = __float2bfloat16_rn(
-                glu(bf16r(__fmul_rn(acc[mi][nj][c], a.a0)), bf16r(__fmul_rn(acc[mi + 2][nj][c], a.a1)), a.lim));
+                glu(gin(__fmul_rn(acc[mi][nj][c], a.a0), a.gf32), gin(__fmul_rn(acc[mi + 2][nj][c], a.a1), a.gf32),
+                    a.lim));
           }
     }
     sync();
@@ -563,7 +581,7 @@ __device__ __forceinline__ void epi64(const PfArgs& a, float (&acc)[4][8][4], ui
 #pragma unroll
       for (int k = 0; k < 8; k++) v[2 * k] = bf16_lo(w[k]), v[2 * k + 1] = bf16_hi(w[k]);
       uint2 cw;
-      const uint32_t sb = q16(v, a.qgs, a.qrgs, cw);
+      const uint32_t sb = q16(v, a.qgs, a.qrgs, cw, a.qdiv);
       *reinterpret_cast<uint2*>(a.q + (size_t)tok * a.ldq + (f0 >> 1) + 8 * j) = cw;
       a.qs[(size_t)tok * a.ldqs + (f0 >> 4) + j] = uint8_t(sb);
     }
@@ -580,11 +598,12 @@ __device__ __forceinline__ void epi64(const PfArgs& a, float (&acc)[4][8][4], ui
 #pragma unroll
           for (int cc = 0; cc < 2; cc++) {
             const int tl = wcol * 64 + nj * 8 + 2 * t + cc;
-            const float v0 = bf16r(glu(bf16r(__fmul_rn(acc[mi][nj][cc], a.a0)),
-                                       bf16r(__fmul_rn(acc[mi + 2][nj][cc], a.a1)), a.lim));
-            const float v1 = bf16r(glu(bf16r(__fmul_rn(acc[mi][nj][cc + 2], a.a0)),
-                                       bf16r(__fmul_rn(acc[mi + 2][nj][cc + 2], a.a1)), a.lim));
-            q16_lanes(v0, v1, a.qgs, a.qrgs, lane, true, hq + tl * (BN / 4), hs + tl * (BN / 32), wrow * 2 + mi);
+            const float v0 = bf16r(glu(gin(__fmul_rn(acc[mi][nj][cc], a.a0), a.gf32),
+                                       gin(__fmul_rn(acc[mi + 2][nj][cc], a.a1), a.gf32), a.lim));
+            const float v1 = bf16r(glu(gin(__fmul_rn(acc[mi][nj][cc + 2], a.a0), a.gf32),
+                                       gin(__fmul_rn(acc[mi + 2][nj][cc + 2], a.a1), a.gf32), a.lim));
+            q16_lanes(v0, v1, a.qgs, a.qrgs, lane, true, hq + tl * (BN / 4), hs + tl * (BN / 32), wrow * 2 + mi,
+                      a.qdiv);
           }
     }
     sync();
@@ -611,7 +630,8 @@ __device__ __forceinline__ void epi64(const PfArgs& a, float (&acc)[4][8][4], ui
           for (int c = 0; c < 4; c++) {
             const int tl = wcol * 64 + nj * 8 + 2 * t + (c & 1), fl = wrow * 32 + mi * 16 + g + 8 * (c >> 1);
             H[tl * HR + fl] = __float2bfloat16_rn(
-                glu(bf16r(__fmul_rn(acc[mi][nj][c], a.a0)), bf16r(__fmul_rn(acc[mi + 2][nj][c], a.a1)), a.lim));
+                glu(gin(__fmul_rn(acc[mi][nj][c], a.a0), a.gf32), gin(__fmul_rn(acc[mi + 2][nj][c], a.a1), a.gf32),
+                    a.lim));
           }
     }
     sync();

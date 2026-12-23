@@ -77,24 +77,10 @@
     "</｜DSML｜ calls>"
    ],
    "expect": {
-    "calls": [
-     {
-      "name": "web_search",
-      "arguments": {
-       "query": "a"
-      }
-     },
-     {
-      "name": "web_search",
-      "arguments": {
-       "query": "b",
-       "n": 8
-      }
-     }
-    ],
-    "content": ""
+    "calls": [],
+    "content_has": "<｜DSML｜ parameter name=\"query\">b"
    },
-   "why": "string= missing: a strict finite JSON value as JSON, else the text as a string (Mia 4x rule); official parser fails the block"
+   "why": "string= left out: encoding.py refuses the block; DeepSeek's production parser deepseek-recipe (the card; 935817c deepseek-recipe/src/stream/output_parser.rs) reads the header up to its first space as the name (Stage::ToolCallArgumentName) and sends arguments that are not JSON — a broken-argument call is not run: the block comes back as text (std 12-23, rank 3: ours; the 1.0.9 fill-in repair dropped — no DeepSeek parser takes it)"
   },
   {
    "id": "value-holds-dsml-block",
@@ -301,8 +287,7 @@
     ],
     "content": ""
    },
-   "why": "Mia 2x 0116 reads unspaced parameters only inside <｜DSML｜function_calls>; the official parser, SGLang and vLLM V4.1 do not take them in a V4.1 block",
-   "known": "refused on purpose (12-23 dsvx): no other server takes an unspaced parameter inside a V4.1 \" calls\" block (SGLang V4.1 drops the invoke, vLLM V4.1 drops the parameter, Mia 2x 0116 refuses a mixed spelling, official refuses); P808 (tool grammar) prevents it at generation"
+   "why": "DeepSeek's production parser deepseek-recipe (the card; 935817c deepseek-recipe/src/stream/output_parser.rs) reads a parameter tag by its words \"parameter name=\" after the ｜DSML｜ token, spaced or not (Stage::ToolCallArguments) — official, rank 1: taken (vLLM V4.1 drops the parameter, SGLang V4.1 the invoke, encoding.py refuses)"
   },
   {
    "id": "v32-function-calls-block",
@@ -799,7 +784,7 @@
   {
    "id": "dsml-inside-closed-reasoning",
    "src": "Mia 2x zig/patches/0048-stream-tool-calls.patch:676 test 'DSML written in the reasoning, or quoted in the answer, is no call' (also 0065:892)",
-   "what": "model drafts a full DSML block inside its reasoning, then closes </think> and answers; must not become a call",
+   "what": "model writes a full DSML block inside its reasoning (no </think> before it), then closes </think> and answers",
    "tools": [
     {
      "name": "bash",
@@ -816,11 +801,18 @@
     "Done."
    ],
    "expect": {
-    "calls": [],
-    "content": "Done.",
+    "calls": [
+     {
+      "name": "bash",
+      "arguments": {
+       "command": "ls"
+      }
+     }
+    ],
+    "content": "",
     "reasoning_has": "Draft:"
    },
-   "why": "Mia 0048/0065: DSML inside reasoning is no call, same content whole and streamed. Together with calls-opener-before-think-end this needs hold-until-</think>-or-EOS logic"
+   "why": "official (rank 1, boss 12-23): DeepSeek's production parser deepseek-recipe opens the tool calls from its reasoning stage (935817c src/stream/output_parser.rs Stage::Reasoning add_tool_calls_open_branch) and drops what follows the block (Stage::Finished); encoding.py would refuse the reply (missing </think>), Mia 2x 0048 kept it reasoning"
   },
   {
    "id": "bad-string-flag-sibling",
@@ -861,17 +853,10 @@
     "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"search_web\">\n<｜DSML｜ parameter name=\"query\">plain text with \" string=\"true\"> inside</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"count\">8</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>"
    ],
    "expect": {
-    "calls": [
-     {
-      "name": "search_web",
-      "arguments": {
-       "query": "plain text with \" string=\"true\"> inside",
-       "count": 8
-      }
-     }
-    ]
+    "calls": [],
+    "content_has": "search_web"
    },
-   "why": "Mia 4x: header ends at the first '\">' after name=\"..\"; omitted string= -> strict finite JSON if valid else string (count 8 -> 8). Official parse would produce a wrong key silently"
+   "why": "string= left out: encoding.py refuses the block; DeepSeek's production parser deepseek-recipe (the card; 935817c deepseek-recipe/src/stream/output_parser.rs) reads the header up to its first space as the name (Stage::ToolCallArgumentName) and sends arguments that are not JSON — a broken-argument call is not run: the block comes back as text (std 12-23, rank 3: ours; the 1.0.9 fill-in repair dropped — no DeepSeek parser takes it)"
   },
   {
    "id": "string-value-keeps-edge-whitespace",
@@ -927,9 +912,10 @@
        "url": "https://example.com/?q=\"x\""
       }
      }
-    ]
+    ],
+    "warn_has": "WebFetch"
    },
-   "why": "Mia 2x returns it as a tool_calls entry under the model's own name (client checks names); sglang makes forwarding an option. Policy choice - pick one and pin it"
+   "why": "Mia 2x returns it as a tool_calls entry under the model's own name (client checks names); sglang makes forwarding an option. Policy choice - pick one and pin it — std 12-23: DeepSeek's production parser deepseek-recipe (the card; 935817c deepseek-recipe/src/stream/output_parser.rs) and encoding.py pass any name (no check) — official, rank 1; a warning logged"
   },
   {
    "id": "calls-block-never-closed-eos",
@@ -948,9 +934,16 @@
     "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n<｜DSML｜ parameter name=\"city\" string=\"true\">SF</｜DSML｜ parameter>\n</｜DSML｜ invoke>"
    ],
    "expect": {
-    "calls": []
+    "calls": [
+     {
+      "name": "get_weather",
+      "arguments": {
+       "city": "SF"
+      }
+     }
+    ]
    },
-   "why": "official raises 'Missing special token in tool calls'; Mia: a block left open returns no call; sglang #40236 wants the complete invoke recovered (policy choice; differs from length-cut known case because finish is stop)"
+   "why": "DeepSeek's production parser deepseek-recipe (the card; 935817c deepseek-recipe/src/stream/output_parser.rs) sends each invoke as it closes, a block left open at the end included (rank 1: official); an invoke still open at the end is dropped instead (std-eos-inside-call: its arguments would not be closed)"
   },
   {
    "id": "render-assistant-grounding-markers",
@@ -1021,5 +1014,10 @@
    ],
    "why": "official encoder renders values and tool results as plain BPE (only template tags via _special); Mia 0028 masks them; vLLM #62812/sglang #45500 reject with 400 instead - not official, so expect_error false"
   }
- ]
+ ],
+ "std_skip": {
+  "std-undeclared-name": "official (rank 1): deepseek-recipe passes a name the request did not declare (output_parser.rs ToolName → chunk_generator.rs ToolCallNamed, no check) — passed, a warning logged (unoffered-tool-name)",
+  "std-undeclared-name-beside-declared": "official (rank 1): as std-undeclared-name",
+  "std-render-history-args-not-json": "official (rank 1): encoding.py encode_arguments_to_dsml and deepseek-recipe v4/mod.rs parse_tool_call_arguments render it as {\"arguments\": <the text>} (with a warning) — no refusal, so kept; a warning logged"
+ }
 }

@@ -24,6 +24,10 @@
 // NVFP4 tensors): the A operands are e2m1 · s · 2^-8, exact in bf16 (fmt_nvfp4.cuh sc_fp4_cvt + dq_fp4), and the fp32 sum
 // (after the split sum) is scaled once by gs = g · 2^8, then rounded. M ≤ 64 here; M > 64 the same operands, chains,
 // split sums and final scale in linear_prefill.cuh / p004_gemm_tune.cuh (or 64-row passes of this kernel): same bits.
+// NVFP4 forms 1 / 2 (lin_nvfp4_muse: Meta muse-inference's 16-bit decode) run every one of those kernels as their kNvMu
+// instances: the A operands bf16(fl(e2m1 · c)), c the block's fp32 factor (e4m3 · scale, or the IEEE e4m3 / scale), from
+// fmt_nvfp4.cuh sc_fp4_mu + dq_fp4_mu in the same slots, and no scale on the sums — every row still the decode kernel's.
+// (P114 / P115 / P671 / P670 take bf16 Lins only: an NVFP4 Lin's pair / parts calls are one forward() each.)
 // P2924 lin_mid (p2924_lin_mid.cuh): NVFP4 split-1 Lins of ≥ 2 tiles an SM at 25 … 128 rows as one wave of balanced
 // CTAs (this kernel's per-warp work, x staged once a CTA for all its tiles): same bits.
 #include <cooperative_groups.h>
@@ -58,6 +62,14 @@ constexpr int kPack12 = 3;  // P013: the 12-bit copy of a bf16 Lin (L.pk), decod
 template <> struct Fmt<kPack12> { static constexpr int TB = 768, SB = 0, CK = 4; };  // CK 2 if needed (pick)
 constexpr int kInt8 = 4;  // the INT8 copy of a bf16 Lin (L.q8, L.q8s; int8_copy.cuh)
 template <> struct Fmt<kInt8> { static constexpr int TB = 512, SB = 32, CK = 4; };
+// an NVFP4 Lin in muse's 16-bit decode (L.nv_dec 1 / 2, lin_nvfp4_muse): the NVFP4 layout, operands sc_fp4_mu +
+// dq_fp4_mu, no scale on the sums — its own instances of every NVFP4 kernel, so form 0's code is untouched
+constexpr int kNvMu = 5;
+template <> struct Fmt<kNvMu> : Fmt<WMat::NVFP4> {};
+// the kernels' (mr, mg) of a form 1 / 2 Lin (fmt_nvfp4.cuh mu_factor): form 1 c = fl(s · mscale) — (mscale, 0); form 2
+// the IEEE quotient s / mscale — (RN(1 / mscale), mscale)
+inline float nv_mr(const Lin& L) { return L.nv_dec == 2 ? 1.f / L.mscale : L.mscale; }
+inline float nv_mg(const Lin& L) { return L.nv_dec == 2 ? L.mscale : 0.f; }
 constexpr int chunk_blocks(int fmt) {
   return fmt == WMat::MXFP8 ? Fmt<WMat::MXFP8>::CK : fmt == WMat::NVFP4 ? Fmt<WMat::NVFP4>::CK
          : fmt == kInt8     ? Fmt<kInt8>::CK
@@ -98,6 +110,7 @@ struct Args {
   float gs;                   // NVFP4: global scale · 2^8, applied to the fp32 sums
   const uint8_t* pb;          // P013: row bases
   const uint32_t *xo, *xe;    // P013: per tile exception offsets, exceptions
+  float mr = 0.f, mg = 0.f;   // kNvMu: the block factor's multiplier / divisor (nv_mr, nv_mg)
 };
 
 __device__ __forceinline__ void cp16(void* dst, const void* src) {
@@ -124,6 +137,11 @@ __device__ __forceinline__ void mma(float (&d)[4], const uint32_t (&a)[4], uint3
 using expert::nvfp4::dq_fp4;
 using expert::nvfp4::hmul2;
 using expert::nvfp4::sc_fp4_cvt;
+// kNvMu (forms 1 / 2): fmt_nvfp4.cuh's muse decode — the same rows' scale pair → bf16x2 broadcasts of B1 = bf16(c) and
+// B15 = bf16(fl(1.5c)) (sc_fp4_mu), the same words → bf16(fl(e2m1 · c)) in the same slots (dq_fp4_mu)
+using expert::nvfp4::dq_fp4_mu;
+using expert::nvfp4::dq_fp4_mu2;
+using expert::nvfp4::sc_fp4_mu;
 
 // 4 e4m3 bytes (byte 0 = lowest k) · 2^(s−127) → bf16x2 (k0,k1) and (k2,k3); exact.
 __device__ __forceinline__ void dq4(uint32_t u, float sc, uint32_t& lo, uint32_t& hi) {
@@ -266,6 +284,15 @@ __global__ void __launch_bounds__(kThreads) lin_kernel(Args a) {
         dq_fp4(w.y, hi, hi, ah);
         A0[0] = ag[0], A0[1] = ah[0], A0[2] = ag[1], A0[3] = ah[1];
         A1[0] = ag[2], A1[1] = ah[2], A1[2] = ag[3], A1[3] = ah[3];
+      } else if constexpr (FMT == kNvMu) {  // the NVFP4 branch's codes and scales, muse's operands
+        const uint2 w = *reinterpret_cast<const uint2*>(st + (warp * CK + kbl) * TB + lane * 8);  // row g ‖ row g+8
+        const uint32_t sv = *reinterpret_cast<const uint16_t*>(st + C::WST + (warp * CK + kbl) * 32 + (t >> 1) * 16 + 2 * g);
+        uint32_t l1, h1, l15, h15, ag[4], ah[4];
+        sc_fp4_mu(sv, a.mr, a.mg, l1, h1, l15, h15);
+        dq_fp4_mu(w.x, l1, l15, ag);
+        dq_fp4_mu(w.y, h1, h15, ah);
+        A0[0] = ag[0], A0[1] = ah[0], A0[2] = ag[1], A0[3] = ah[1];
+        A1[0] = ag[2], A1[1] = ah[2], A1[2] = ag[3], A1[3] = ah[3];
       } else if constexpr (FMT == kPack12) {  // the bf16 branch's u (row g) = w[0..3], v (row g+8) = w[4..7], exactly
         const uint8_t* b = st + (warp * CK + kbl) * TB;
         const uint4 lo = *reinterpret_cast<const uint4*>(b + lane * 16);
@@ -349,7 +376,8 @@ void launch(const Lin& L, const bf16* x, void* y, int M, cudaStream_t s) {
   using C = Cfg<FMT, NT, CK, BUDGET>;
   const uint8_t* w = FMT == kPack12 ? L.pk : FMT == kInt8 ? L.q8 : static_cast<const uint8_t*>(L.w);
   const int S = FMT == kInt8 ? L.split8 : L.split;
-  Args a{w, FMT == kInt8 ? L.q8s : L.s, x, y, M, L.n, L.k, L.k / 32, L.k / 32 / S, L.gs, L.pk_base, L.pk_xo, L.pk_x};
+  Args a{w, FMT == kInt8 ? L.q8s : L.s, x, y, M, L.n, L.k, L.k / 32, L.k / 32 / S, L.gs, L.pk_base, L.pk_xo, L.pk_x,
+         nv_mr(L), nv_mg(L)};
   cudaLaunchConfig_t cfg = {};
   cfg.gridDim = dim3(L.npad / kRows, S);
   cfg.blockDim = dim3(kThreads);
@@ -436,6 +464,7 @@ void init_kernels() {
     set_smem_fmt<WMat::MXFP8, false>(nts), set_smem_fmt<WMat::MXFP8, true>(nts);
     set_smem_fmt<WMat::BF16, false>(nts), set_smem_fmt<WMat::BF16, true>(nts);
     set_smem_fmt<WMat::NVFP4, false>(nts), set_smem_fmt<WMat::NVFP4, true>(nts);
+    set_smem_fmt<kNvMu, false>(nts), set_smem_fmt<kNvMu, true>(nts);
     set_smem_fmt<kPack12, false>(nts), set_smem_fmt<kPack12, true>(nts);
     set_smem_fmt<kInt8, false>(nts), set_smem_fmt<kInt8, true>(nts);
     big::init();
@@ -477,24 +506,28 @@ void forward_q8(const Lin& L, const bf16* x, void* y, int M, cudaStream_t s) {
                          std::min(kDecodeRows, M - m0), s);
 }
 
+// W4A16 NVFP4 (one copy, every M the same bits): FMT = WMat::NVFP4 (form 0) or kNvMu (forms 1 / 2, the same route)
+template <int FMT, bool F32>
+void forward_nv(const Lin& L, const bf16* x, void* y, int M, cudaStream_t s) {
+  if (patch::on(patch::lin_mid) && mid::forward<F32>(L, x, y, M, s)) return;  // P2924 (17 … 256 rows, same bits)
+  if (M <= kDecodeRows) return dispatch<FMT, F32>(L, x, y, M, s);
+  if (p004::takes(L, M) && patch::on(patch::gemm_tune)) return p004::forward<FMT, F32>(L, x, y, M, s);  // P004
+  if (big::supports(L) && (M > 2 * kDecodeRows || big::ctas(L, M) >= 48))
+    return big::forward<FMT, F32>(L, x, y, M, s);  // the base prefill kernels (split ≤ 5)
+  const size_t es = F32 ? 4 : 2;  // 65..128 rows on a sparse grid, or split > 5: 64-row passes of the decode kernel
+  for (int m0 = 0; m0 < M; m0 += kDecodeRows)
+    dispatch<FMT, F32>(L, x + size_t(m0) * L.k, static_cast<uint8_t*>(y) + size_t(m0) * L.n * es,
+                       std::min(kDecodeRows, M - m0), s);
+}
+
 // c: the copy (LinCopy). Past the INT8 branch every path reads the bf16 values; its 64-row passes say so (kBf16), so a
 // two-copy Lin's passes never fall back to the INT8 copy that kAuto picks at M ≤ 64.
 template <bool F32>
 void forward(const Lin& L, const bf16* x, void* y, int M, cudaStream_t s, LinCopy c = LinCopy::kAuto) {
   if (M <= 0) return;
   if (M > kMaxRows) qlog::fail("linear", "M %d > %d", M, kMaxRows);
-  if (L.fmt == WMat::NVFP4 && c != LinCopy::kInt8) {  // W4A16 NVFP4: one copy, every M the same bits
-    if (patch::on(patch::lin_mid) && mid::forward<F32>(L, x, y, M, s)) return;  // P2924 (17 … 256 rows, same bits)
-    if (M <= kDecodeRows) return dispatch<WMat::NVFP4, F32>(L, x, y, M, s);
-    if (p004::takes(L, M) && patch::on(patch::gemm_tune)) return p004::forward<WMat::NVFP4, F32>(L, x, y, M, s);  // P004
-    if (big::supports(L) && (M > 2 * kDecodeRows || big::ctas(L, M) >= 48))
-      return big::forward<WMat::NVFP4, F32>(L, x, y, M, s);  // the base prefill kernels (split ≤ 5)
-    const size_t es = F32 ? 4 : 2;  // 65..128 rows on a sparse grid, or split > 5: 64-row passes of the decode kernel
-    for (int m0 = 0; m0 < M; m0 += kDecodeRows)
-      dispatch<WMat::NVFP4, F32>(L, x + size_t(m0) * L.k, static_cast<uint8_t*>(y) + size_t(m0) * L.n * es,
-                                 std::min(kDecodeRows, M - m0), s);
-    return;
-  }
+  if (L.fmt == WMat::NVFP4 && c != LinCopy::kInt8)
+    return L.nv_dec ? forward_nv<kNvMu, F32>(L, x, y, M, s) : forward_nv<WMat::NVFP4, F32>(L, x, y, M, s);
   if (c == LinCopy::kInt8 || (c == LinCopy::kAuto && L.q8 && (M <= kDecodeRows || !L.w)))
     return forward_q8<F32>(L, x, y, M, s);  // the INT8 copy (kAuto with two copies: M ≤ 64)
   if (c == LinCopy::kBf16 && L.q8 && !L.w) qlog::fail("linear", "no bf16 copy (an INT8-only Lin)");
@@ -778,6 +811,18 @@ Lin lin_load_nvfp4(int n, int k, const uint8_t* codes, const uint8_t* scales, fl
   L.gs = g * 256.f;
   nvfp4_stored(L, codes, scales);
   return L;
+}
+
+// forms 1 / 2 (no copy: the kernels decode the same codes and scales). Scale range [2^-100, 2^100]: every block factor
+// c (e4m3 ≤ 448 and ≥ 2^-9 or 0, times or over the scale) and the products 0.5 · B1 … 4 · B15 stay in fp32's / bf16's
+// normal range — where dq_fp4_mu's power-of-two products are exact and Markstein's quotient is the IEEE one (muse
+// accepts global scales 2^-104 … 2^125; a checkpoint's 2688 / amax is ~2^-2 … 2^30)
+void lin_nvfp4_muse(Lin& L, float scale, bool div) {
+  if (L.fmt != WMat::NVFP4) qlog::fail("linear", "lin_nvfp4_muse: format %d is not NVFP4", L.fmt);
+  if (!(scale >= 0x1p-100f && scale <= 0x1p100f))
+    qlog::fail("linear", "lin_nvfp4_muse: scale %.9g outside 2^-100 … 2^100", double(scale));
+  L.nv_dec = div ? 2 : 1;
+  L.mscale = scale;
 }
 
 void lin_free(Lin& L) {

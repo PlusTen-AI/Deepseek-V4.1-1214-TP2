@@ -2,12 +2,12 @@
 // of 4 warps with one turn a tile each — a group's turn u is its P·V of tile u − 1 then its QK of tile u (128 MMAs), so
 // its softmax of tile u runs under the other group's whole turn. Ergo's P2911 attn_pf_pvqk
 // (models/ergo/engine/src/kernels/attn/p2911_attn_pf_pvqk.cuh, both of its row forms) made a policy form (12-19, Muse
-// Glimmer): any policy without the relative bias, rows bf16 (KF = kFmtBf16: read in place) or FP8 e4m3 (kFmtFp8:
-// converted to the bf16 rows after the tile's barrier) — the window, the ring, the row bytes and the out step
-// (Pol::pf_out) are the policy's, local is Pol's (kLocalBf16: a layer is local iff its rows are bf16; else
-// Args::local). Ergo and Inkling keep their own copies (Ergo's P2911, Inkling's P2905 with its INT4 rows and bias); this
-// file adds a path, it changes none. Glimmer runs the FP8 form (12-19); the bf16 form is Ergo's sliding path, not yet
-// run in this file (its first user checks it against core_k).
+// Glimmer): any policy without the relative bias, rows bf16 (KF = kFmtBf16: read in place), FP8 e4m3 (kFmtFp8) or
+// NVFP4 (kFmtNvfp4, dev.cuh: e2m1 codes, e4m3 block scales) converted to the bf16 rows after the tile's barrier — the
+// window, the ring, the row bytes and the out step (Pol::pf_out) are the policy's, local is Pol's (kLocalBf16: a layer
+// is local iff its rows are bf16; else Args::local). Ergo and Inkling keep their own copies (Ergo's P2911, Inkling's
+// P2905 with its INT4 rows and bias); this file adds a path, it changes none. Glimmer runs the bf16 form (its window
+// layers) and the NVFP4 form (its global layers, glfix2 12-21; the FP8 form 12-19).
 //
 // Bitwise contract — every output element is core_k's prefill-kind one: the same item (row tile of 128 (token, head)
 // rows, KV head), the same 64-key tiles ta … tb with the same zero-filled keys, each warp's 16 rows with the same q
@@ -16,10 +16,13 @@
 // Scheduling only:
 //  - turns G0 u, G1 u for u = 0 … ntl (turn 0: QK(0) only; turn ntl: P·V(ntl − 1) only), named barriers 1 | 2;
 //  - group 0 loads (and converts) the K rows, group 1 the V rows, each thread exactly the pieces it loaded (cp.async);
-//  - FP8 rows: raw stages K 0, 1 | V 0, 1 (tile u + 3 issued after converting tile u + 1) and the converted bf16 tiles
-//    double-buffered (K(u) and V(u) in buffer u & 1: after its turn u a group converts tile u + 1 into the buffer of
-//    tile u − 1, which both groups' turns ≤ u have read); bf16 rows (read in place): three stages each (tile u + 2
-//    issued after turn u into the stage of tile u − 1). 96 KiB of shared memory both.
+//  - FP8 / NVFP4 rows: raw stages K 0, 1 | V 0, 1 (tile u + 3 issued after converting tile u + 1) and the converted
+//    bf16 tiles double-buffered (K(u) and V(u) in buffer u & 1: after its turn u a group converts tile u + 1 into the
+//    buffer of tile u − 1, which both groups' turns ≤ u have read); bf16 rows (read in place): three stages each (tile
+//    u + 2 issued after turn u into the stage of tile u − 1). 96 KiB of shared memory (NVFP4 84 KiB).
+//  - NVFP4 raw stage (a tensor): the head's codes [TN][64], then a 4-byte scale word a code piece [TN][4][4] — each
+//    piece's thread copies its piece's word beside it (cp.async 4 B; dev.cuh nv4_sword), so a thread's conversion reads
+//    only what it copied, as the FP8 form's.
 // pv bits (runtime, uniform): 8 a tile's row addresses from one page lookup (non-local layers, page_rows ≥ 64: P2902's
 // form), 16 the lean form (P2912: O·α skipped when every α of a warp is 1 — O·1 == O exactly; a tile of 64 visible
 // keys in consecutive rows loaded from one base pointer).
@@ -44,20 +47,23 @@ constexpr int kTileB = TN * 256;  // a tile's bf16 K (or V): 64 rows of 16 swizz
 
 template <int KF>
 struct Smem {
-  static_assert(KF == kFmtBf16 || KF == kFmtFp8, "bf16 or FP8 rows");
+  static_assert(KF == kFmtBf16 || KF == kFmtFp8 || KF == kFmtNvfp4, "bf16, FP8 or NVFP4 rows");
   static constexpr bool SL = KF == kFmtBf16;           // read in place
-  static constexpr int kRaw = SL ? kTileB : TN * 128;   // a stage: the bf16 tile, or the raw e4m3 rows
+  static constexpr bool NV = KF == kFmtNvfp4;          // codes + a scale word a piece
+  static constexpr int kRaw = SL ? kTileB : NV ? TN * 80 : TN * 128;  // a stage: the bf16 tile, the raw e4m3 rows, or
+                                                                       // the codes [TN][64] ‖ scale words [TN][16]
   static constexpr int kNRaw = SL ? 3 : 2;              // stages a tensor (K, V)
-  static constexpr int kConv = 2 * kNRaw * kRaw;        // FP8: the converted tiles K 0, 1 | V 0, 1 from here
-  static constexpr int bytes = kConv + (SL ? 0 : 4 * kTileB);  // 98,304 both
+  static constexpr int kConv = 2 * kNRaw * kRaw;        // FP8 / NVFP4: the converted tiles K 0, 1 | V 0, 1 from here
+  static constexpr int bytes = kConv + (SL ? 0 : 4 * kTileB);  // 98,304 bf16 and FP8, 86,016 NVFP4
 };
 
 template <class Pol, int KF>
 __global__ void __launch_bounds__(NW * 32, 1) turns_k(typename Pol::Args A) {
   static_assert(!Pol::kRel, "the turns kernel has no relative bias");
   using SM = Smem<KF>;
-  constexpr bool SL = SM::SL;
-  constexpr int kG = Pol::kG, kKvH = Pol::kKvH, kHd = 128, HB = SL ? 256 : 128, PPH = HB / 16;
+  constexpr bool SL = SM::SL, NV = SM::NV;
+  // HB: bytes of a head's K (or V) in a row (NVFP4: its codes; the scales at 2·kKvH·64 + 16·g), PPH: its 16-B pieces
+  constexpr int kG = Pol::kG, kKvH = Pol::kKvH, kHd = 128, HB = SL ? 256 : NV ? 64 : 128, PPH = HB / 16;
   extern __shared__ __align__(128) uint8_t sm[];
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g8 = lane >> 2, t4 = lane & 3;
   const int grp = warp >> 2, gt = tid & 127;
@@ -106,7 +112,13 @@ __global__ void __launch_bounds__(NW * 32, 1) turns_k(typename Pol::Args A) {
   auto conv = [&](int isv, int i) { return sm + SM::kConv + (2 * isv + (i & 1)) * kTileB; };
   // a piece's place in a stage: bf16 the swizzled rows (read in place), FP8 the raw rows (converted later)
   auto dst = [&](uint8_t* base, int key, int c16) {
-    return SL ? base + key * 256 + ((c16 ^ (key & 7)) << 4) : base + key * 128 + c16 * 16;
+    return SL ? base + key * 256 + ((c16 ^ (key & 7)) << 4) : base + key * HB + c16 * 16;
+  };
+  // NVFP4: piece (key, c16)'s scale word: its place in the stage, its offset in the row
+  auto sdst = [&](uint8_t* base, int key, int c16) { return base + TN * 64 + key * 16 + c16 * 4; };
+  auto soff = [&](int isv, int c16) {
+    if constexpr (NV) return 2 * kKvH * 64 + g * 16 + nv4_sword<Pol::kNv4KHalves>(isv, c16);
+    else return 0;
   };
   // tile ta + i's K (isv 0, group 0) or V (isv 1, group 1) rows of KV head g → its stage (core_k's addresses and zero
   // fill for keys outside [lo, hi]); this thread's 16-B pieces p = gt + 128k (HB / 16 a key)
@@ -132,11 +144,11 @@ __global__ void __launch_bounds__(NW * 32, 1) turns_k(typename Pol::Args A) {
         }
       }
       if (t0) {
-        t0 += hoff;
 #pragma unroll
         for (int k = 0; k < TN * PPH / 128; ++k) {
           const int p = gt + 128 * k, key = p / PPH, c16 = p % PPH;
-          gk::cp16(dst(base, key, c16), t0 + (long)key * RB + c16 * 16, true);
+          gk::cp16(dst(base, key, c16), t0 + (long)key * RB + hoff + c16 * 16, true);
+          if constexpr (NV) gk::cp4(sdst(base, key, c16), t0 + (long)key * RB + soff(isv, c16), true);
         }
         return;
       }
@@ -165,23 +177,34 @@ __global__ void __launch_bounds__(NW * 32, 1) turns_k(typename Pol::Args A) {
     for (int k = 0; k < TN * PPH / 128; ++k) {
       const int p = gt + 128 * k, key = p / PPH, c16 = p % PPH, j = j0 + key;
       const bool ok = j >= lo && j <= hi;
-      const uint8_t* src = ok ? rowp(key) + hoff + c16 * 16 : reinterpret_cast<const uint8_t*>(A.q);
-      gk::cp16(dst(base, key, c16), src, ok);
+      const uint8_t* rp = ok ? rowp(key) : nullptr;
+      gk::cp16(dst(base, key, c16), ok ? rp + hoff + c16 * 16 : reinterpret_cast<const uint8_t*>(A.q), ok);
+      if constexpr (NV) gk::cp4(sdst(base, key, c16), ok ? rp + soff(isv, c16) : reinterpret_cast<const uint8_t*>(A.q), ok);
     }
   };
-  // FP8 rows: the pieces this thread loaded of tile i → bf16, core_k's swizzled rows (exact), buffer i & 1
+  // FP8 / NVFP4 rows: the pieces this thread loaded of tile i → bf16, core_k's swizzled rows (exact), buffer i & 1
   auto convert = [&](int isv, int i) {
     if (SL || i >= ntl) return;
     const uint8_t* src = raw(isv, i);
     uint8_t* dstb = conv(isv, i);
+    if constexpr (NV) {
 #pragma unroll
-    for (int k = 0; k < TN * 8 / 128; ++k) {
-      const int p = gt + 128 * k, key = p >> 3, c16 = p & 7;
-      const uint4 v = *reinterpret_cast<const uint4*>(src + key * 128 + c16 * 16);
-      const uint2 a = fp8x4_bf16(v.x), bq = fp8x4_bf16(v.y), cq = fp8x4_bf16(v.z), dq = fp8x4_bf16(v.w);
-      uint8_t* row = dstb + key * 256;
-      *reinterpret_cast<uint4*>(row + (((2 * c16) ^ (key & 7)) << 4)) = make_uint4(a.x, a.y, bq.x, bq.y);
-      *reinterpret_cast<uint4*>(row + (((2 * c16 + 1) ^ (key & 7)) << 4)) = make_uint4(cq.x, cq.y, dq.x, dq.y);
+      for (int k = 0; k < TN * PPH / 128; ++k) {
+        const int p = gt + 128 * k, key = p / PPH, c16 = p % PPH;
+        const uint4 v = *reinterpret_cast<const uint4*>(src + key * 64 + c16 * 16);
+        const uint32_t sw = *reinterpret_cast<const uint32_t*>(src + TN * 64 + key * 16 + c16 * 4);
+        nv4_group<Pol::kNv4KHalves>(v, sw, dstb + key * 256, isv, c16, key);
+      }
+    } else {
+#pragma unroll
+      for (int k = 0; k < TN * 8 / 128; ++k) {
+        const int p = gt + 128 * k, key = p >> 3, c16 = p & 7;
+        const uint4 v = *reinterpret_cast<const uint4*>(src + key * 128 + c16 * 16);
+        const uint2 a = fp8x4_bf16(v.x), bq = fp8x4_bf16(v.y), cq = fp8x4_bf16(v.z), dq = fp8x4_bf16(v.w);
+        uint8_t* row = dstb + key * 256;
+        *reinterpret_cast<uint4*>(row + (((2 * c16) ^ (key & 7)) << 4)) = make_uint4(a.x, a.y, bq.x, bq.y);
+        *reinterpret_cast<uint4*>(row + (((2 * c16 + 1) ^ (key & 7)) << 4)) = make_uint4(cq.x, cq.y, dq.x, dq.y);
+      }
     }
   };
   auto act_of = [&](int i) {  // a tile where none of the warp's rows sees a key is an exact no-op (core_k skips it)
@@ -352,7 +375,7 @@ __global__ void __launch_bounds__(NW * 32, 1) turns_k(typename Pol::Args A) {
 template <class Pol, int KF>
 void launch_turns(const typename Pol::Args& a, int grid, cudaStream_t s) {
   constexpr int smem = Smem<KF>::bytes;
-  static_assert(smem <= kSmemBlock, "96 KiB a CTA");
+  static_assert(smem <= kSmemBlock, "96 KiB a CTA (NVFP4 84 KiB)");
   static bool set = false;
   if (!set) {
     CUDA_CHECK(cudaFuncSetAttribute(turns_k<Pol, KF>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));

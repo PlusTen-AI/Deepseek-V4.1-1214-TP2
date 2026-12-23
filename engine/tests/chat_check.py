@@ -5,10 +5,10 @@ Replies are written as ids the way the model draws them: a tag's ｜DSML｜, </t
 token ids, every other letter BPE (also a ｜DSML｜ or </think> written inside a value or the thinking).
   A. parser (chat_model.Parser, fed all at once and one id at a time — the same events): a normal call, several calls,
      JSON values and a nested JSON object, the V4 block name, text after the block; a DSML example inside a value (a
-     whole block, a lone </｜DSML｜ calls>, a lone </｜DSML｜ parameter>) stays the value; string= left out (JSON → JSON,
-     else text; a duplicate parameter still refused); V3.2 function_calls (unspaced invoke, parameters all unspaced or
-     all spaced; mixed stays text); a non-JSON string="false" value as text; what the official parser refuses otherwise
-     stays text (an unspaced parameter in a V4.1 block); a BPE </think> in the thinking stays thinking; a BPE
+     whole block, a lone </｜DSML｜ calls>, a lone </｜DSML｜ parameter>) stays the value; string= left out stays text
+     (no DeepSeek parser reads it; a duplicate parameter too); unspaced tags — V3.2 function_calls or inside a V4.1
+     block, mixed or not — read as deepseek-recipe reads them; a non-JSON string="false" value as text; the end token
+     after a closed invoke gives the call, inside an invoke nothing; a BPE </think> in the thinking stays thinking; a block opened inside the thinking is the call (deepseek-recipe); a BPE
      DSML block in the answer is content; tool_choice none drops a block; replies cut by max_tokens (no calls,
      the text before the block).
   B. grammar (chat_model.Chat.call_grammar / grammar_vocab through the common server/grammar.py, xgrammar): the
@@ -113,11 +113,10 @@ def part_a(chat):
          [("w", json.dumps({"c": f"a block ends with </{L} calls> ok"}, ensure_ascii=False))]),
         ("value: a lone </DSML parameter>", blk(inv("w", par("c", f"use </{L} parameter> to close"))) + E, "",
          [("w", json.dumps({"c": f"use </{L} parameter> to close"}, ensure_ascii=False))]),
-        # string= left out (#176): JSON → JSON, else text; the rest as the official parser
-        ("string= left out", blk(inv("s", par("q", "a")) + inv("s", par("q", "b", None) + par("n", "8", None) +
-                                                               par("o", '{"a": [1]}', None) + par("x", "NaN", None)))
-         + E, "", [("s", '{"q": "a"}'), ("s", '{"q": "b", "n": 8, "o": {"a": [1]}, "x": "NaN"}')]),
-        ("string= left out, 1e400 is text", blk(inv("s", par("n", "1e400", None))) + E, "", [("s", '{"n": "1e400"}')]),
+        # string= left out (#176): no DeepSeek parser reads it (encoding.py refuses, deepseek-recipe writes arguments
+        # that are not JSON) — the block as text
+        ("string= left out: text", blk(inv("s", par("q", "a")) + inv("s", par("q", "b", None) + par("n", "8", None)))
+         + E, blk(inv("s", par("q", "a")) + inv("s", par("q", "b", None) + par("n", "8", None))), []),
         ("string= left out + duplicate: text", blk(inv("s", par("q", "a", None) + par("q", "b"))) + E,
          blk(inv("s", par("q", "a", None) + par("q", "b"))), []),
         ("duplicate parameter: text", blk(inv("s", par("q", "a") + par("q", "b"))) + E,
@@ -129,8 +128,12 @@ def part_a(chat):
         ("cut at max_tokens: after a closed invoke (both dropped)", "Sure." + f'\n\n<{D} calls>\n' + inv("t", par(
             "q", "a")) + f'\n<{D} invoke name="t">\n<{D} parameter name="q" string="true">b', "Sure.", []),
         ("cut at max_tokens: before the block's end (dropped)", "Sure." + blk(inv("t", par("q", "a")))[:-len(f"</{D} calls>")], "Sure.", []),
-        ("unspaced parameter: text", blk(inv("t", par("q", "ls", tag="parameter"))) + E,
-         blk(inv("t", par("q", "ls", tag="parameter"))), []),
+        ("unspaced parameter (deepseek-recipe reads it)", blk(inv("t", par("q", "ls", tag="parameter"))) + E,
+         "", [("t", '{"q": "ls"}')]),
+        ("end token after a closed invoke, no block end: the call", "Sure." + f'\n\n<{D} calls>\n' + inv("t", par(
+            "q", "a")) + E, "Sure.", [("t", '{"q": "a"}')]),
+        ("end token inside an invoke: no call, no text", "Sure." + f'\n\n<{D} calls>\n' + inv("t", par("q", "a"))
+         + f'\n<{D} invoke name="t">\n<{D} parameter name="q" string="true">b' + E, "Sure.", []),
         ("V3.2 function_calls, no parameter", f'\n\n<{D}function_calls>\n<{D}invoke name="w">\n</{D}invoke>\n'
          f'</{D}function_calls>' + E, "", [("w", "{}")]),
         ("V3.2 function_calls, unspaced parameters", "Sure." + blk(
@@ -142,18 +145,18 @@ def part_a(chat):
         ("V3.2 function_calls, spaced parameters", blk(f'<{D}invoke name="w">\n' + par("path", "a.md")
                                                         + f'</{D}invoke>\n', name="function_calls") + E,
          "", [("w", '{"path": "a.md"}')]),
-        ("V3.2 function_calls, mixed parameters: text", blk(f'<{D}invoke name="w">\n' + par("path", "a.md") + par(
+        ("V3.2 function_calls, mixed parameters", blk(f'<{D}invoke name="w">\n' + par("path", "a.md") + par(
             "c", "x", tag="parameter") + f'</{D}invoke>\n', name="function_calls") + E,
-         blk(f'<{D}invoke name="w">\n' + par("path", "a.md") + par("c", "x", tag="parameter") + f'</{D}invoke>\n',
+         "", [("w", '{"path": "a.md", "c": "x"}')]),
+        ("V3.2 function_calls, string= left out: text", blk(f'<{D}invoke name="w">\n' + par(
+            "n", "8", None, tag="parameter") + f'</{D}invoke>\n', name="function_calls") + E,
+         blk(f'<{D}invoke name="w">\n' + par("n", "8", None, tag="parameter") + f'</{D}invoke>\n',
              name="function_calls"), []),
-        ("V3.2 function_calls, string= left out", blk(f'<{D}invoke name="w">\n' + par("n", "8", None, tag="parameter")
-                                                       + f'</{D}invoke>\n', name="function_calls") + E,
-         "", [("w", '{"n": 8}')]),
         ("string=false not JSON: text", blk(inv("t", par("n", "eight", "false") + par("m", "[1, 2]", "false") +
                                                     par("x", "NaN", "false"))) + E,
          "", [("t", '{"n": "eight", "m": [1, 2], "x": "NaN"}')]),
-        ("string=false not JSON + string= left out", blk(inv("t", par("n", "eight", "false") + par("k", "7", None)))
-         + E, "", [("t", '{"n": "eight", "k": 7}')]),
+        ("string=false not JSON + string= left out: text", blk(inv("t", par("n", "eight", "false") + par(
+            "k", "7", None))) + E, blk(inv("t", par("n", "eight", "false") + par("k", "7", None))), []),
         ("answer: a DSML block in letters is content", "Format is:" + blk(inv("t", par("q", "a"))).replace(D, L)
          + " ok" + E, "Format is:" + blk(inv("t", par("q", "a"))).replace(D, L) + " ok", []),
         ("cut at max_tokens: opening only", "Sure." + f"\n\n<{D} calls>\n", "Sure.", []),
@@ -171,8 +174,11 @@ def part_a(chat):
     r, c, k = run(chat, f"plan{T}" + blk(inv("t", par("q", "a"))) + E, thinking=True)
     check((r, c, k) == ("plan", "", [("t", '{"q": "a"}')]), f"A thinking then a call: {(r, c, k)!r}")
     r, c, k = run(chat, "plan" + blk(inv("t", par("q", "a"))) + E, thinking=True)
-    check(k == [] and c == "" and r == "plan" + blk(inv("t", par("q", "a"))).replace(D, M.DSML),
-          f"A a block inside the thinking (no </think>): reasoning text, no call {(r[-30:], c, k)!r}")
+    check((r, c, k) == ("plan", "", [("t", '{"q": "a"}')]),
+          f"A a block inside the thinking (no </think>): the call, as deepseek-recipe {(r[-30:], c, k)!r}")
+    r, c, k = run(chat, "plan" + blk(inv("t", par("q", "a"))) + E, thinking=True, tools=False)
+    check(k == [] and r == "plan" + blk(inv("t", par("q", "a"))).replace(D, M.DSML),
+          f"A a block inside the thinking, no tools offered: reasoning text {(r[-30:], c, k)!r}")
     r, c, k = run(chat, blk(inv("t", par("q", "a"))) + E, suppress=True)
     check((c, k) == ("", []), f"A tool_choice none: {(c, k)!r}")
     r, c, k = run(chat, blk(inv("t", par("q", "a"))) + E, tools=False)
@@ -269,6 +275,21 @@ def part_b(chat):
     check(auto(ids_of(chat, blk(inv("plan", par("steps", '[{"m": 1}]', "false"))) + E)) != "done",
           "B auto, strict: its schema binds")
     check(auto(ids_of(chat, blk(inv("rm_rf", "")) + E)) != "done", "B auto: an undeclared tool refused")
+    # Chat.tool_std (common grammar.py): a loose schema ("int") through vLLM's aliases, a schema xgrammar cannot
+    # compile (a pattern that is no regex) leaves that tool unconstrained — a matcher, never a 400
+    loose = [{"type": "function", "function": {"name": "count", "parameters": {
+                 "type": "object", "properties": {"n": {"type": "int"}}, "required": ["n"]}}},
+             {"type": "function", "function": {"name": "odd", "parameters": {
+                 "type": "object", "properties": {"y": {"type": "string", "pattern": "("}}, "required": ["y"]}}}]
+    force = chat.force_ids()
+    try:
+        m = g.matcher(loose, None, False, force)
+        r = takes(m, encoder_ids([("count", {"n": 5}), ("odd", {"y": "b", "z": 1})])[len(force):])
+        rb = takes(g.matcher(loose, None, False, force), encoder_ids([("count", {"n": "five"})])[len(force):])
+    except ValueError as e:
+        r = rb = f"refused: {e}"
+    check(r == -1 and rb != -1, f"B tool_std: int → integer binds (a string refused: {rb}), the broken schema's "
+          f"tool free ({r})")
     # inside a string value: no control token (the end, </think>, a ｜DSML｜ token) until "</" — then the DSML token
     m = g.arm(tools).new()
     head = ids_of(chat, f'{D} calls>\n<{D} invoke name="write_file">\n<{D} parameter name="path" string="true">ab')[1:]

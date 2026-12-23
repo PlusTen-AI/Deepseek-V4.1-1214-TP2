@@ -4,7 +4,7 @@ tiled linear_prefill.cuh / p004_gemm_tune.cuh above it), in any engine's tree (n
 tools/tune.py). --model: a checkpoint with modelopt W4A16_NVFP4 attention / head tensors (Muse Glimmer 1.5: layer
 --layer's q/k/v/gate/o_proj and lm_head, world 1 and world 2 shapes); without it random codes / scales of those shapes.
   python3 engine/tests/test_lin_nvfp4.py [--build] [--model DIR [--table TSV] [--ref DIR [--ref-name N] [--ref-v]]]
-        [--layer L] [--x FILE] [--no-time] [--mid | --mid-only]
+        [--layer L] [--x FILE] [--no-time] [--mid | --mid-only] [--muse | --muse-only]
   1. bits: at M 65 / 100 / 128 / 256 / 1000 / 8192 every path — P004 (auto, Row and Small tiles forced), the base kernels
      (gemm_tune off: big:: / sp::), the 64-row passes (sparse grids, split > 5) — == the decode kernel's 64-row passes,
      bitwise, bf16 and fp32 out; bf16 out == bf16(fp32 out); K-split shapes (split 2, 4: sp::; 8: passes)
@@ -24,6 +24,13 @@ tools/tune.py). --model: a checkpoint with modelopt W4A16_NVFP4 attention / head
   5. --mid (P2924 lin_mid, a tree that has it): on q‖k‖v‖gate / o_proj TP1 / TP2, every launch shape (lin_mid_cands)
      and the estimate's choice at M 17 … 256 == the decode kernel's 64-row passes (bitwise; bf16, fp32 at 64 / 256; P061 on
      and off), then µs (cold) at M 16 … 256 of the paths it replaces (patch off), the choice and every shape, vs the floor
+  6. --muse (forms 1 / 2: lin_nvfp4_muse, Meta muse-inference's 16-bit decode — form 2 c = e4m3 / gs, gs = nvfp4_ref.muse_gs
+     of the group's weight_scale_2; form 1 c = e4m3 · weight_scale_2): (a) the operands == nvfp4_ref.muse_dequant —
+     x = identity rows (M = K) through the Lin, fp32 out = the weights (by value: a zero weight's sign does not reach a
+     sum) — on qkvg / o TP2, lm_head TP2's first 8192 rows and a split-8 shape; (b) every path == the decode kernel's
+     64-row passes (section 1's paths and M, K splits 2 / 4 / 8, P2924's launch shapes and choice at 25 … 256 rows on
+     the attention shapes (form 2) and the drafter's (form 1), pair / parts calls == one call each); (c) form 0 is
+     lib_check's (vs the base common); then µs (cold) at M 1 / 16 / 64 of form 2 vs form 0 on the target's shapes
 The reference passes and the P004 / base labels run with P2924 off (the decode kernel, P004's tiles); "mid" = P2924 on.
 --x FILE: a torch tensor [T, ≥ K] (e.g. a reference dump's layer input) whose rows replace the random x where K fits.
 --build: compile only."""
@@ -52,6 +59,8 @@ ap.add_argument("--x", default="")
 ap.add_argument("--no-time", action="store_true")
 ap.add_argument("--mid", action="store_true")
 ap.add_argument("--mid-only", action="store_true")  # section 5 alone (1–4 passed before; P2924 adds no other path)
+ap.add_argument("--muse", action="store_true")
+ap.add_argument("--muse-only", action="store_true")  # section 6 alone (form 0's paths: lib_check)
 a = ap.parse_args()
 LM = ext.load("tune", ["src/kernels/linear/linear.cu", "src/core/weights.cc", "src/model/patches.cc"],
               log="/tmp/build-tune.log")
@@ -66,6 +75,10 @@ if a.mid_only:
     a.mid = True
     if not HAS_MID:
         sys.exit("[nvfp4] --mid-only: this tree's linear has no P2924 lin_mid")
+if a.muse_only:
+    a.muse = True
+if a.muse and not hasattr(LM, "nv_muse"):
+    sys.exit("[nvfp4] --muse: this tree's linear has no muse forms (PLUS_LIN_NV_MUSE)")
 torch.manual_seed(0)
 GBS, BF16_FLOPS = 237e9, 103e12
 E2M1 = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], dtype=torch.float64, device="cuda")
@@ -239,7 +252,7 @@ def all_paths(h, x, M, f32):
     return out
 
 
-if not a.mid_only:  # sections 1–4 (--mid-only: section 5 alone)
+if not (a.mid_only or a.muse_only):  # sections 1–4 (--mid-only: section 5 alone; --muse-only: section 6)
     # ---- 1. bits ------------------------------------------------------------------------------------------------------------
     say("1. bits: every path at M > 64 == the decode kernel's 64-row passes")
     for name, t, f32 in SHAPES:
@@ -525,5 +538,122 @@ if a.mid and HAS_MID:
             mid_set(True)
             for c in hs:
                 LM.free_lin(c)
+
+# ---- 6. muse forms 1 / 2 ----------------------------------------------------------------------------------------------------
+if a.muse:
+    sys.path.insert(0, os.path.join(HERE, "..", "..", "tools"))
+    from nvfp4_ref import muse_dequant, muse_gs  # noqa: E402
+
+    def muse_lin(t, form, split=0):
+        """(handle, scale): t's Lin in form 1 (scale = the stored weight_scale_2) or 2 (scale = muse_gs(ws2)'s gs)"""
+        h = LM.load_nvfp4(t[0], t[1], t[2], split)
+        sc = muse_gs(t[2])[1] if form == 2 else t[2]
+        LM.nv_muse(h, sc, form == 2)
+        return h, sc
+
+    say("6. forms 1 / 2 (lin_nvfp4_muse): (a) operands == nvfp4_ref.muse_dequant; (b) every path == the decode kernel's "
+        "64-row passes; (c) form 0: lib_check")
+    # (a) x = identity rows: y[m, j] = w[j, m] exactly (one bf16 product a sum, no scale)
+    OPS = [("qkvg TP2", SHAPES[1][1]), ("o TP2", SHAPES[3][1]),
+           ("head TP2 rows 0 … 8191", tuple(v[:8192].contiguous() if i < 2 else v for i, v in enumerate(SHAPES[4][1]))),
+           ("split 8 256×4096", rand_nvfp4(256, 4096, gen))]
+    for form in (1, 2):
+        for name, t in OPS:
+            h, sc = muse_lin(t, form, 8 if name.startswith("split") else 0)
+            n, k = LM.info(h)[:2]
+            y = LM.run([h], torch.eye(k, dtype=torch.bfloat16, device="cuda"), k, True)[0]
+            ref = muse_dequant(t[0], t[1], sc, form == 2).float().T.cuda()  # (the reference on the CPU: IEEE fp32)
+            nbad = int((y != ref).sum())
+            check(nbad == 0, f"(a) form {form} {name} n {n} k {k} (scale {sc:.9g}): operands == muse_dequant"
+                  f"{'' if nbad == 0 else f' ({nbad} differ)'}")
+            LM.free_lin(h)
+            del y, ref
+    # (b) section 1's paths (P004 auto / Row / Small / Small5, base, P2924 at ≤ 256 rows) at its M, both outputs
+    for form in (1, 2):
+        for name, t, f32 in SHAPES:
+            h, _ = muse_lin(t, form)
+            n, k, split = LM.info(h)[:3]
+            x = xin(k)
+            bad = []
+            for M in ((65, 128, 256) if name.startswith("head") else (65, 100, 128, 256, 1000, 8192)):
+                for ff in ((True, False) if M in (256, 8192) or f32 else (False,)):
+                    ref = passes(h, x, M, ff)
+                    bad += [f"M {M} {'fp32' if ff else 'bf16'} {lab}" for lab, y in all_paths(h, x, M, ff).items()
+                            if not same(y, ref)]
+            bf_ok = same(LM.run([h], x, 256, False)[0], LM.run([h], x, 256, True)[0].bfloat16())
+            check(not bad and bf_ok, f"(b) form {form} {name} n {n} k {k} split {split}: paths == decode passes"
+                  f"{' (' + '; '.join(bad[:4]) + ')' if bad else ''} · bf16 out == bf16(fp32 out) {'ok' if bf_ok else 'FAIL'}")
+            LM.free_lin(h)
+        for n, k, split in ((512, 6656, 0), (256, 4096, 0), (256, 4096, 8)):  # K splits: sp:: (S 2, 4), passes (S 8)
+            h, _ = muse_lin(rand_nvfp4(n, k, gen), form, split)
+            sp = LM.info(h)[2]
+            x = xin(k)
+            bad = [f"M {M} {lab}" for M in (65, 128, 1000) for lab, y in all_paths(h, x, M, False).items()
+                   if not same(y, passes(h, x, M, False))]
+            bad += [f"M 256 fp32 {lab}" for lab, y in all_paths(h, x, 256, True).items() if not same(y, passes(h, x, 256, True))]
+            check(not bad, f"(b) form {form} split {sp} n {n} k {k}: paths == decode passes"
+                  f"{' (' + '; '.join(bad[:4]) + ')' if bad else ''}")
+            LM.free_lin(h)
+    # (b) P2924: every launch shape and the choice (the target's attention shapes in form 2, the drafter's in form 1)
+    if HAS_MID:
+        mids = [(2, nm, t, f32) for nm, t, f32 in SHAPES[:4]] + [(1, nm, rand_nvfp4(n, k, gen), False) for nm, n, k in DRAFT]
+        for form, name, t, f32 in mids:
+            h, _ = muse_lin(t, form)
+            n, k = LM.info(h)[:2]
+            x = xin(k)
+            bad, nl = [], 0
+            for pdl, Ms in ((True, (25, 48, 64, 100, 128, 256)), (False, (48,))):
+                LM.patch_set("lin_pdl", pdl)
+                for M in Ms:
+                    for ff in ((False, True) if M in (64, 256) else (False,)):
+                        cs = LM.mid_cands(h, M, ff)
+                        if not cs:
+                            continue
+                        ref = passes(h, x, M, ff)
+                        for ci in list(range(len(cs))) + [-1]:
+                            LM.mid_force(ci)
+                            nl += 1
+                            if not same(LM.run([h], x, M, ff)[0], ref):
+                                bad.append(f"M {M} {'fp32' if ff else 'bf16'} P061 {'on' if pdl else 'off'} "
+                                           f"{cstr(cs[ci]) if ci >= 0 else 'choice'}")
+                        LM.mid_force(-1)
+            LM.patch_set("lin_pdl", True)
+            check(not bad, f"(b) form {form} P2924 {name} n {n} k {k}: {nl} launches == decode passes"
+                  f"{' (' + '; '.join(bad[:4]) + ')' if bad else ''}")
+            LM.free_lin(h)
+    # (b) pair (fp32: lin_forward_f32_pair) and parts (bf16: lin_forward_parts) calls == one call per Lin
+    to = SHAPES[2][1]  # o TP1, then two more Lins of its shape (same K and split)
+    hs = [muse_lin(t, f)[0] for t, f in ((to, 2), (rand_nvfp4(to[0].shape[0], to[0].shape[1] * 2, gen), 2), (to, 1))]
+    x = xin(LM.info(hs[0])[1])
+    bad = []
+    for M in (16, 64, 200):
+        if not all(same(y, LM.run([h], x, M, True)[0]) for y, h in zip(LM.run(hs[:2], x, M, True), hs[:2])):
+            bad.append(f"pair M {M}")
+        if not all(same(y, LM.run([h], x, M, False)[0]) for y, h in zip(LM.run(hs, x, M, False), hs)):
+            bad.append(f"parts M {M}")
+    check(not bad, f"(b) pair / parts of NVFP4 forms 2, 2, 1 == one call each, M 16 / 64 / 200"
+          f"{' (' + '; '.join(bad) + ')' if bad else ''}")
+    for h in hs:
+        LM.free_lin(h)
+    # µs: form 2 vs form 0 at the decode / verify rows (cold weights: copies rotated past L2; patches at their defaults)
+    if not a.no_time:
+        say("6. µs (cold weights) form 2 vs form 0 at M 1 / 16 / 64")
+        for name, t, f32 in SHAPES:
+            n, k = t[0].shape[0], t[0].shape[1] * 2
+            wb = n * k * 9 // 16
+            copies = max(1, -(-64 * 2 ** 20 // wb))
+            x = xin(k)
+            res = {}
+            for form in (0, 2):
+                hs = [LM.load_nvfp4(t[0], t[1], t[2], 0) for _ in range(copies)]
+                if form:
+                    sc = muse_gs(t[2])[1]
+                    for h in hs:
+                        LM.nv_muse(h, sc, True)
+                res[form] = [LM.bench([[c] for c in hs], x, M, f32, 200 if wb < 2 ** 27 else 20) * 1e3 for M in (1, 16, 64)]
+                for h in hs:
+                    LM.free_lin(h)
+            say(f"  {name} {n}×{k}: " + " · ".join(f"M{M} {u0:.1f} → {u2:.1f} µs ({u2 / u0:.3f}×)"
+                                                 for M, u0, u2 in zip((1, 16, 64), res[0], res[2])))
 say("PASS" if ok else "FAIL")
 sys.exit(0 if ok else 1)

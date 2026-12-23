@@ -2,6 +2,10 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.0.11 — 2026-12-23
+- tool calls, DeepSeek's production parser first (deepseek-recipe, named on the card): unspaced `invoke` / `parameter` tags are read wherever they are (a V3.2 `function_calls` block, mixed spacing, or inside a V4.1 block), the end token after every invoke closed gives the calls (the block's end tag missing), a call to an undeclared tool is passed with a warning; where it would send arguments that are not JSON: an invoke left open at the end gives no call and no text, and a parameter without `string=` makes the block text (the 1.0.9 fill-in is gone); a history call's arguments that are not a JSON object are rendered as the encoder writes them, now with a warning; a call block opened inside the thinking (no `</think>` before it) ends the thinking and gives its calls, as deepseek-recipe does (was: reasoning text)
+- tool_choice required / named with a tool schema the call grammar cannot compile (`"type": "int"`, a bad pattern): vLLM's type aliases, else that tool unconstrained with a warning — no 400 (common `tool_std`)
+
 ## 1.0.10 — 2026-12-23
 - tool calls, only where DeepSeek's parser refuses or writes arguments that are not JSON: a `string="false"` value that is not JSON is taken as text (as vLLM and SGLang), and a V3.2 `<｜DSML｜function_calls>` block with unspaced tags is read as the V4.1 block (parameters all unspaced or all spaced, as Mia 2x); an unspaced parameter inside a V4.1 block stays text (no other server takes it); streaming and not
 
