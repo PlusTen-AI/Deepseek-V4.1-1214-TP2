@@ -6,8 +6,9 @@ token ids, every other letter BPE (also a ｜DSML｜ or </think> written inside 
   A. parser (chat_model.Parser, fed all at once and one id at a time — the same events): a normal call, several calls,
      JSON values and a nested JSON object, the V4 block name, text after the block; a DSML example inside a value (a
      whole block, a lone </｜DSML｜ calls>, a lone </｜DSML｜ parameter>) stays the value; string= left out (JSON → JSON,
-     else text; a duplicate parameter still refused); what the official parser refuses stays text (unspaced tags, V3.2
-     function_calls, a non-JSON string="false" value as written); a BPE </think> in the thinking stays thinking; a BPE
+     else text; a duplicate parameter still refused); V3.2 function_calls (unspaced invoke, parameters all unspaced or
+     all spaced; mixed stays text); a non-JSON string="false" value as text; what the official parser refuses otherwise
+     stays text (an unspaced parameter in a V4.1 block); a BPE </think> in the thinking stays thinking; a BPE
      DSML block in the answer is content; tool_choice none drops a block; replies cut by max_tokens (no calls,
      the text before the block).
   B. grammar (chat_model.Chat.call_grammar / grammar_vocab through the common server/grammar.py, xgrammar): the
@@ -130,10 +131,29 @@ def part_a(chat):
         ("cut at max_tokens: before the block's end (dropped)", "Sure." + blk(inv("t", par("q", "a")))[:-len(f"</{D} calls>")], "Sure.", []),
         ("unspaced parameter: text", blk(inv("t", par("q", "ls", tag="parameter"))) + E,
          blk(inv("t", par("q", "ls", tag="parameter"))), []),
-        ("V3.2 function_calls: text", f'\n\n<{D}function_calls>\n<{D}invoke name="w">\n</{D}invoke>\n'
-         f'</{D}function_calls>' + E, f'\n\n<{D}function_calls>\n<{D}invoke name="w">\n</{D}invoke>\n'
-                                      f'</{D}function_calls>', []),
-        ("string=false not JSON: as written", blk(inv("t", par("n", "eight", "false"))) + E, "", [("t", '{"n": eight}')]),
+        ("V3.2 function_calls, no parameter", f'\n\n<{D}function_calls>\n<{D}invoke name="w">\n</{D}invoke>\n'
+         f'</{D}function_calls>' + E, "", [("w", "{}")]),
+        ("V3.2 function_calls, unspaced parameters", "Sure." + blk(
+            f'<{D}invoke name="w">\n' + par("path", "a.md", tag="parameter") + par("n", "3", "false", tag="parameter")
+            + par("c", f"see <{L}parameter> and </{L}function_calls>", tag="parameter") + f'</{D}invoke>\n',
+            name="function_calls") + E, "Sure.",
+         [("w", json.dumps({"path": "a.md", "n": 3, "c": f"see <{L}parameter> and </{L}function_calls>"},
+                           ensure_ascii=False))]),
+        ("V3.2 function_calls, spaced parameters", blk(f'<{D}invoke name="w">\n' + par("path", "a.md")
+                                                        + f'</{D}invoke>\n', name="function_calls") + E,
+         "", [("w", '{"path": "a.md"}')]),
+        ("V3.2 function_calls, mixed parameters: text", blk(f'<{D}invoke name="w">\n' + par("path", "a.md") + par(
+            "c", "x", tag="parameter") + f'</{D}invoke>\n', name="function_calls") + E,
+         blk(f'<{D}invoke name="w">\n' + par("path", "a.md") + par("c", "x", tag="parameter") + f'</{D}invoke>\n',
+             name="function_calls"), []),
+        ("V3.2 function_calls, string= left out", blk(f'<{D}invoke name="w">\n' + par("n", "8", None, tag="parameter")
+                                                       + f'</{D}invoke>\n', name="function_calls") + E,
+         "", [("w", '{"n": 8}')]),
+        ("string=false not JSON: text", blk(inv("t", par("n", "eight", "false") + par("m", "[1, 2]", "false") +
+                                                    par("x", "NaN", "false"))) + E,
+         "", [("t", '{"n": "eight", "m": [1, 2], "x": "NaN"}')]),
+        ("string=false not JSON + string= left out", blk(inv("t", par("n", "eight", "false") + par("k", "7", None)))
+         + E, "", [("t", '{"n": "eight", "k": 7}')]),
         ("answer: a DSML block in letters is content", "Format is:" + blk(inv("t", par("q", "a"))).replace(D, L)
          + " ok" + E, "Format is:" + blk(inv("t", par("q", "a"))).replace(D, L) + " ok", []),
         ("cut at max_tokens: opening only", "Sure." + f"\n\n<{D} calls>\n", "Sure.", []),

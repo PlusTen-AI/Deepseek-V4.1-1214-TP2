@@ -2,6 +2,9 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.0.10 — 2026-12-23
+- tool calls, only where DeepSeek's parser refuses or writes arguments that are not JSON: a `string="false"` value that is not JSON is taken as text (as vLLM and SGLang), and a V3.2 `<｜DSML｜function_calls>` block with unspaced tags is read as the V4.1 block (parameters all unspaced or all spaced, as Mia 2x); an unspaced parameter inside a V4.1 block stays text (no other server takes it); streaming and not
+
 ## 1.0.9 — 2026-12-23
 - tool calls: the reply's tags (`</think>`, the end of sentence and every `｜DSML｜` of a call block) count only as the model's own tokens, as DeepSeek's encoder writes them — DSML written inside an argument (a file about DSML, a quoted `</｜DSML｜ calls>`) stays the argument instead of cutting the call short or turning it into text, a `</think>` written in the thinking stays thinking, a DSML block written out in the answer stays text; streaming and not
 - tool calls cut by `max_tokens`: a reply that ends (finish `length`) inside the call block gives no calls (the block's closed invokes too) and only the text before the block, finish staying `length`, as Meta's muse-inference does — the same rule in all three new engines (was 1.0.8's: the block back as content once an invoke had begun); streaming and not
