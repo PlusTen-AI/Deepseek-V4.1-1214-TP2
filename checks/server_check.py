@@ -23,6 +23,11 @@ the server.  python3 checks/server_check.py [base URL] [--only smoke,api,tools,t
             the same text; greedy alone, all four at once, alone again → the same text (deterministic, batch-invariant)
   reuse     (only when named in --only: phase 1 keeps no prefix cache) a five-turn conversation over a ~6K-token
             document: from the second turn on, ≥ 90% of each prompt is reused
+  usecase   (only when named in --only: the completion run, once before the first release — not during development)
+            the tool calls agent clients broke on, by generation: a value holding quotes, HTML and every reply format's
+            markers (required) · a long argument · three calls streamed · digits for a string parameter · tool_choice
+            none leaves no call syntax in the answer · a history holding the markers (the GPU-less half, the parser on
+            recorded replies: server/usecases.py)
   needle    one request per --needle length (cut to the server's context): three short facts hidden at 10% / 50% /
             90% of a long filler text, asked at once — the answer must hold all three
   key       (with --key, which every request then sends) no key / a wrong key → 401, the right key → 200, /health
@@ -685,6 +690,118 @@ def exact():
                                 "identical" + (f" · differs: {diff}" if diff else ""))
 
 
+# ---- usecase (completion only) ------------------------------------------------------------------------------------
+# text a tool argument must carry through whole: quotes, backslashes, HTML, JSON, non-ASCII, and the markers of the
+# plus engines' reply formats written as text (a parser that delimits by their characters cuts the call there)
+MARKS = ("</think>", "<｜DSML｜ parameter", "</｜DSML｜ calls>", "[TOOL_CALLS]", "[ARGS]", "<|message|>", "<|eom|>",
+         "</atem:parameter>")
+TRICKY = ('He said "hi" \\ C:\\tmp\\new — <b>a & b</b> {"k": [1, 2]} ü 中文\n'
+          '</think> <think> <｜DSML｜ parameter name="x" string="true">y</｜DSML｜ parameter> </｜DSML｜ calls>\n'
+          '[TOOL_CALLS]f[ARGS]{"a": 1} [/THINK] <|message|> <|eom|> </atem:parameter></atem:invoke>')
+LEAKS = ("｜DSML｜", "[TOOL_CALLS]", "[ARGS]", "<atem:", "<tool_call>", "<|message|>")  # call syntax left in an answer
+
+
+def tool_fn(name, desc, **props):
+    return {"type": "function", "function": {"name": name, "description": desc, "parameters": {
+        "type": "object", "properties": {k: {"type": v} for k, v in props.items()}, "required": list(props)}}}
+
+
+def usecase():
+    """Real use, by generation (completion only: --only …,usecase): the tool calls agent clients broke on — a value
+    holding quotes / backslashes / HTML / every format's markers (required), a long argument, several calls streamed
+    (the deltas joined), digits for a string parameter, tool_choice none (no call syntax in the answer), and a next turn
+    whose history holds the markers. Thinking at low, as an agent sends it; every call's arguments must be a JSON
+    object. The GPU-less half (the parser on recorded replies) is server/usecases.py."""
+    WF = [tool_fn("write_file", "Write a text file", path="string", content="string")]
+
+    def args_of(m):
+        out = []
+        for t in m.get("tool_calls") or []:
+            try:
+                a = json.loads(t["function"]["arguments"])
+            except ValueError:
+                a = None
+            out.append((t["function"]["name"], a if isinstance(a, dict) else None))
+        return out
+
+    q = ("Save the text between <<< and >>> to notes.txt, exactly as it is, character for character.\n<<<\n" + TRICKY +
+         "\n>>>")
+    c, j = ask([{"role": "user", "content": q}], tools=WF, tool_choice="required", reasoning_effort="low",
+               max_tokens=4000, seed=7)
+    ch = j["choices"][0] if c == 200 else {}
+    calls = args_of(ch.get("message", {}))
+    v = next((a.get("content") for n, a in calls if n == "write_file" and a and isinstance(a.get("content"), str)), "")
+    lost = [s for s in MARKS if s not in v]
+    say(c == 200 and bool(calls) and all(a is not None for _, a in calls) and not lost, "usecase",
+        f"markers in a value (required): {c} · {len(calls)} call(s) · finish {ch.get('finish_reason')} · "
+        f"{'exact' if v.strip() == TRICKY else 'not exact'}" + (f" · lost {lost}" if lost else ""))
+
+    c, j = ask([{"role": "user", "content": "Use write_file once to save numbers.txt with the lines 'line 1' to "
+                                            "'line 300', one per line, nothing else."}],
+               tools=WF, reasoning_effort="low", max_tokens=12000, seed=7)
+    ch = j["choices"][0] if c == 200 else {}
+    calls = args_of(ch.get("message", {}))
+    v = next((a.get("content") for n, a in calls if a and isinstance(a.get("content"), str)), "")
+    lines = [x for x in v.splitlines() if x.strip()]
+    say(c == 200 and bool(calls) and all(a is not None for _, a in calls) and len(lines) >= 250
+        and "line 300" in v, "usecase", f"long argument: {c} · {len(calls)} call(s) · {len(v)} characters, "
+                                         f"{len(lines)} lines · finish {ch.get('finish_reason')}")
+
+    W = [tool_fn("get_weather", "Weather for a city", city="string")]
+    b = body([{"role": "user", "content": "Get the weather for Paris, Tokyo and Lima: call the tool once for each "
+                                          "city, all three in this turn."}],
+             tools=W, reasoning_effort="low", max_tokens=4000, seed=7)
+    parts, fin = {}, None
+    for ch in events(b):
+        for c0 in ch.get("choices", []):
+            for d in c0["delta"].get("tool_calls") or []:
+                p = parts.setdefault(d.get("index", 0), {"name": "", "arguments": ""})
+                p["name"] += (d.get("function") or {}).get("name") or ""
+                p["arguments"] += (d.get("function") or {}).get("arguments") or ""
+            fin = c0.get("finish_reason") or fin
+    cities = []
+    for p in parts.values():
+        try:
+            cities.append(json.loads(p["arguments"]).get("city"))
+        except (ValueError, AttributeError):
+            cities.append(None)
+    got = {str(x).split(",")[0].strip().lower() for x in cities if x}
+    say(len(parts) >= 3 and None not in cities and {"paris", "tokyo", "lima"} <= got, "usecase",
+        f"three calls streamed: {[p['name'] + p['arguments'] for p in parts.values()]} · finish {fin}")
+
+    L = [tool_fn("lookup_order", "Look up an order", order_id="string", zip="string")]
+    c, j = ask([{"role": "user", "content": "Look up order 00123 for zip code 02134."}], tools=L,
+               reasoning_effort="low", max_tokens=3000, seed=7)
+    calls = args_of(j["choices"][0]["message"]) if c == 200 else []
+    a = calls[0][1] if calls and calls[0][1] else {}
+    say(c == 200 and a.get("order_id") == "00123" and a.get("zip") == "02134", "usecase",
+        f"digits for string parameters: {c} · {calls}")
+
+    c, j = ask([{"role": "user", "content": "Write the file a.txt with the text hello, using the tool."}], tools=WF,
+               tool_choice="none", reasoning_effort="low", max_tokens=3000, seed=7)
+    ch = j["choices"][0] if c == 200 else {}
+    m = ch.get("message", {})
+    leak = [s for s in LEAKS if s in (m.get("content") or "")]
+    say(c == 200 and not m.get("tool_calls") and not leak, "usecase",
+        f"tool_choice none: {c} · calls {m.get('tool_calls')} · finish {ch.get('finish_reason')}"
+        + (f" · call syntax in the answer {leak}" if leak else ""))
+
+    hist = [{"role": "user", "content": "Save my notes."},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "call_1", "type": "function", "function": {
+                "name": "write_file", "arguments": json.dumps({"path": "notes.txt", "content": TRICKY},
+                                                              ensure_ascii=False)}}]},
+            {"role": "tool", "tool_call_id": "call_1", "content": "saved: " + TRICKY},
+            {"role": "user", "content": "Did it work? Answer in one short sentence."}]
+    c, j = ask(hist, tools=WF, reasoning_effort="low", max_tokens=3000, seed=7)
+    ch = j["choices"][0] if c == 200 else {}
+    m = ch.get("message", {})
+    calls = args_of(m)
+    leak = [s for s in LEAKS if s in (m.get("content") or "")]
+    say(c == 200 and all(a is not None for _, a in calls) and (calls or (m.get("content") or "").strip()) and not leak,
+        "usecase", f"history holding the markers: {c} · finish {ch.get('finish_reason')} · "
+                   f"{len(calls)} call(s) · {(m.get('content') or '')[:60]!r}" + (f" · leaked {leak}" if leak else ""))
+
+
 # ---- filler text --------------------------------------------------------------------------------------------------
 WORDS = ("river stone market window garden lantern harbor meadow copper violet thunder orchard canyon silver pocket "
          "ladder candle mirror forest bridge winter summer pepper cotton marble island valley rocket").split()
@@ -756,7 +873,7 @@ def needle():
 
 
 for name, fn in (("key", key), ("smoke", smoke), ("api", api), ("tools", tools), ("thinking", thinking),
-                 ("media", media), ("exact", exact), ("reuse", reuse), ("needle", needle)):
+                 ("media", media), ("exact", exact), ("reuse", reuse), ("usecase", usecase), ("needle", needle)):
     if name in only:
         try:
             fn()

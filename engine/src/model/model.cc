@@ -44,6 +44,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <malloc.h>
 #include <map>
 #include <stdexcept>
 #include <thread>
@@ -1305,6 +1306,16 @@ std::vector<double> Engine::mem_free() {
   return f;
 }
 
+double Engine::mem_reclaim(const std::function<void()>& also) {
+  return PLUS_NS::mem_reclaim([this] {
+    if (warm_pinned_) graphs_.drop_unpinned();
+    else graphs_.clear();
+  }, [&] {
+    if (also) also();
+    malloc_trim(0);
+  });
+}
+
 // ---- the stall watch (server/stall.py: another thread, while a call made no progress for long) -----------------------
 std::string Engine::stall_info() const {
   std::string o;
@@ -1382,6 +1393,8 @@ void Engine::warm() {
       }
     }
   CUDA_CHECK(cudaDeviceSynchronize());
+  graphs_.pin();  // (the kept set: an idle mem_reclaim gives back only what serving captured beyond it)
+  warm_pinned_ = true;
   warm_graphs_ = graphs_.held(), warm_graph_gib_ = std::max(0.0, took[1]), graphs_said_ = graphs_.made();
   qlog::ok("engine", "rank%d · warm-up · %d decode / verify steps · %.1f s · MemAvailable %.1f → %.1f GiB (eager runs "
            "%.2f · %zu graphs, %zu nodes %.2f)", c_.rank, steps,

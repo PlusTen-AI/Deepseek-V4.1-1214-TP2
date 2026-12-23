@@ -13,6 +13,7 @@
 // Vision (model/vision.h; server/media.py feed): vision_encode(uint8 [H, W, 3] cpu) · vision_stage · set_input_embeds,
 // all mirrored (the pixels travel in the call; the replicated tower gives the same bits on both ranks).
 #include <torch/extension.h>
+#include <c10/cuda/CUDACachingAllocator.h>
 
 #include <algorithm>
 #include <csignal>
@@ -495,6 +496,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("kv_shared", [](long q) { return E->kv_shared(q); });
   m.def("kv_copies", [](long q) { return E->kv_copies(q); });
   m.def("mem_free", [] { return E->mem_free(); }, nogil());
+  // iface mem_reclaim (*opt*; the server below its memory floor, or idle with server.memory_idle_reclaim_s): the step
+  // graphs outside the warm-up set dropped (captured again on their next use) and torch's cached free blocks released
+  // → GiB this rank gave back (MemAvailable after − before)
+  m.def("mem_reclaim", [] { return E->mem_reclaim([] { c10::cuda::CUDACachingAllocator::emptyCache(); }); }, nogil());
   // the stall watch (server/stall.py, its own thread while a call made no progress for long — never mirrored)
   m.def("stall_info", [] { return E ? E->stall_info() : std::string(); }, nogil());
   m.def("stall_streams", [] { return E ? E->stall_streams() : std::string(); }, nogil());

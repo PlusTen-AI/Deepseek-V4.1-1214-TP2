@@ -156,6 +156,11 @@ class Engine {
   int fill_more_rows() const;
   void fill_more(int n) { more_ = n; }
   std::vector<double> mem_free();  // MemAvailable GiB of every rank (a collective)
+  // iface mem_reclaim (*opt*; every rank at the same call, so the ranks' graph caches stay alike): the step graphs
+  // outside the warm-up set let go (captured again at their next use: the same kernels, the same bits; without a
+  // warm-up every one), then also (the binding's: torch's cached blocks), then the heap's free pages back to the system
+  // (malloc_trim — rank 0: the server's Python heap too). The DSpark drafter keeps no graphs
+  double mem_reclaim(const std::function<void()>& also = {});
   // the stall watch (server/stall.py, another thread while a call made no progress for long): stall_info — the last
   // steps (kind, rows, sequences, slots and positions, lanes / graph, launched or not, how long ago), the last op a plan
   // launched, the Engram's wanted / done requests and its store, the transport's call counts: no CUDA call, no lock,
@@ -228,6 +233,7 @@ class Engine {
   size_t warm_graphs_ = 0;    // graphs the warm-up captured, and the MemAvailable GiB they took (the post-load check's
   double warm_graph_gib_ = 0;  // size of a graph); the graphs captured when mem_free last wrote its [graphs] line
   long graphs_said_ = 0;
+  bool warm_pinned_ = false;  // warm() ran: its graphs are the kept set (mem_reclaim drops only the others)
   double graph_budget_gib() const;  // what the step graphs may still take: (cap − the warm-up's) × the warm-up's size each
   StepInputs si_;
   Lanes lanes_;
