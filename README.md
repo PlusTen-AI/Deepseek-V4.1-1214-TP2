@@ -40,7 +40,7 @@ cp serve.local.toml.example serve.local.toml   # the worker, its CX7 address, th
 ./stop.sh          # drains, stops both, reports that nothing is left behind
 ```
 
-**Engine: Plus 1.0.8** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
+**Engine: Plus 1.0.9** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
 
 ## Why this engine
 
@@ -57,7 +57,8 @@ cp serve.local.toml.example serve.local.toml   # the worker, its CX7 address, th
   Spark, and the two Sparks share each layer over their ConnectX-7 cable with two-rail RDMA.
 - **1M context, agent-ready.** Up to 1,048,576 tokens a request from one shared KV pool, prefix reuse across turns
   (even when the client drops the last reasoning), DeepSeek's own prompt encoder, tool calls and reasoning parsed on
-  the stream, six reasoning efforts, images.
+  the stream (tags only as the model's own tokens, so DSML inside an argument stays the argument), tool calls held to
+  their DSML form and the tool's schema by a grammar, six reasoning efforts, images.
 - **One command.** `./start.sh` finds the cable, builds one Docker image for both Sparks and starts them; `./stop.sh`
   leaves nothing behind. Nothing is installed on the hosts.
 

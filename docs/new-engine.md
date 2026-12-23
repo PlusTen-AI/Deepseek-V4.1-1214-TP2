@@ -95,6 +95,11 @@ Follows the common rules `../CLAUDE.md` §2 (steps 0–3) and §4. This page add
   (1M); agent briefs carry from the start one correctness check + one batch-invariance check (+ one chunk split for
   prefill) + one ms run at a few points — no repeats, no sweeps, no extra content kinds.
 
+- Real-use breakages (agent clients: a tool call cut, a marker in a value, call syntax left in the answer) are data:
+  `server/usecases.json` in the model folder (one object a case; `server/usecases.py` documents the fields), run by
+  `tools/release.sh` before each version (GPU-less, the tokenizer folder of `release.local.sh` USECASE_DIRS) and by
+  generation once at completion (`checks/server_check.py --only …,usecase`) — never during development.
+
 ## Development tools (short)
 - `tools/agent.sh <name> [--gpu] <cmd>`: one sandbox per agent on its home node (A for the names in `site.local.sh`
   `AGENT_HOME_A`, else B): an agent compiles and times on one node, and the two GPUs serve two halves of the agents.

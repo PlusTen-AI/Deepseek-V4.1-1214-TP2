@@ -13,6 +13,12 @@ ENV CUDAARCHS=121a \
 # with the base image
 RUN pip install --no-deps fastapi==0.115.6 starlette==0.41.3 uvicorn==0.32.1 && \
     python -c "import fastapi, starlette, uvicorn, tokenizers, jinja2, safetensors"
+# P808 tool_grammar (server/grammar.py): xgrammar, vLLM's structured-output backend, for the tool-call grammar —
+# pinned as Ergo's image, no dependency resolution: torch, numpy, pydantic, typing_extensions and apache-tvm-ffi come
+# with the base image; transformers only because xgrammar imports its tokenizer classes, at 5.17.0 — the newest
+# release whose huggingface-hub / tokenizers ranges the base image's (1.24 / 0.23.1) meet, so no base package changes
+RUN pip install --no-deps xgrammar==0.2.9 transformers==5.17.0 && \
+    python -c "import xgrammar, transformers; xgrammar.GrammarCompiler(xgrammar.TokenizerInfo([b'a', b'b'])); print('xgrammar ok')"
 # no NGC banner in docker logs: plain entrypoint
 ENTRYPOINT []
 WORKDIR /work/src

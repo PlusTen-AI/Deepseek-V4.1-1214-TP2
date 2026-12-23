@@ -2,6 +2,15 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.0.9 — 2026-12-23
+- tool calls: the reply's tags (`</think>`, the end of sentence and every `｜DSML｜` of a call block) count only as the model's own tokens, as DeepSeek's encoder writes them — DSML written inside an argument (a file about DSML, a quoted `</｜DSML｜ calls>`) stays the argument instead of cutting the call short or turning it into text, a `</think>` written in the thinking stays thinking, a DSML block written out in the answer stays text; streaming and not
+- tool calls cut by `max_tokens`: a reply that ends (finish `length`) inside the call block gives no calls (the block's closed invokes too) and only the text before the block, finish staying `length`, as Meta's muse-inference does — the same rule in all three new engines (was 1.0.8's: the block back as content once an invoke had begun); streaming and not
+- tool calls: a parameter written without `string=` (a slip the model makes) is taken when DeepSeek's parser refuses the block — a strict JSON value as JSON, anything else as text; every other block the parser refuses stays text as before
+- tool calls under a grammar (P808 `tool_grammar`, xgrammar 0.2.9 as vLLM): the call block in DeepSeek's own DSML spelling with each tag the DSML token — `tool_choice` required / named from the forced opening on (the tool's schema: its parameters in order, the required ones present, typed values JSON under their schema), `auto` from the block's first DSML token the model writes after its thinking to the end (a declared tool, `string="true|false"` with a JSON value where false; the schema too when the tool says `strict: true`); drafts stay on
+- common: `chat.call_trigger` — tool_choice auto may arm at a model's own trigger token, outside the thinking (DeepSeek-V4.1); absent in every other engine, which is unchanged
+- memory: the engine now gives back its step graphs beyond the warm-up set (captured again at their next use: the same kernels, the same bits), torch's cached blocks and the heap's free pages when the server's memory reads below `server.memory_floor_gib` (iface `mem_reclaim`; before, requests only waited); `server.memory_idle_reclaim_s` stays 0; outputs unchanged
+- image `dsv41-plus:7cf8afc4` (xgrammar added; a new tag — the engine is compiled again at the first start)
+
 ## 1.0.8 — 2026-12-20
 - Engram reads: a read the kernel did not take at once (a partial submission, EAGAIN / EBUSY) is handed again instead of staying stuck in the queue, and a read that never completes stops the rank after 30 s with one `[engram] fatal` line instead of an endless wait (io_uring and Linux AIO); outputs unchanged
 - tool calls: a reply cut by `max_tokens` right at the start of a tool-call block no longer shows the bare `<｜DSML｜ calls>` opening as content (streaming and not); a cut inside a call stays text as before

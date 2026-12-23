@@ -49,7 +49,8 @@ Scenes:
            mask a verify row: constrained rounds verify drafts), no copy round while constrained, a request beside it
            keeps the tokens it has alone; no mask left pending;
            tool_choice auto: a call the model opens itself — the round stops at the opening, the call's rest is the
-           grammar's, then free text and draft rounds again
+           grammar's, then free text and draft rounds again; a call_trigger arm (outside_thinking) drawn inside the
+           thinking arms nothing, after </think> it does
   drain    drain(): a running and a waiting request are cut at the deadline, run() returns
   world3   world 3 through link.hello / Mirror / replay over socketpairs: every worker's engine calls = rank 0's
            mirrored ones, the reads rank 0 makes alone are peeks only; mem_free has 3 values
@@ -727,13 +728,23 @@ def scene_grammar():
         check(d.out[:len(want)] == want and len(d.out) == 60,
               f"block {block}: auto → {d.out[:len(want) + 2]} (want {want})")
         check(len(arm.made) == 1 and arm.made[0].done, f"block {block}: auto: {[m.done for m in arm.made]}")
+        # tool_choice auto, a call_trigger arm (outside_thinking: DeepSeek-V4.1's DSML): the trigger drawn inside the
+        # thinking arms nothing (the reply goes on as the model writes it), after </think> it opens the call's grammar
+        b2, x2, pre2 = chat(300, 49), text(6, 50), text(4, 51)
+        A2 = b2 + pre + [CALL[0]] + x2 + [THINK_END] + pre2 + [CALL[0]] + junk + [CALL_END] + text(20, 52) + b2[-4:]
+        arm2 = FakeArm(CALL[0], core, CALL_END, outside_thinking=True)
+        e = R.ask(A2, 60, thinking=True, gm_arm=arm2).wait()
+        want2 = pre + [CALL[0]] + x2 + [THINK_END] + pre2 + [CALL[0]] + core + [CALL_END]
+        check(e.out[:len(want2)] == want2 and len(arm2.made) == 1 and arm2.made[0].done,
+              f"block {block}: auto outside the thinking → {e.out[:len(want2) + 2]} (want {want2}) · "
+              f"{[m.done for m in arm2.made]}")
         if block:  # after the call: rounds verify drafts again
             log = R.eng.log[n0:]
             k = max(i for i, (n, _) in enumerate(log) if n == "spec_mask")
             check(any(n == "spec_round" and a[2][0] > 1 for n, a in log[k + 1:]),
                   f"block {block}: auto: no draft round after the call")
         # every constrained token drawn under its mask: a's body, c's body and EOS, d's call after the opening
-        n = len(body) + len(body2) + 1 + len(core) + 1
+        n = len(body) + len(body2) + 1 + 2 * (len(core) + 1)
         check(sum(R.eng.gm_drawn.values()) == n, f"block {block}: {R.eng.gm_drawn} masked draws for {n} tokens")
         draws = ("spec_begin", "spec_round", "run") if block else ("run",)
         pend, wide = {}, 0  # slot → the spec_mask call's index; each must be used by the next draw of that slot
@@ -757,8 +768,9 @@ def scene_grammar():
 class FakeArm:
     """a stand-in for grammar.Arm (P808 tool_choice auto): new() → a FakeGM that took the opening, the call core, end"""
 
-    def __init__(self, trig, core, end):
+    def __init__(self, trig, core, end, outside_thinking=False):
         self.trig, self.core, self.end, self.made = trig, list(core), end, []
+        self.outside_thinking = outside_thinking  # (grammar.Arm's: a chat.call_trigger arm)
 
     def new(self):
         self.made.append(FakeGM([self.trig] + self.core, self.end, [self.trig]))

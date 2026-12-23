@@ -1409,8 +1409,11 @@ class Scheduler:
                 r.gm = None
             elif r.gm.done:
                 r.gm = None
-        elif r.gm_arm is not None and r.force is None and r.gm_arm.trig in out:
+        elif r.gm_arm is not None and r.force is None and r.gm_arm.trig in out and \
+                not (getattr(r.gm_arm, "outside_thinking", False) and r.thinking):
             # P808 auto: the model opened a call (the round's last token, _cap) → its rest under the call's grammar
+            # (a chat.call_trigger arm: not while the reply still thinks — the trigger is the round's last token, so
+            # r.thinking is the state it was drawn in)
             m = r.gm_arm.new()
             rest = out[out.index(r.gm_arm.trig) + 1:]
             if not m.accept(rest):

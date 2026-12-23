@@ -1,0 +1,280 @@
+#!/usr/bin/env python3
+"""chat_check.py — DeepSeek-V4.1's reply parser and P808 call grammar without a GPU (tokenizers; xgrammar for part B):
+  python3 engine/tests/chat_check.py --model <dir>     (<dir>: the checkpoint's tokenizer.json and config.json)
+Replies are written as ids the way the model draws them: a tag's ｜DSML｜, </think> and the end of sentence as their
+token ids, every other letter BPE (also a ｜DSML｜ or </think> written inside a value or the thinking).
+  A. parser (chat_model.Parser, fed all at once and one id at a time — the same events): a normal call, several calls,
+     JSON values and a nested JSON object, the V4 block name, text after the block; a DSML example inside a value (a
+     whole block, a lone </｜DSML｜ calls>, a lone </｜DSML｜ parameter>) stays the value; string= left out (JSON → JSON,
+     else text; a duplicate parameter still refused); what the official parser refuses stays text (unspaced tags, V3.2
+     function_calls, a non-JSON string="false" value as written); a BPE </think> in the thinking stays thinking; a BPE
+     DSML block in the answer is content; tool_choice none drops a block; replies cut by max_tokens (no calls,
+     the text before the block).
+  B. grammar (chat_model.Chat.call_grammar / grammar_vocab through the common server/grammar.py, xgrammar): the
+     encoder's own rendering of calls is accepted token by token (required, named, auto, strict schema); refused: string=
+     left out, an unspaced tag, a BPE-written tag ｜DSML｜, a non-JSON string="false" value, an undeclared tool, a
+     missing required parameter (schema), a value against its $defs schema; a BPE ｜DSML｜ inside a string value is
+     taken; auto through grammar.Arm (call_trigger): opens at the DSML token, ends at the end token."""
+import argparse
+import json
+import os
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(os.path.dirname(HERE))  # the model folder (or an export)
+SERVER = os.path.join(ROOT, "server")
+COMMON = os.path.join(os.path.dirname(os.path.dirname(ROOT)), "common", "server")  # (tree layout; absent in an export)
+sys.path[:0] = [SERVER] + ([COMMON] if os.path.isdir(COMMON) else [])
+import proto  # noqa: E402  (the model's proto/ first; the tree's common proto/ joined to it)
+
+if os.path.isdir(os.path.join(COMMON, "proto")):
+    proto.__path__.append(os.path.join(COMMON, "proto"))
+import chat_model as M  # noqa: E402
+
+FAILS = []
+D, E, T = "\x00D", "\x00E", "\x00T"  # in a written reply: a tag's ｜DSML｜, the end of sentence, </think> as ids
+
+
+def check(cond, msg):
+    print(("ok    " if cond else "FAIL  ") + msg)
+    if not cond:
+        FAILS.append(msg)
+
+
+def ids_of(chat, s):
+    """a written reply → ids: D / E / T the token ids, the rest BPE (never an added token)"""
+    tok = {D: chat.dsml, E: chat.ids[M.EOS], T: chat.think_end}
+    out, cur = [], 0
+    while cur < len(s):
+        k = s.find("\x00", cur)
+        if k < 0:
+            k = len(s)
+        if k > cur:
+            out += chat.seg.encode_text(s[cur:k])
+        if k < len(s):
+            out.append(tok[s[k:k + 2]])
+            k += 2
+        cur = k
+    return out
+
+
+def par(n, v, flag="true", tag=" parameter"):
+    a = f' string="{flag}"' if flag is not None else ""
+    return f'<{D}{tag} name="{n}"{a}>{v}</{D}{tag}>\n'
+
+
+def inv(n, params):
+    return f'<{D} invoke name="{n}">\n{params}</{D} invoke>\n'
+
+
+def blk(inner, name=" calls"):
+    return f"\n\n<{D}{name}>\n{inner}</{D}{name}>"
+
+
+def run(chat, s, thinking=False, tools=True, suppress=False, final=True):
+    """→ (reasoning, content, [(name, arguments)]) — fed whole and id by id; a difference between the two fails"""
+    ids = ids_of(chat, s)
+    got = []
+    for parts in ([ids], [[t] for t in ids]):
+        p = M.Parser(chat, thinking, [{"type": "function", "function": {"name": "t"}}] if tools else None,
+                     suppress=suppress)
+        ev = []
+        for x in parts[:-1]:
+            ev += p.feed(x)
+        ev += p.feed(parts[-1], final=final)
+        got.append(("".join(v for k, v in ev if k == "reasoning"), "".join(v for k, v in ev if k == "content"),
+                    [(v["function"]["name"], v["function"]["arguments"]) for k, v in ev if k == "tool"]))
+    if got[0] != got[1]:
+        check(False, f"whole vs id by id differ: {got[0]!r} / {got[1]!r}")
+    return got[0]
+
+
+def part_a(chat):
+    L = M.DSML  # a ｜DSML｜ written as letters (BPE)
+    cases = [
+        ("normal call", blk(inv("terminal", par("command", "ls -la") + par("timeout", "30", "false"))) + E,
+         "", [("terminal", '{"command": "ls -la", "timeout": 30}')]),
+        ("two calls, nested JSON", blk(inv("a", par("q", "x")) + inv("b", par("o", '{"k": [1, {"z": null}]}', "false")))
+         + E, "", [("a", '{"q": "x"}'), ("b", '{"o": {"k": [1, {"z": null}]}}')]),
+        ("V4 tool_calls name", blk(inv("t", par("q", "a")), name=" tool_calls") + E, "", [("t", '{"q": "a"}')]),
+        ("text after the block dropped", "Sure." + blk(inv("t", par("q", "a"))) + "\ntrailing" + E,
+         "Sure.", [("t", '{"q": "a"}')]),
+        ("multi-line value with quotes and tags", blk(inv("t", par("q", 'l1\n"q"\n<b>t</b>'))) + E, "",
+         [("t", json.dumps({"q": 'l1\n"q"\n<b>t</b>'}))]),
+        # a DSML example inside a value (the tags written as letters): the value, the call whole
+        ("value: a whole DSML block", blk(inv("write_file", par("path", "x.md") + par(
+            "content", f'\n\n<{L} calls>\n<{L} invoke name="t">\n<{L} parameter name="q" string="true">z'
+                       f'</{L} parameter>\n</{L} invoke>\n</{L} calls>'))) + E, "",
+         [("write_file", json.dumps({"path": "x.md", "content": f'\n\n<{L} calls>\n<{L} invoke name="t">\n<{L} '
+                                     f'parameter name="q" string="true">z</{L} parameter>\n</{L} invoke>\n</{L} calls>'},
+                                    ensure_ascii=False))]),
+        ("value: a lone </DSML calls>", blk(inv("w", par("c", f"a block ends with </{L} calls> ok"))) + E, "",
+         [("w", json.dumps({"c": f"a block ends with </{L} calls> ok"}, ensure_ascii=False))]),
+        ("value: a lone </DSML parameter>", blk(inv("w", par("c", f"use </{L} parameter> to close"))) + E, "",
+         [("w", json.dumps({"c": f"use </{L} parameter> to close"}, ensure_ascii=False))]),
+        # string= left out (#176): JSON → JSON, else text; the rest as the official parser
+        ("string= left out", blk(inv("s", par("q", "a")) + inv("s", par("q", "b", None) + par("n", "8", None) +
+                                                               par("o", '{"a": [1]}', None) + par("x", "NaN", None)))
+         + E, "", [("s", '{"q": "a"}'), ("s", '{"q": "b", "n": 8, "o": {"a": [1]}, "x": "NaN"}')]),
+        ("string= left out, 1e400 is text", blk(inv("s", par("n", "1e400", None))) + E, "", [("s", '{"n": "1e400"}')]),
+        ("string= left out + duplicate: text", blk(inv("s", par("q", "a", None) + par("q", "b"))) + E,
+         blk(inv("s", par("q", "a", None) + par("q", "b"))), []),
+        ("duplicate parameter: text", blk(inv("s", par("q", "a") + par("q", "b"))) + E,
+         blk(inv("s", par("q", "a") + par("q", "b"))), []),
+        ("colon header (#176 variant): text", blk(inv("t", f'<{D} parameter name="q": {{"a":1}}</{D} parameter>\n'))
+         + E, blk(inv("t", f'<{D} parameter name="q": {{"a":1}}</{D} parameter>\n')), []),
+        ("cut at max_tokens: in the invoke's name (dropped)", "Sure." + f'\n\n<{D} calls>\n<{D} invoke name="ter',
+         "Sure.", []),
+        ("cut at max_tokens: after a closed invoke (both dropped)", "Sure." + f'\n\n<{D} calls>\n' + inv("t", par(
+            "q", "a")) + f'\n<{D} invoke name="t">\n<{D} parameter name="q" string="true">b', "Sure.", []),
+        ("cut at max_tokens: before the block's end (dropped)", "Sure." + blk(inv("t", par("q", "a")))[:-len(f"</{D} calls>")], "Sure.", []),
+        ("unspaced parameter: text", blk(inv("t", par("q", "ls", tag="parameter"))) + E,
+         blk(inv("t", par("q", "ls", tag="parameter"))), []),
+        ("V3.2 function_calls: text", f'\n\n<{D}function_calls>\n<{D}invoke name="w">\n</{D}invoke>\n'
+         f'</{D}function_calls>' + E, f'\n\n<{D}function_calls>\n<{D}invoke name="w">\n</{D}invoke>\n'
+                                      f'</{D}function_calls>', []),
+        ("string=false not JSON: as written", blk(inv("t", par("n", "eight", "false"))) + E, "", [("t", '{"n": eight}')]),
+        ("answer: a DSML block in letters is content", "Format is:" + blk(inv("t", par("q", "a"))).replace(D, L)
+         + " ok" + E, "Format is:" + blk(inv("t", par("q", "a"))).replace(D, L) + " ok", []),
+        ("cut at max_tokens: opening only", "Sure." + f"\n\n<{D} calls>\n", "Sure.", []),
+        ("cut at max_tokens: inside a value (dropped)", "Sure." + f'\n\n<{D} calls>\n<{D} invoke name="t">\n<{D} '
+         f'parameter name="q" string="true">abc', "Sure.", []),
+    ]
+    for name, s, content, calls in cases:
+        fin = "length" if name.startswith("cut") else True
+        r, c, k = run(chat, s, final=fin)
+        want_c = content.replace(D, M.DSML).replace(E, M.EOS)
+        check((c, k) == (want_c, calls), f"A {name}: {(c[:70], k)!r}" + ("" if (c, k) == (want_c, calls) else
+                                                                          f" — want {(want_c[:70], calls)!r}"))
+    r, c, k = run(chat, f"the tag </think> closes it, then{T}Answer." + E, thinking=True)
+    check((r, c) == ("the tag </think> closes it, then", "Answer."), f"A BPE </think> in the thinking: {(r, c)!r}")
+    r, c, k = run(chat, f"plan{T}" + blk(inv("t", par("q", "a"))) + E, thinking=True)
+    check((r, c, k) == ("plan", "", [("t", '{"q": "a"}')]), f"A thinking then a call: {(r, c, k)!r}")
+    r, c, k = run(chat, "plan" + blk(inv("t", par("q", "a"))) + E, thinking=True)
+    check(k == [] and c == "" and r == "plan" + blk(inv("t", par("q", "a"))).replace(D, M.DSML),
+          f"A a block inside the thinking (no </think>): reasoning text, no call {(r[-30:], c, k)!r}")
+    r, c, k = run(chat, blk(inv("t", par("q", "a"))) + E, suppress=True)
+    check((c, k) == ("", []), f"A tool_choice none: {(c, k)!r}")
+    r, c, k = run(chat, blk(inv("t", par("q", "a"))) + E, tools=False)
+    check(k == [] and c == blk(inv("t", par("q", "a"))).replace(D, M.DSML), f"A no tools offered: text {c[:40]!r}")
+
+
+def part_b(chat):
+    import grammar
+    if grammar.xgr is None:
+        check(False, f"B: xgrammar is not importable ({grammar.WHY})")
+        return
+    vocab = 129280
+    g = grammar.Guide(chat, vocab)
+    W = {"type": "function", "function": {"name": "get_weather", "parameters": {
+        "type": "object", "properties": {"city": {"type": "string"}, "days": {"type": "integer"},
+                                         "unit": {"type": "string", "enum": ["c", "f"]}}, "required": ["city"]}}}
+    F = {"type": "function", "function": {"name": "write_file", "parameters": {
+        "type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
+        "required": ["path", "content"]}}}
+    R = {"type": "function", "function": {"name": "plan", "strict": True, "parameters": {
+        "type": "object", "$defs": {"step": {"type": "object", "properties": {"n": {"type": "integer"}},
+                                             "required": ["n"], "additionalProperties": False}},
+        "properties": {"steps": {"type": "array", "items": {"$ref": "#/$defs/step"}}, "note": {}},
+        "required": ["steps"]}}}
+    N = {"type": "function", "function": {"name": "now"}}
+    tools = [W, F, R, N]
+
+    def encoder_ids(calls):
+        """the encoder's own rendering of an assistant turn with these calls (after </think>): its call block's ids"""
+        msgs = [{"role": "system", "content": "", "tools": tools}, {"role": "user", "content": "go"},
+                {"role": "assistant", "content": "", "reasoning_content": "r", "tool_calls": [
+                    {"type": "function", "function": {"name": n, "arguments": json.dumps(a)}} for n, a in calls]}]
+        p = M.enc.encode_messages(msgs, thinking_mode="thinking", drop_thinking=False)
+        ids = chat.seg.encode_prompt(p)
+        k = len(ids) - 1 - ids[::-1].index(chat.think_end)
+        return ids[k + 1:]  # "\n\n<" D " calls>" … "</" D " calls>" + the end of sentence
+
+    def takes(m, ids):
+        for i, t in enumerate(ids):
+            w = m.mask()[4 * (t >> 5):4 * (t >> 5) + 4]
+            if not (int.from_bytes(w, "little") >> (t & 31)) & 1 or not m.m.accept_token(int(t)):
+                return i
+        return -1
+
+    def required(ids, named=None, one=False):
+        force = chat.force_ids(named)
+        if ids[:len(force)] != force:
+            return "force"
+        m = g.matcher(tools, named, one, force)
+        return takes(m, ids[len(force):])
+
+    def auto(ids):
+        a = g.arm(tools)
+        k = ids.index(a.trig)
+        m = a.new()
+        r = takes(m, ids[k + 1:])
+        return r if r >= 0 else ("done" if m.m.is_terminated() else "open")
+
+    good = [("get_weather", {"city": "Seoul", "days": 3}), ("write_file", {"path": "a.md", "content": "x"}),
+            ("now", {}), ("plan", {"steps": [{"n": 1}, {"n": 2}], "note": "free"}),
+            ("get_weather", {"city": "Busan", "unit": "f"})]
+    ids = encoder_ids(good)
+    check(chat.ids[M.EOS] == ids[-1], "B the encoder's block ends with the end token")
+    check(required(ids) == -1, "B required: the encoder's five calls taken token by token")
+    check(required(encoder_ids(good[:1]), one=True) == -1, "B required, one: one call")
+    check(required(encoder_ids(good), one=True) >= 0, "B required, one: a second call refused")
+    check(required(encoder_ids([good[1]]), named="write_file") == -1, "B named write_file")
+    check(required(encoder_ids([good[0]]), named="write_file") != -1, "B named write_file: another tool refused")
+    check(auto(ids) == "done", "B auto (Arm at DSML): taken, ended at the end token")
+    lit = M.DSML
+    v = f'\n\n<{lit} calls>\n<{lit} invoke name="t">\n</{lit} invoke>\n</{lit} calls>'
+    check(required(encoder_ids([("write_file", {"path": "d.md", "content": v})])) == -1,
+          "B a written ｜DSML｜ block inside a string value taken")
+    # refused (written replies): each must stop before its end
+    bad = [
+        ("string= left out", blk(inv("get_weather", par("city", "Seoul", None)))),
+        ("unspaced parameter", blk(inv("get_weather", par("city", "Seoul", tag="parameter")))),
+        ("a tag's ｜DSML｜ in letters", blk(inv("get_weather", par("city", "Seoul").replace(D, lit, 1)))),
+        ("string=false not JSON", blk(inv("get_weather", par("city", "Seoul") + par("days", "three", "false")))),
+        ("an undeclared tool", blk(inv("rm_rf", par("p", "/")))),
+        ("a required parameter missing", blk(inv("get_weather", par("days", "3", "false")))),
+        ("an enum value outside", blk(inv("get_weather", par("city", "S") + par("unit", "k")))),
+        ("$defs: a step without n", blk(inv("plan", par("steps", '[{"m": 1}]', "false")))),
+        ("schema order", blk(inv("get_weather", par("days", "3", "false") + par("city", "S")))),
+    ]
+    for name, s in bad:
+        r = required(ids_of(chat, s + E))
+        check(r != -1 and r != "force", f"B refused: {name} (at token {r})")
+    # auto, a tool without strict: parameters free (names and JSON) but the form held
+    free = blk(inv("get_weather", par("anything", "x") + par("n", '{"a": 1}', "false"))) + E
+    check(auto(ids_of(chat, free)) == "done", "B auto, not strict: free parameters taken")
+    check(auto(ids_of(chat, blk(inv("get_weather", par("n", "x", "false"))) + E)) != "done",
+          "B auto: string=false not JSON refused")
+    check(auto(ids_of(chat, blk(inv("plan", par("steps", '[{"m": 1}]', "false"))) + E)) != "done",
+          "B auto, strict: its schema binds")
+    check(auto(ids_of(chat, blk(inv("rm_rf", "")) + E)) != "done", "B auto: an undeclared tool refused")
+    # inside a string value: no control token (the end, </think>, a ｜DSML｜ token) until "</" — then the DSML token
+    m = g.arm(tools).new()
+    head = ids_of(chat, f'{D} calls>\n<{D} invoke name="write_file">\n<{D} parameter name="path" string="true">ab')[1:]
+    ok = all(m.m.accept_token(t) for t in head)
+
+    def allowed(t):
+        w = m.mask()[4 * (t >> 5):4 * (t >> 5) + 4]
+        return bool((int.from_bytes(w, "little") >> (t & 31)) & 1)
+    inside = [allowed(t) for t in (chat.ids[M.EOS], chat.think_end, chat.dsml)]
+    ok = ok and all(m.m.accept_token(t) for t in chat.seg.encode_text("</"))
+    check(ok and inside == [False] * 3 and allowed(chat.dsml),
+          f"B in a string value: end / </think> / DSML refused {inside}, DSML after '</'")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--model", required=True)
+    ap.add_argument("--no-grammar", action="store_true", help="part A only")
+    a = ap.parse_args()
+    chat = M.Chat(a.model)
+    part_a(chat)
+    if not a.no_grammar:
+        part_b(chat)
+    print(f"[chat_check] {'FAIL ' + str(len(FAILS)) if FAILS else 'all passed'}")
+    return 1 if FAILS else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

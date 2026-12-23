@@ -46,6 +46,12 @@ This product includes code ported from or written after:
   HeNryous/deepseek-v41-1017-dgx-spark (@ d413916d, Apache-2.0) and vLLM pull request #62517 — the reply parser's
     acceptance of the `<｜DSML｜ tool_calls>` block name besides `calls` (server/chat_model.py; the behaviour, no
     code).
+  DeepSeek-V4.1-Flash-1214 for 4x DGX Sparks (dsgx10, MIT, Andy Shu) frontend/src/encoding.rs — the reply parser's
+    reading of a tool parameter written without string= (strict finite JSON as JSON, else text) and of control tokens
+    only by their token ids (server/chat_model.py; the behaviour, no code).
+
+The image installs xgrammar 0.2.9 (https://github.com/mlc-ai/xgrammar, Apache-2.0) for the tool-call grammar (P808,
+server/grammar.py); it is not part of this repository.
 
 The model's math (docs/model.md) and the reference forward (tools/ref/dsv41_ref.py, which imports the checkpoint's own
 inference/model.py, kernel.py and engram.py, MIT, DeepSeek) are written from deepseek-ai/DeepSeek-V4.1-Flash-1214 @

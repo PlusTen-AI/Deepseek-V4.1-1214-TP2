@@ -9,6 +9,11 @@ each request a Matcher that has already taken the forced call opening. The sched
 next-token bitmask with each draw of that sequence (engine spec_mask: ⌈vocab / 32⌉ int32 words a row, bit id & 31 of
 word id >> 5; a draft round: one a verify row along the drafts, Matcher.rows) and feeds it each drawn token; the
 matcher's end (an end token taken) ends the constraint.
+tool_choice auto arms at chat.call (one token) and ends at chat.call_end; *opt* chat.call_trigger = (trigger id, end id)
+instead (default: absent — every engine without it unchanged): for a model whose call opening is several tokens
+(DeepSeek-V4.1: "\\n\\n<" ｜DSML｜ " calls>" — the trigger its first control token); such a trigger counts only
+outside the thinking (Arm.outside_thinking: the scheduler does not arm while the reply thinks — a control token the model
+writes there is not a call).
 xgrammar is optional: an image without it (every engine but the ones whose Dockerfile installs it) has the feature off
 (make → None and why)."""
 import json
@@ -76,17 +81,23 @@ class Guide:
                                                              ensure_ascii=False))
         except Exception as e:  # noqa: BLE001
             raise ValueError(f"the tool call's grammar cannot be built from the tools' parameters: {e}") from e
-        a = Arm(cg, self.vocab, int(self.chat.call), int(self.chat.call_end))
+        trig = getattr(self.chat, "call_trigger", None)  # *opt*: (trigger, end) — a call opening of several tokens
+        if trig is not None:
+            a = Arm(cg, self.vocab, int(trig[0]), int(trig[1]), outside_thinking=True)
+        else:
+            a = Arm(cg, self.vocab, int(self.chat.call), int(self.chat.call_end))
         a.new()  # the opening fits (else the model's hook is wrong: refused here, not mid-reply)
         return a
 
 
 class Arm:
     """tool_choice auto: the compiled call grammar; trig = the call's opening token (the scheduler cuts a round there),
-    new() → a Matcher that has taken it and ends at the call's end token."""
+    new() → a Matcher that has taken it and ends at the call's end token. outside_thinking (chat.call_trigger): trig
+    arms only when drawn outside the thinking."""
 
-    def __init__(self, cg, vocab, trig, end):
+    def __init__(self, cg, vocab, trig, end, outside_thinking=False):
         self.cg, self.vocab, self.trig, self.end = cg, vocab, trig, end
+        self.outside_thinking = outside_thinking
 
     def new(self):
         m = Matcher(self.cg, self.vocab, self.end)
