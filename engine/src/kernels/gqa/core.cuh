@@ -1,8 +1,8 @@
-// core.cuh — the GQA attention core of the block library (kernels/gqa): paged / ring KV rows (bf16, FP8 e4m3 or the
-// Hadamard INT4 of dev.cuh), head dim 128, the online softmax over absolute 64-key units — Ergo's and Inkling-2-Small's
-// attn_core (models/*/kernels/attn/attn.cu) are this kernel with their policies (12-14 C1: the two engines held it as
-// line-identical copies). Both engines' bits, unchanged: the skeleton is the code both had, the shape constants come from
-// the policy and each difference is the policy's (a template flag or a hook).
+// core.cuh — the GQA attention core of the block library (kernels/gqa): paged / ring KV rows (bf16, FP8 e4m3, the
+// Hadamard INT4 or the NVFP4 of dev.cuh), head dim 128, the online softmax over absolute 64-key units — Ergo's and
+// Inkling-2-Small's attn_core (models/*/kernels/attn/attn.cu) are this kernel with their policies (12-14 C1: the two
+// engines held it as line-identical copies). Both engines' bits, unchanged: the skeleton is the code both had, the shape
+// constants come from the policy and each difference is the policy's (a template flag or a hook).
 //
 // Rows of a CTA = (token, head) pairs of one sequence and one KV head, token-major (G a token), NW warps × 16 rows; TN
 // keys a tile (64 prefill-kind, 32 decode-kind), tiles at absolute key positions in ascending order:
@@ -26,10 +26,11 @@
 //   kTile, kMaxCh                keys a decode chunk unit (64), decode-kind chunks a sequence at most (≤ 64)
 //   kWindow, kRing               local layers: keys t − (kWindow − 1) … t, ring rows a slot (position p → row p mod kRing)
 //   kLocalBf16                   true: a layer is local iff its rows are bf16 (a template fact); false: Args::local
+//   kNv4KHalves                  NVFP4 rows only (kFmtNvfp4): the K rows' block map (dev.cuh nv4_sword)
 //   kRel, kDRel, kRelExtent      the relative bias (Inkling): r · P[:, d] for distances d < kRelExtent (local: any)
 //   kDecPf                       decode-kind: the tiles kDecPf ahead of the cp.async ring requested into L2 (0: none)
 //   int stages(int KF, bool PF)  cp.async stages of a tile
-//   int row_bytes<KF>(A)         bytes of a KV row (K [KvH] ‖ V [KvH], or the INT4 record)
+//   int row_bytes<KF>(A)         bytes of a KV row (K [KvH] ‖ V [KvH], or the INT4 / NVFP4 record)
 //   pf_out(A, O, m, l, hr, srow, qh, t4)              prefill-kind: row hr of the warp's (qh, srow) — its final y
 //   FoldIn, fold_prefetch(A, r, qh, lane), fold_load(A, r, qh, lane, in), fold_out(A, r, qh, lane, o[4], M, L, in)
 //                                the fold's epilogue: L2 prefetches before the wait (PRE), its loads, its y
@@ -54,7 +55,7 @@
 namespace PLUS_NS {
 namespace gqa {
 
-enum : int { kFmtBf16 = 0, kFmtFp8 = 1, kFmtInt4 = 2 };  // KV row formats (template KF)
+enum : int { kFmtBf16 = 0, kFmtFp8 = 1, kFmtInt4 = 2, kFmtNvfp4 = 3 };  // KV row formats (template KF)
 
 template <class Rows>
 __device__ __forceinline__ int seq_of(const Rows& R, int r) {
@@ -83,12 +84,14 @@ inline int num_sms() {
 }
 
 // shared memory: the raw stages of a tile — bf16: K ‖ V rows (16 swizzled 16-B chunks a key, read in place); FP8:
-// K [TN][128] ‖ V [TN][128] e4m3; INT4: K codes [TN][64] ‖ V codes [TN][64] ‖ the scales [TN][16] — FP8 / INT4 converted
-// to the bf16 rows (kConv) after the tile's barrier; kRel: a warp's bias rows (its 16 rows × the TN + 8 distances)
+// K [TN][128] ‖ V [TN][128] e4m3; INT4 / NVFP4: K codes [TN][64] ‖ V codes [TN][64] ‖ the scales [TN][16] — FP8 / INT4 /
+// NVFP4 converted to the bf16 rows (kConv) after the tile's barrier; kRel: a warp's bias rows (its 16 rows × the TN + 8
+// distances)
 template <class Pol, int KF, bool PF, int TN>
 struct CoreSmem {
   static constexpr int kStages = Pol::stages(KF, PF);
-  static constexpr int kStage = KF == kFmtInt4 ? TN * 144 : KF == kFmtFp8 ? 2 * TN * 128 : 2 * TN * 256;
+  static constexpr int kStage =
+      KF == kFmtInt4 || KF == kFmtNvfp4 ? TN * 144 : KF == kFmtFp8 ? 2 * TN * 128 : 2 * TN * 256;
   static constexpr int kConv = KF != kFmtBf16 ? 2 * TN * 256 : 0;  // bf16 K ‖ V (swizzled)
   static constexpr int GW = TN + 8;                                 // bias row: the warp's distances
   static constexpr int kWarp = Pol::kRel ? 16 * GW * 2 : 0;
@@ -102,7 +105,8 @@ template <class Pol, int NW, int TN, int KF, bool PF, bool PDL, bool REL>
 __global__ void __launch_bounds__(NW * 32, core_per_sm(NW, PF)) core_k(typename Pol::Args A) {
   static_assert(!REL || Pol::kRel, "REL loads the relative bias' words");
   static_assert(!Pol::kRel || Pol::kDRel == 16, "the bias MMA is one k16 step");
-  constexpr bool FP8 = KF == kFmtFp8, I4 = KF == kFmtInt4;
+  constexpr bool FP8 = KF == kFmtFp8, I4 = KF == kFmtInt4, NV4 = KF == kFmtNvfp4;
+  constexpr bool REC = I4 || NV4;  // the 144·KvH-byte record (codes ‖ scales)
   constexpr int kG = Pol::kG, kKvH = Pol::kKvH, kHd = 128, kQH = kG * kKvH;
   using SM = CoreSmem<Pol, KF, PF, TN>;
   constexpr int GW = SM::GW, NT = TN / 8, KT = TN / 16, TPU = Pol::kTile / TN;
@@ -179,7 +183,7 @@ __global__ void __launch_bounds__(NW * 32, core_per_sm(NW, PF)) core_k(typename 
 
     // ---- tile loads (cp.async; keys outside [lo, hi] zero-filled) ----
     auto load = [&](int tile, int st) {
-      constexpr int PPK = I4 ? 9 : FP8 ? 16 : 32;  // 16-byte pieces of a key (K then V; INT4: 4 K, 4 V, the scales)
+      constexpr int PPK = REC ? 9 : FP8 ? 16 : 32;  // 16-byte pieces of a key (K then V; INT4 / NVFP4: 4 K, 4 V, the scales)
       const int j0 = tile * TN;
       uint8_t* base = stg + st * SM::kStage;
       // P2902: the tile's keys lie on page j0 / page_rows and maybe the next one (when TN ≤ page_rows; ratio 1)
@@ -195,7 +199,7 @@ __global__ void __launch_bounds__(NW * 32, core_per_sm(NW, PF)) core_k(typename 
         if (off0 + TN > prw && g0 + 1 < P.pages) pg1 = P.table[slot * P.pages + g0 + 1];
       }
       for (int p = tid; p < TN * PPK; p += NW * 32) {
-        const int key = p / PPK, q = p % PPK, isv = I4 ? q >= 4 : q >= PPK / 2, c16 = I4 ? q & 3 : q % (PPK / 2);
+        const int key = p / PPK, q = p % PPK, isv = REC ? q >= 4 : q >= PPK / 2, c16 = REC ? q & 3 : q % (PPK / 2);
         const int j = j0 + key;
         const bool ok = j >= lo && j <= hi;
         const uint8_t* src = reinterpret_cast<const uint8_t*>(A.q);
@@ -207,13 +211,13 @@ __global__ void __launch_bounds__(NW * 32, core_per_sm(NW, PF)) core_k(typename 
             rp = e < prw ? pg0 + (long)e * RB : pg1 + (long)(e - prw) * RB;
           } else if (!local) rp = A.kv.pages.at(slot, j);
           else rp = A.kv.ring + slot * A.kv.ring_stride + (long long)(j % Pol::kRing) * RB;
-          if constexpr (I4)
+          if constexpr (REC)
             src = q == 8 ? rp + 2 * kKvH * kI4Codes + g * 16 : rp + ((isv ? kKvH : 0) + g) * kI4Codes + c16 * 16;
           else
             src = rp + ((isv ? kKvH : 0) + g) * kHd * esz + c16 * 16;
         }
         uint8_t* dst;
-        if constexpr (I4)
+        if constexpr (REC)
           dst = q == 8 ? base + 2 * TN * 64 + key * 16 : base + isv * (TN * 64) + key * 64 + c16 * 16;
         else
           dst = FP8 ? base + isv * (TN * 128) + key * 128 + c16 * 16
@@ -230,7 +234,7 @@ __global__ void __launch_bounds__(NW * 32, core_per_sm(NW, PF)) core_k(typename 
       const uint8_t* rp;
       if (!local) rp = A.kv.pages.at(slot, j);
       else rp = A.kv.ring + slot * A.kv.ring_stride + (long long)(j % Pol::kRing) * RB;
-      if constexpr (I4)  // the head's codes (64 B); its scales ride on the same row's last line
+      if constexpr (REC)  // the head's codes (64 B); its scales ride on the same row's last line
         gk::l2_prefetch(rp + ((isv ? kKvH : 0) + g) * kI4Codes, kI4Codes);
       else
         gk::l2_prefetch(rp + ((isv ? kKvH : 0) + g) * kHd * esz, kHd * esz);
@@ -319,6 +323,15 @@ __global__ void __launch_bounds__(NW * 32, core_per_sm(NW, PF)) core_k(typename 
           const uint4 cw = *reinterpret_cast<const uint4*>(src + isv * (TN * 64) + key * 64 + grp * 16);
           const float sc = __half2float(*reinterpret_cast<const __half*>(src + 2 * TN * 64 + key * 16 + isv * 8 + grp * 2));
           kv4_group(cw, sc, kvb + isv * (TN * 256) + key * 256, grp, key);
+        }
+      } else if constexpr (NV4) {  // e2m1 codes × e4m3 scales → bf16 (exact), the same swizzled rows
+        const uint8_t* src = stg + st * SM::kStage;
+        for (int q = tid; q < 2 * TN * 4; q += NW * 32) {
+          const int isv = q / (TN * 4), key = (q % (TN * 4)) >> 2, grp = q & 3;
+          const uint4 cw = *reinterpret_cast<const uint4*>(src + isv * (TN * 64) + key * 64 + grp * 16);
+          const uint32_t sw = *reinterpret_cast<const uint32_t*>(src + 2 * TN * 64 + key * 16 +
+                                                                 nv4_sword<Pol::kNv4KHalves>(isv, grp));
+          nv4_group<Pol::kNv4KHalves>(cw, sw, kvb + isv * (TN * 256) + key * 256, isv, grp, key);
         }
       }
       {

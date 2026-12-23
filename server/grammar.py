@@ -14,10 +14,17 @@ instead (default: absent — every engine without it unchanged): for a model who
 (DeepSeek-V4.1: "\\n\\n<" ｜DSML｜ " calls>" — the trigger its first control token); such a trigger counts only
 outside the thinking (Arm.outside_thinking: the scheduler does not arm while the reply thinks — a control token the model
 writes there is not a call).
+*opt* chat.tool_std (default: absent — every engine without it unchanged): True → the tools' parameters schemas the
+grammar reads go through proto/toolstd.py rule 4 first — vLLM's type aliases (int → integer, …), and a tool whose
+schema still does not compile is left unconstrained (its arguments any JSON object) with a warning; a call grammar
+that still does not compile then drops every tool's schema. The request is never refused for a tool's schema (without
+tool_std: a 400, as vLLM refuses a grammar it cannot build).
 xgrammar is optional: an image without it (every engine but the ones whose Dockerfile installs it) has the feature off
 (make → None and why)."""
 import json
 import time
+
+from proto import toolstd
 
 try:
     import xgrammar as xgr
@@ -57,15 +64,41 @@ class Guide:
                                       stop_token_ids=sorted(int(t) for t in stop))
         self.comp = xgr.GrammarCompiler(self.info, cache_enabled=True)
 
+    def _schema_compiles(self, schema):
+        try:
+            self.comp.compile_json_schema(json.dumps(schema, ensure_ascii=False))
+            return True
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _compile(self, tools, tag_of):
+        """tag_of(tools) → the structural tag, compiled; chat.tool_std: the tools through toolstd rule 4 first, and a
+        tag that still fails is built again with no tool's schema (each call's arguments any JSON object)"""
+        std = bool(getattr(self.chat, "tool_std", False))
+        if std:
+            tools = toolstd.std_tools(tools, self._schema_compiles)[0]
+        try:
+            return self.comp.compile_structural_tag(json.dumps(tag_of(tools), ensure_ascii=False))
+        except Exception as e:  # noqa: BLE001  (xgrammar's InvalidJSONError / InvalidStructuralTagError / RuntimeError)
+            err = e
+        if std:
+            loose = [dict(t, function=dict(t["function"], parameters=None)) for t in tools]
+            try:
+                cg = self.comp.compile_structural_tag(json.dumps(tag_of(loose), ensure_ascii=False))
+            except Exception:  # noqa: BLE001
+                cg = None
+            if cg is not None:
+                if toolstd.qlog:
+                    toolstd.qlog.warn("grammar", f"the call grammar does not compile with the tools' schemas ({err}) — "
+                                      "the calls are not constrained", key=("grammar", "loose-all"))
+                return cg
+        raise ValueError(f"the tool call's grammar cannot be built from the tools' parameters: {err}") from err
+
     def matcher(self, tools, named, one, force):
         """tools: the request's (normalized) tool list; named: the tool's name or None (required); one: a single call
         (named, or parallel_tool_calls false); force: the call's opening tokens the server places (taken at once).
         ValueError: the grammar does not compile (the request is refused, as vLLM refuses it)."""
-        tag = self.chat.call_grammar(tools, named, one)
-        try:
-            cg = self.comp.compile_structural_tag(json.dumps(tag, ensure_ascii=False))
-        except Exception as e:  # noqa: BLE001  (xgrammar's InvalidJSONError / InvalidStructuralTagError / RuntimeError)
-            raise ValueError(f"the tool call's grammar cannot be built from the tools' parameters: {e}") from e
+        cg = self._compile(tools, lambda tl: self.chat.call_grammar(tl, named, one))
         m = Matcher(cg, self.vocab)
         if not m.accept(force):
             raise ValueError("the forced call opening does not fit the call's grammar (server/chat_model.py)")
@@ -76,11 +109,7 @@ class Guide:
         constrained until the model opens a call itself (chat.call, drawn), then that call's rest up to its end token
         (chat.call_end) under chat.call_grammar(tools, None, True, auto=True); then free again, armed for the next call.
         Compiled here once (the request's prep); the scheduler takes a fresh Matcher at each opening (Arm.new)."""
-        try:
-            cg = self.comp.compile_structural_tag(json.dumps(self.chat.call_grammar(tools, None, True, auto=True),
-                                                             ensure_ascii=False))
-        except Exception as e:  # noqa: BLE001
-            raise ValueError(f"the tool call's grammar cannot be built from the tools' parameters: {e}") from e
+        cg = self._compile(tools, lambda tl: self.chat.call_grammar(tl, None, True, auto=True))
         trig = getattr(self.chat, "call_trigger", None)  # *opt*: (trigger, end) — a call opening of several tokens
         if trig is not None:
             a = Arm(cg, self.vocab, int(trig[0]), int(trig[1]), outside_thinking=True)

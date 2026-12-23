@@ -1,6 +1,8 @@
 // dfl2.cu — DFlash2's kernels of the common drafter library (contract: dfl2.h). From GLM-5.3-Flash's DFlash2 kernels
 // (models/glm-5.3-flash kernels/dflash: conv2, candidates, edges, walk), every size an argument, any world (the
-// candidates' merge takes W lists), the maker's bf16 rounding points. Fixed orders throughout: deterministic,
+// candidates' merge takes W lists), the maker's bf16 rounding points (or, muse, Meta muse-inference's: conv2, sel_edges,
+// cand_pack).
+// Fixed orders throughout: deterministic,
 // batch-invariant. No local arrays indexed at run time (registers only).
 #include <algorithm>
 #include <cfloat>
@@ -33,7 +35,7 @@ __device__ __forceinline__ void unpack8(uint4 u, float* f) {
 template <bool PDL>
 __global__ void __launch_bounds__(256) k_conv2(const bf16* __restrict__ x, const bf16* __restrict__ coef, int side,
                                                const bf16* __restrict__ base, int block, int H, int group,
-                                               bf16* __restrict__ y) {
+                                               bf16* __restrict__ y, bool muse) {
   if constexpr (PDL) p380::enter();
   const int m = blockIdx.x, c0 = (blockIdx.y * 256 + threadIdx.x) * 8;
   if (c0 >= H) return;
@@ -50,6 +52,18 @@ __global__ void __launch_bounds__(256) k_conv2(const bf16* __restrict__ x, const
   unpack8(pu, pv);
   uint4 u;
   __nv_bfloat162* p = reinterpret_cast<__nv_bfloat162*>(&u);
+  if (muse) {  // muse-inference: fp32 coefficients (base + delta), fp32 taps (product, then sum), one bf16 rounding
+#pragma unroll
+    for (int k = 0; k < 4; k++) {
+      const float a0 = __fadd_rn(__fmul_rn(__fadd_rn(b0[2 * k], d0), xv[2 * k]),
+                                 __fmul_rn(__fadd_rn(b1[2 * k], d1), pv[2 * k]));
+      const float a1 = __fadd_rn(__fmul_rn(__fadd_rn(b0[2 * k + 1], d0), xv[2 * k + 1]),
+                                 __fmul_rn(__fadd_rn(b1[2 * k + 1], d1), pv[2 * k + 1]));
+      p[k] = __floats2bfloat162_rn(a0, a1);
+    }
+    *reinterpret_cast<uint4*>(y + size_t(m) * H + c0) = u;
+    return;
+  }
 #pragma unroll
   for (int k = 0; k < 4; k++) {
     // (the base terms: a bf16 product, then a bf16 sum; the dynamic terms: torch.addcmul — one bf16 rounding of
@@ -77,6 +91,23 @@ __global__ void k_cand_pack(const SparseCand* __restrict__ rec, int n, Cand* __r
   Cand o;
   o.id = c.id, o.x = c.x;
   out[i] = o;
+}
+// muse: grid M, kSparseK threads (one a record entry): the entry's place among the record's kSparseK by (bf16 of the
+// logit, larger first; ties to the lower id) — the first kSelTop written with the bf16 value
+template <bool PDL>
+__global__ void __launch_bounds__(kSparseK) k_cand_pack_bf(const SparseCand* __restrict__ rec, Cand* __restrict__ out) {
+  if constexpr (PDL) p380::enter();
+  const int m = blockIdx.x, j = threadIdx.x;
+  const SparseCand* r = rec + size_t(m) * kSparseRec;
+  const float x = rbf(nn(r[j].x));
+  const int id = r[j].id;
+  int place = 0;
+  for (int i = 0; i < kSparseK; i++) place += (i != j && above(rbf(nn(r[i].x)), r[i].id, x, id)) ? 1 : 0;
+  if (place < kSelTop) {
+    Cand o;
+    o.id = id, o.x = x;
+    out[size_t(m) * kSelTop + place] = o;
+  }
 }
 // grid M, n = W · kSelTop threads: each entry's place = the entries above it (distinct ids: distinct places)
 template <bool PDL>
@@ -108,7 +139,7 @@ __global__ void k_sel_index(const int* __restrict__ ids, const int* __restrict__
 template <bool PDL>
 __global__ void __launch_bounds__(256) k_sel_edges(const bf16* __restrict__ prow, const bf16* __restrict__ srow,
                                                    const float* __restrict__ x, const bf16* __restrict__ hp, int block,
-                                                   int row0, int N, int rank, float* __restrict__ S) {
+                                                   int row0, int N, int rank, float* __restrict__ S, bool muse) {
   if constexpr (PDL) p380::enter();
   __shared__ float Wp[kSelTop][kSelRank + 1], Us[kSelTop][kSelRank + 1];
   const int bt = blockIdx.x, b = bt / N, t = bt % N, tid = threadIdx.x;
@@ -125,7 +156,8 @@ __global__ void __launch_bounds__(256) k_sel_edges(const bf16* __restrict__ prow
   const int p = tid >> 4, c = tid & 15;
   float acc = 0.f;
   for (int r = 0; r < rank; r++) acc = __fmaf_rn(Wp[p][r], Us[c][r], acc);
-  S[(size_t(bt) * kSelTop + p) * kSelTop + c] = rbf(__fadd_rn(x[row * kSelTop + c], rbf(acc)));
+  const float sc = __fadd_rn(x[row * kSelTop + c], rbf(acc));  // (muse: fp32 S; else one more bf16 rounding)
+  S[(size_t(bt) * kSelTop + p) * kSelTop + c] = muse ? sc : rbf(sc);
 }
 // the slot of token pv among block row `row`'s candidates (one warp; 0 when absent)
 __device__ __forceinline__ int slot_of(const int* __restrict__ ids, size_t row, int pv) {
@@ -192,14 +224,18 @@ __global__ void k_fill_ninf(float* q, size_t n) {
   } while (0)
 
 void conv2(const bf16* x, const bf16* coef, int side, const bf16* base, int M, int block, int H, int group, bf16* y,
-           cudaStream_t s, bool pdl) {
+           cudaStream_t s, bool pdl, bool muse) {
   if (M <= 0) return;
   if (H % 8 || group % 8 || H % group || block < 1 || x == y)
     qlog::fail("dfl2", "conv2: hidden %d, group %d, block %d%s", H, group, block, x == y ? ", in place" : "");
-  DFL_GO(k_conv2, dim3(M, (H / 8 + 255) / 256), dim3(256), 0, s, pdl, x, coef, side, base, block, H, group, y);
+  DFL_GO(k_conv2, dim3(M, (H / 8 + 255) / 256), dim3(256), 0, s, pdl, x, coef, side, base, block, H, group, y, muse);
 }
-void cand_pack(const SparseCand* rec, int M, Cand* out, cudaStream_t s, bool pdl) {
+void cand_pack(const SparseCand* rec, int M, Cand* out, cudaStream_t s, bool pdl, bool muse) {
   if (M <= 0) return;
+  if (muse) {
+    DFL_GO(k_cand_pack_bf, dim3(M), dim3(kSparseK), 0, s, pdl, rec, out);
+    return;
+  }
   const int n = M * kSelTop;
   DFL_GO(k_cand_pack, dim3((n + 127) / 128), dim3(128), 0, s, pdl, rec, n, out);
 }
@@ -215,10 +251,11 @@ void sel_index(const int* ids, const int* anchor, int B, int block, int row0, in
   DFL_GO(k_sel_index, dim3((n + 127) / 128), dim3(128), 0, s, pdl, ids, anchor, block, row0, N, n, pidx, sidx);
 }
 void sel_edges(const bf16* prow, const bf16* srow, const float* x, const bf16* hp, int B, int block, int row0, int N,
-               int rank, float* S, cudaStream_t s, bool pdl) {
+               int rank, float* S, cudaStream_t s, bool pdl, bool muse) {
   if (B <= 0 || N <= 0) return;
   if (rank < 1 || rank > kSelRank) qlog::fail("dfl2", "sel_edges: rank %d (≤ %d)", rank, kSelRank);
-  DFL_GO(k_sel_edges, dim3(B * N), dim3(kSelTop * kSelTop), 0, s, pdl, prow, srow, x, hp, block, row0, N, rank, S);
+  DFL_GO(k_sel_edges, dim3(B * N), dim3(kSelTop * kSelTop), 0, s, pdl, prow, srow, x, hp, block, row0, N, rank, S,
+         muse);
 }
 void sel_pick(const float* S, const int* ids, int B, int block, int row0, int N, int t, int nd, int* prev, int* drafts,
               float* qp, cudaStream_t s, bool pdl) {

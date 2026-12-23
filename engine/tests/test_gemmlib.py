@@ -64,7 +64,14 @@ torch (Mistral's vLLM fork @16916ca8):
       the rule's paths named (glu past 128 rows form 5; plain 33 … 64 / 97 … 128 form 4, past 128 form 1);
       ms of every path at dec M 16 / 32 / 48 / 64 / 96 / 128 / 192 / 256 (cold, gate rms 3) vs the floor (the weights
       once)
---nv4-cases: a comma list of n1 … n9 (default all)
+  n10. the muse-inference hooks (GemmLin::os_div / glu_f32, Muse Glimmer — default off, so n1 … n9 are the base's
+      bits): gemm_act_quant_nv4 with os_div == Meta muse-inference's quantizer (executorch backends/cuda nvfp4_tensor.py
+      _activation_reference: os = fl(gs / bs), +0 codes where bs = 0) on n1's planted rows, the zero-scale blocks' code
+      bytes 0; n2's exact gate‖up with glu_f32: kEpiGlu == bf16(fl(fl(g / fl(1 + exp(−g))) · u)) on the fp32 halves
+      g = fl(acc · α0), u = fl(acc · α1) (nvfp4_gated_gemm.py _silu_mul) and kEpiGluQ (qnext os_div) == the muse
+      quantizer of that h — dec M 1 / 4 / 16 / 64 (the dec kernel and P2923's forms 1 / 4 / 5 at M 64) and prefill M 200
+      in every prefill form (0 / 1 / 4 / 5), bitwise
+--nv4-cases: a comma list of n1 … n10 (default all)
 --mx8pf (mxfp8_a8 prefill form 6: gemm_model().pf_mx4, P2941, gemm_pfmx4.cuh — Muse Glimmer 1.5's vision
 tower: qkv 4608 × 1536, proj 1536 × 1536, fc2 1536 × 8960 with a bias row; with --fmt "" these cases alone):
   p1. form 6 (k_pfmx4) == form 5 (k_pfmx, the rule's form before it), bitwise
@@ -98,7 +105,7 @@ ap.add_argument("--nv4-model", default="", help="--nv4: the NVFP4 checkpoint fol
 ap.add_argument("--nv4-layers", default="0,51", help="--nv4-model: the layers (n4)")
 ap.add_argument("--nv4-dump", default="", help="--nv4-model: s1's reference dump folder (n6), e.g. /work/ref/s1")
 ap.add_argument("--nv4-dump-names", default="short,doc_long", help="--nv4-dump: the prompts")
-ap.add_argument("--nv4-cases", default="n1,n2,n3,n4,n5,n6,n7,n8,n9", help="--nv4: the cases to run")
+ap.add_argument("--nv4-cases", default="n1,n2,n3,n4,n5,n6,n7,n8,n9,n10", help="--nv4: the cases to run")
 ap.add_argument("--mx8pf", action="store_true", help="the mxfp8_a8 prefill form cases (p1–p2 below; with --fmt '' these alone)")
 ap.add_argument("--mx8pf-cases", default="p1,p2", help="--mx8pf: the cases to run")
 ap.add_argument("--mx8pf-ko", action="store_true", help="--mx8pf p2: form 6's knockouts too")
@@ -386,9 +393,10 @@ if a.nv4:
     def deq(codes, sc):  # GLM test_moe.py deq_w: e2m1 · e4m3, exact
         return vals(codes) * sc.view(E4N).float().repeat_interleave(16, dim=1)
 
-    def ref_quant(x, gs):
+    def ref_quant(x, gs, div=False):
         """GLM test_moe.py ref_quant = upstream vLLM ref_nvfp4_quant on fp32 rows: e2m1 values [R, C] and the e4m3
-        block scale bytes [R, C/16]; gs = 1 / input_scale (fp32)"""
+        block scale bytes [R, C/16]; gs = 1 / input_scale (fp32). div: Meta muse-inference's multiplier fl(gs / bs)
+        (nvfp4_tensor.py _activation_reference) instead of 1 / (bs · (1 / gs))"""
         R, C = x.shape
         xb = x.float().reshape(R, C // 16, 16)
         gs = torch.tensor(gs, dtype=torch.float32, device=x.device)
@@ -397,7 +405,8 @@ if a.nv4:
         sc = torch.clamp(sc, max=448, min=-448).to(E4N)
         scf = sc.float()
         rgs = 1.0 / gs
-        os_ = torch.where(scf == 0, torch.zeros_like(scf), 1.0 / (scf * rgs))
+        os_ = torch.where(scf == 0, torch.zeros_like(scf),
+                          gs / torch.where(scf == 0, torch.ones_like(scf), scf) if div else 1.0 / (scf * rgs))
         y = torch.clamp(xb * os_, -6.0, 6.0).reshape(R, C)
         aa = y.abs()
         q = torch.zeros_like(aa)
@@ -548,6 +557,52 @@ if a.nv4:
                 check(okq, f"{name}: kEpiGluQ == act_quant_nv4(kEpiGlu) with the next weight's gs (dec M 6 / 64, prefill 1024)")
             for h in {hg, hl} | ({hn} if hn is not None else set()):
                 m.release(h)
+
+    if "n10" in NC:
+        print("nv4 n10. the muse hooks: os_div (os = gs / bs) and glu_f32 (SwiGLU on the fp32 halves)")
+        hq = mk(*w_exact(64, 6656), 1.0, 1.0, f32(1 / 0.02), 0)
+        m.nv4_muse(hq, True, False)
+        xq = (torch.randn(256, 6656, device="cuda", generator=gen) * torch.logspace(-2, 1.5, 256, device="cuda")[:, None])
+        xq[0, 0:16], xq[1, 16:32], xq[2, 32:48], xq[3, 48:64], xq[4, 64:80] = 0.0, -1e-6, 1e-3, 4.0e2, -3.0
+        xq = xq.bfloat16()
+        q, qs = m.act_quant_nv4(xq, hq)
+        rq, rs = ref_quant(xq.float(), f32(1 / 0.02), True)
+        z0 = (qs == 0).repeat_interleave(8, dim=1)  # the code bytes of the zero-scale blocks
+        check(qeq(q, qs, rq, rs) and bool((q[z0] == 0).all()),
+              f"os_div: gemm_act_quant_nv4 == muse's quantizer (values, scale bytes), +0 codes in {int(z0.sum())} bytes of "
+              "zero-scale blocks, 256 × 6656 rows")
+        m.release(hq)
+        A0, A1, GSD = f32(0.0123), f32(0.0171), f32(1 / 0.02)
+        name, n, k = "tp2 gate_up", 19968, 6656
+        c, s = w_exact(n, k)
+        hg = mk(c, s, A0, A1, f32(1 / 0.02), 1)
+        m.nv4_muse(hg, True, True)
+        hn = mk(*w_exact(64, n // 2), 1.0, 1.0, GSD, 0)
+        m.nv4_muse(hn, True, False)
+        q, qs = x_exact(200, k)
+        acc = deq(q, qs) @ deq(c, s).T  # exact
+        d = n // 2
+        gf, uf = acc[:, :d] * A0, acc[:, d:] * A1  # fl(acc · α): the fp32 halves, not rounded
+        href = bfv(gf / (1 + torch.exp(-gf)) * uf)
+        hq_ref = ref_quant(href, GSD, True)
+        xdum = torch.zeros(200, k, device="cuda").bfloat16()
+        ok = {"glu": True, "gluq": True}
+        arms = [(DEC, M, -1, -1) for M in (1, 4, 16, 64)] + [(DEC, 64, -2, f) for f in (1, 4, 5)] + \
+               [(PF, 200, f, -2) for f in (0, 1, 4, 5)]
+        for kind, M, fpf, fdec in arms:
+            m.test_nv4_pf(fpf)
+            m.test_nv4_dec(fdec if kind == DEC else -2)
+            qm, sm, xm = q[:M].contiguous(), qs[:M].contiguous(), xdum[:M].contiguous()
+            ok["glu"] &= torch.equal(m.run_nv4(kind, hg, GLU, xm, M, qm, sm)[0].float(), href[:M])
+            gq, gs_ = m.run_nv4(kind, hg, GLUQ, xm, M, qm, sm, qnext=hn)
+            ok["gluq"] &= qeq(gq, gs_, hq_ref[0][:M], hq_ref[1][:M]) and bool((gq[(gs_ == 0).repeat_interleave(8, 1)] == 0).all())
+        m.test_nv4_pf(-1)
+        m.test_nv4_dec(-2)
+        for kk, v in ok.items():
+            check(v, f"{name} exact, glu_f32 + qnext os_div: {kk} bitwise the muse formula (dec M 1 / 4 / 16 / 64, P2923 "
+                  "forms 1 / 4 / 5 at M 64, prefill M 200 in forms 0 / 1 / 4 / 5)")
+        for h in (hg, hn):
+            m.release(h)
 
     if a.nv4_model:
         md_ = a.nv4_model

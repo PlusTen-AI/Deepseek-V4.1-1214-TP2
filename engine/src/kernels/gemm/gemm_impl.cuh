@@ -599,7 +599,8 @@ void nv4_call(int kind, const GemmOut* outs, int n, const GemmAct& act, int M, G
   for (int i = 0; i < n; i++) {
     const GemmOut& o = outs[i];
     const GemmLin& L = *o.L;
-    if (L.gs != L0.gs || L.rgs != L0.rgs) qlog::fail("gemm", "nv4: one activation a call — the weights' gs differ");
+    if (L.gs != L0.gs || L.rgs != L0.rgs || L.os_div != L0.os_div)
+      qlog::fail("gemm", "nv4: one activation a call — the weights' gs (or os_div) differ");
     if (o.epi != kEpiBf16 && o.epi != kEpiF32 && o.epi != kEpiAdd && o.epi != kEpiGlu && o.epi != kEpiGluQ)
       qlog::fail("gemm", "nv4: epilogue %d", o.epi);
     const bool g = o.epi == kEpiGlu || o.epi == kEpiGluQ;
@@ -640,10 +641,10 @@ void nv4_call(int kind, const GemmOut* outs, int n, const GemmAct& act, int M, G
         gnv4::DecArgs a{};
         a.w = reinterpret_cast<const uint4*>(L.w), a.ws = reinterpret_cast<const uint32_t*>(L.s);
         a.n = L.n, a.split = L.split, a.blocks = L.npad / 64, a.glu = L.glu, a.epi = o.epi;
-        a.a0 = L.alpha[0], a.a1 = L.alpha[1], a.lim = md.glu_limit;
+        a.a0 = L.alpha[0], a.a1 = L.alpha[1], a.lim = md.glu_limit, a.gf32 = L.glu_f32;
         if (gq) {
           a.q = o.q + (size_t)m0 * o.ldq, a.qs = static_cast<uint8_t*>(o.qs) + (size_t)m0 * (o.ldq / 8);
-          a.ldq = o.ldq, a.ldqs = o.ldq / 8, a.qgs = o.qnext->gs, a.qrgs = o.qnext->rgs;
+          a.ldq = o.ldq, a.ldqs = o.ldq / 8, a.qgs = o.qnext->gs, a.qrgs = o.qnext->rgs, a.qdiv = o.qnext->os_div;
         } else {
           a.y = static_cast<uint8_t*>(o.y) + (size_t)m0 * o.ldy * es, a.ldy = o.ldy;
         }
@@ -660,8 +661,10 @@ void nv4_call(int kind, const GemmOut* outs, int n, const GemmAct& act, int M, G
     const int BN = nv4_form_bn(f, L);
     a.w = L.w, a.ws = L.s, a.n = L.n, a.npad = L.npad, a.glu = L.glu, a.epi = o.epi;
     a.ntiles = cdiv(L.npad, BN), a.mtiles = cdiv(M, kNv4BM), a.M = M, a.kb = k / 2;
-    a.a0 = L.alpha[0], a.a1 = L.alpha[1], a.lim = md.glu_limit;
-    if (gq) a.q = o.q, a.qs = static_cast<uint8_t*>(o.qs), a.ldq = o.ldq, a.ldqs = o.ldq / 8, a.qgs = o.qnext->gs, a.qrgs = o.qnext->rgs;
+    a.a0 = L.alpha[0], a.a1 = L.alpha[1], a.lim = md.glu_limit, a.gf32 = L.glu_f32;
+    if (gq)
+      a.q = o.q, a.qs = static_cast<uint8_t*>(o.qs), a.ldq = o.ldq, a.ldqs = o.ldq / 8, a.qgs = o.qnext->gs,
+      a.qrgs = o.qnext->rgs, a.qdiv = o.qnext->os_div;
     else a.y = o.y, a.ldy = o.ldy;
     a.e = o.e, a.lde = o.lde;
     a.x = xq, a.ldx = ldx, a.xs = xs, a.ldxs = ldxs;
@@ -966,7 +969,8 @@ void gemm_act_quant_nv4(const GemmLin& L, const bf16* x, int ldx, int M, uint8_t
   if (L.fmt != kGemmNv4A4 || ldx % 8 || ldq % 16 || ldq < L.k / 2 || ldsb < nb)
     qlog::fail("gemm", "act quant nv4: format %d, ldx %d, ldq %d, scale rows %d B", L.fmt, ldx, ldq, ldsb);
   float gs = L.gs, rgs = L.rgs;
-  void* args[] = {&x, &ldx, &M, &nb, &gs, &rgs, &q, &ldq, &qs, &ldsb};
+  int div = L.os_div;  // (GemmLin::os_div: muse-inference's os = gs / sf; default 0)
+  void* args[] = {&x, &ldx, &M, &nb, &gs, &rgs, &q, &ldq, &qs, &ldsb, &div};
   launch_cfg(reinterpret_cast<const void*>(gnv4::k_quant<0>), dim3(unsigned(((long)M * nb + 255) / 256)), dim3(256), 0,
              s, 1, args);
 #else

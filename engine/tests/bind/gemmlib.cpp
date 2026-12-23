@@ -210,6 +210,13 @@ std::vector<double> nv4_info(int h) {
   const auto& L = g_lin.at(h);
   return {L.alpha[0], L.alpha[1], L.gs, L.rgs};
 }
+#ifdef PLUS_GEMM_API_NV4MUSE
+// nv4: handle h's muse-inference hooks (GemmLin::os_div: the quantizer's os = gs / bs; glu_f32: SwiGLU on the fp32 halves)
+void nv4_muse(int h, bool os_div, bool glu_f32) {
+  auto& L = g_lin.at(h);
+  L.os_div = os_div ? 1 : 0, L.glu_f32 = glu_f32 ? 1 : 0;
+}
+#endif
 // nv4: x bf16 [M, k] (cuda) → (codes uint8 [M, k/2], scales uint8 [M, k/16]) with handle h's gs
 std::vector<torch::Tensor> act_quant_nv4(torch::Tensor x, int h) {
   TORCH_CHECK(x.is_cuda() && x.dtype() == torch::kBFloat16 && x.dim() == 2);
@@ -327,6 +334,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("make_nv4", &make_nv4);
   m.def("upload_nv4", &upload_nv4);
   m.def("nv4_info", &nv4_info);
+#ifdef PLUS_GEMM_API_NV4MUSE
+  m.def("nv4_muse", &nv4_muse);
+#endif
   m.def("act_quant_nv4", &act_quant_nv4);
   m.def("run_nv4", &run_nv4, py::arg("kind"), py::arg("h"), py::arg("epi"), py::arg("x"), py::arg("M"),
         py::arg("q") = py::none(), py::arg("qs") = py::none(), py::arg("e") = py::none(), py::arg("qnext") = -1);

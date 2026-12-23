@@ -97,8 +97,8 @@ enum class Backbone : int { kQwen3 = 0 };
 // kSelector — DFlash2 (z-lab dflash/model.py DFlash2DraftModel; vLLM qwen3_dflash2.py, spec_decode/dflash2): no Markov
 // head. The target head on the block's draft rows → each rank's top candidates gathered and merged (kSelTop a row:
 // larger logit first, ties to the lower id; unary u = bf16 of the logit) → hp = hidden_projection(row) → scores
-// S[t][p][c] = bf16(u_c + bf16(Σ_r bf16(A[prev_p][r] · hp[r]) · B[c][r])) (A / B: the predecessor / successor codebook
-// rows, 4-bit or bf16 tables as stored) → one walk from the anchor: greedy — the largest S (ties: the lower token id); drawn —
+// S[t][p][c] = bf16(u_c + bf16(Σ_r bf16(A[prev_p][r] · hp[r]) · B[c][r])) (Config::muse_round: no outer bf16; A / B: the
+// predecessor / successor codebook rows, 4-bit or bf16 tables as stored) → one walk from the anchor: greedy — the largest S (ties: the lower token id); drawn —
 // softmax(S / T) over the candidates (temperature only), the q row (−inf off the candidates) kept for the accept.
 // With Config::conv_group the layers carry DFlash2's two-tap grouped dynamic convs (kernels/dsk/dfl2.h conv2): x =
 // norm(res) → coef = kernel_projection(x) → conv(x; side 0) → the sublayer → (its all-reduce) → conv(·; side 1) → the
@@ -129,6 +129,12 @@ struct Config {
   int sel_topk = 0;          // kSelector: candidates a draft position (kernels/dsk/dfl2.h kSelTop); mrank = its rank
   bool row_window = false;   // non-causal + window: row j's first key is p + j − window + 1 (the maker's mask |kp −
                              // (p + j)| < window), in place of the anchor's p − window + 1
+  // DFlash2 at Meta muse-inference's rounding points (kernels/dsk/dfl2.h conv2 / sel_edges muse): the convs' fp32
+  // coefficients and taps with one bf16 rounding, S = u + bf16(pair) kept fp32; the candidates the top 16 of the bf16
+  // head values (dfl2.h cand_pack muse; ties to the lower id); and every NVFP4 Lin of the drafter in its 16-bit decode
+  // (kernels/linear lin_nvfp4_muse form 1: w = bf16(fl(e2m1 · fl(e4m3 · g))), g = the tensor's _scale_2 as stored —
+  // ET dflash_loader.py:476-535 per_tensor_scale = weight_scale_2, no global_scale — the sums not scaled). false (default): z-lab's bf16 points, the exact NVFP4 operands with one fp32 scale on the sums
+  bool muse_round = false;
 };
 
 // a checkpoint tensor (host bytes, whole): BF16 / F32 as stored, or NVFP4 — codes [n][k / 2] (OCP order: element 2j the

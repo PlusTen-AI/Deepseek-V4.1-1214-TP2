@@ -106,6 +106,15 @@ FEATURES = [
      "kernels/gqa/pf_turns.cuh", "turns_k"),
     ("GQA decode turns kernel (kernels/gqa/dec_turns.cuh): Glimmer's test_attn.py (P2929 off == on)",
      "kernels/gqa/dec_turns.cuh", "dturns_k"),
+    ("GQA NVFP4 KV rows (kFmtNvfp4: core_k, both turns kernels): Glimmer's test_attn.py (muse's quantizer, the read-back)",
+     "kernels/gqa/core.cuh", "kFmtNvfp4"),
+    ("NVFP4 Lins' 16-bit weight decode (Lin::nv_dec 1 / 2, lin_nvfp4_muse): test_lin_nvfp4.py --muse",
+     "kernels/linear/linear.h", "PLUS_LIN_NV_MUSE"),
+    ("MXFP8 GEMM on NVFP4 Lins (lin_forward_mx8): test_lin_mx8.py", "kernels/linear/linear.h", "PLUS_LIN_MX8"),
+    ("W4A4 quotient multiplier and fp32 SwiGLU (GemmLin::os_div / glu_f32): test_gemmlib.py --nv4-cases n10",
+     "kernels/gemm/gemm.h", "PLUS_GEMM_API_NV4MUSE"),
+    ("DFlash-2 muse rounding (Config::muse_round: conv, selector, candidates, linears): Glimmer's test_dfl2.py",
+     "core/drafter.h", "muse_round"),
 ]
 
 ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])

@@ -425,6 +425,10 @@ class Ctl:
         pt = ",".join(x for x in (settings.patches_env(self.S, REPO, self.overrides), *xoff) if x)
         if pt:
             env[names.env("PATCHES")] = pt
+        if self.S["server"].get("host_tz"):  # server.host_tz: the node's local offset (else the image's UTC)
+            tz = self.node_tz(rank)
+            if tz:
+                env["TZ"] = tz
         for k in PASS_ENV:
             if os.environ.get(k):
                 env[k] = os.environ[k]
@@ -442,6 +446,12 @@ class Ctl:
                           + " ".join(q(x) for x in a))
         if r.returncode:
             qlog.fail("start", f"{self.node(rank)}: docker run failed: {r.stderr.strip()[-300:]}")
+
+    def node_tz(self, rank):
+        """the node's local time now as a POSIX TZ string ("KST-9", "<+0530>-5:30"), or "" when it cannot say —
+        server.host_tz (a fixed offset: the image needs no zoneinfo; a zone with summer time keeps the start's)"""
+        r = self.sh(rank, "date +%Z%z", timeout=10)
+        return settings.posix_tz(r.stdout.strip()) if r.returncode == 0 else ""
 
     def extra_path(self, e):
         """An EXTRA_FILES entry's file on the nodes: paths.<path_key>, else <weights>/../<dir>/<file>."""

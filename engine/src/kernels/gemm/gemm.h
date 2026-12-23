@@ -52,7 +52,8 @@
 //                Glimmer's dense FFN gate‖up / down. Prefill: k_pf, gemm_model().nv4_pf2 (P2920) k_pf2 or nv4_pf4
 //                (P2921) k_pf4 (the same chains in other schedules: same bits); a dec-kind call of a split-1 weight past
 //                the P2923 rule's rows (gemm_model().nv4_dec_pf) as one prefill launch instead of 128-row dec passes.
-//                Notes beside gemm_nv4.cuh's own rules: dec ==
+//                Hooks (GemmLin::os_div / glu_f32, default off): Meta muse-inference's quantizer multiplier fl(gs /
+//                sf) and its fp32 SwiGLU inputs (Muse Glimmer). Notes beside gemm_nv4.cuh's own rules: dec ==
 //                prefill bitwise where L.split == 1 (every Glimmer shape); several weights in one call run one launch
 //                each (same bits); no in-CTA quantization of a bf16 activation (the call quantizes it first into the
 //                GemmWs, or the producer writes NVFP4: gnv4::q16); `chain` is not read.
@@ -129,6 +130,7 @@ enum GemmEpi : int {
 #define PLUS_GEMM_API_NV4 1   // (this contract has kGemmNv4A4, GemmLin::alpha / gs / rgs, GemmOut::qnext, gemm_act_quant_nv4)
 #define PLUS_GEMM_API_NV4PF2 1  // (this contract has GemmModel::nv4_pf2 / nv4_pf4 / nv4_gluq_s and gemm_test_nv4_pf)
 #define PLUS_GEMM_API_NV4DEC 1  // (this contract has GemmModel::nv4_dec_pf and gemm_test_nv4_dec)
+#define PLUS_GEMM_API_NV4MUSE 1  // (this contract has GemmLin::os_div / glu_f32)
 #define PLUS_GEMM_API_PFMX4 1  // (this contract has GemmModel::pf_mx4: prefill tile config 6)
 // e8b: an op on the activation before its quantization (GemmAct::pro, gemm_e8_ops.cuh) — the bytes the act quant would
 // write from the op's own kernel's bf16 output
@@ -220,6 +222,14 @@ struct GemmLin {
   // input_scale and rgs = fp32(1 / gs) (gemm_upload sets them by the official rule; gemm_make leaves 1)
   float alpha[2] = {1.f, 1.f};
   float gs = 1.f, rgs = 1.f;
+  // kGemmNv4A4 hooks of Meta muse-inference's NVFP4 arithmetic (backends/cuda/triton/kernels nvfp4_quantized_gemm.py,
+  // nvfp4_gated_gemm.py), both 0 by default (every other engine's bits as before; the model sets them after the load):
+  //   os_div   the quantizer of this weight's activation (gemm_act_quant_nv4; and a kEpiGluQ producer whose qnext it is)
+  //            takes os = fl(gs / sf) with +0 codes where sf = 0 (expert fmt_nvfp4_a4.cuh block_scale_div) instead of
+  //            1 / (sf · rgs) — the same scale byte
+  //   glu_f32  a glu weight's SwiGLU reads the fp32 v_g = fl(acc · α0), v_u = fl(acc · α1) as they are (not bf16(v)):
+  //            h = bf16(fl(fl(v_g / fl(1 + expf(−v_g))) · v_u)) (with the clamp L as always), every kind and form
+  int os_div = 0, glu_f32 = 0;
 };
 
 // From host bytes: w e4m3 [n, k] row-major (mx4_a8: e2m1 codes one a byte, bits 5:2); s mxfp8_a8 / mx4_a8 ue8m0
@@ -348,7 +358,8 @@ inline void gemm(int kind, const GemmOut& o, const GemmAct& a, int M, GemmWs& ws
 // launch); e8b ActE8, qs UE8M0 bytes [M, ldq / 128] (= gemm_act_quant_e8 at G 128).
 void gemm_act_quant(int fmt, const bf16* x, int ldx, int M, int k, uint8_t* q, int ldq, void* qs, cudaStream_t s);
 // kGemmNv4A4 (gemm_act_quant refuses it: the rule needs the weight's gs): x bf16 [M, L.k] (ldx % 8 == 0) → q codes
-// [M, ldq] (L.k / 2 bytes a row, ldq % 16 == 0) + qs ue4m3 [M, ldqs words] (0: ldq / 32), L's gs / rgs (PDL launch)
+// [M, ldq] (L.k / 2 bytes a row, ldq % 16 == 0) + qs ue4m3 [M, ldqs words] (0: ldq / 32), L's gs / rgs and os_div (PDL
+// launch)
 void gemm_act_quant_nv4(const GemmLin& L, const bf16* x, int ldx, int M, uint8_t* q, int ldq, uint8_t* qs, int ldqs,
                         cudaStream_t s);
 // The UE8M0 rule (ActE8) at G 128 or 32 (an MXFP8 activation by the same rule: ERNIE's MoE latent): q e4m3 [M, ldq],

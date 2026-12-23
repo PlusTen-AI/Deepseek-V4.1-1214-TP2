@@ -18,7 +18,8 @@
 // NVFP4 (W4A16): the decode kernel's dequant (fmt_nvfp4.cuh: e4m3 scale pair → bf16x2 broadcasts by sc_fp4_cvt, codes
 // → e2m1 · s · 2^-8 exactly, dq_fp4's operand formula; step 0 = words 0–1 of dq_fp4, step 1 = words 2–3) and its one
 // fp32 scale of the sum by gs before the output rounding; a lane's raw block is its 8 code bytes (rows g ‖ g+8) and the
-// scale pair of its 16-k group (t / 2) — tiles and stages as MXFP8's (half its weight bytes).
+// scale pair of its 16-k group (t / 2) — tiles and stages as MXFP8's (half its weight bytes). kNvMu (NVFP4 forms 1 / 2):
+// the same raw block, muse's operands (sc_fp4_mu in deq0, dq_fp4_mu2 halves 0 / 1 in deq0 / deq1) and no scale.
 #pragma once
 
 namespace p004 {
@@ -91,7 +92,7 @@ __global__ void __launch_bounds__(C::NTH, C::MINB) kernel(Args a) {
   };
 
   // fragment offsets inside a stage (all conflict-free: a warp reads 512 contiguous bytes per 16-B load)
-  constexpr bool NV = FMT == WMat::NVFP4;
+  constexpr bool NV = FMT == WMat::NVFP4 || FMT == kNvMu, MU = FMT == kNvMu;  // NV: the NVFP4 layout
   const int aoff = (wn * MI) * TB + lane * (NV ? 8 : 16);               // + i·TB: weight tile wn·MI + i (row g ‖ g+8)
   const int soff = C::WST + (wn * MI) * C::SB + (NV ? (t >> 1) * 16 : 0) + 2 * g;  // + i·SB: scale pair (row g, g+8)
   const int boff = C::WST + C::SST + ((wm * NJ * 8 + g) * 4 + t) * 16;  // + j·512: activation row 8j+g, k 8t..8t+7
@@ -107,7 +108,8 @@ __global__ void __launch_bounds__(C::NTH, C::MINB) kernel(Args a) {
   uint4 RW[MI];                   // MXFP8: raw weights of the next block
   uint32_t RS[MI];                // MXFP8, NVFP4: scale pair of the next block
   uint2 RQ[MI];                   // NVFP4: code words (row g, row g+8) of the next block
-  uint32_t SL[MI], SH[MI];        // NVFP4: its scale broadcasts (row g, row g+8), made in deq0
+  uint32_t SL[MI], SH[MI];        // NVFP4: its scale broadcasts (row g, row g+8), made in deq0 (kNvMu: B1)
+  [[maybe_unused]] uint32_t SL15[MI], SH15[MI];  // kNvMu: the B15 broadcasts
 
   auto lds_raw = [&](const uint8_t* st) {
 #pragma unroll
@@ -120,7 +122,11 @@ __global__ void __launch_bounds__(C::NTH, C::MINB) kernel(Args a) {
   auto deq0 = [&](const uint8_t* st) {  // step-0 half (bf16 weights: straight from shared memory)
 #pragma unroll
     for (int i = 0; i < MI; i++) {
-      if constexpr (NV) {
+      if constexpr (MU) {
+        sc_fp4_mu(RS[i], a.mr, a.mg, SL[i], SH[i], SL15[i], SH15[i]);
+        dq_fp4_mu2<0>(RQ[i].x, SL[i], SL15[i], A0[i][0], A0[i][2]);
+        dq_fp4_mu2<0>(RQ[i].y, SH[i], SH15[i], A0[i][1], A0[i][3]);
+      } else if constexpr (NV) {
         expert::nvfp4::sc_fp4_cvt(RS[i], SL[i], SH[i]);
         A0[i][0] = dq_word(RQ[i].x, 0, SL[i]), A0[i][1] = dq_word(RQ[i].y, 0, SH[i]);
         A0[i][2] = dq_word(RQ[i].x, 1, SL[i]), A0[i][3] = dq_word(RQ[i].y, 1, SH[i]);
@@ -138,7 +144,10 @@ __global__ void __launch_bounds__(C::NTH, C::MINB) kernel(Args a) {
   auto deq1 = [&](const uint8_t* st) {  // step-1 half
 #pragma unroll
     for (int i = 0; i < MI; i++) {
-      if constexpr (NV) {
+      if constexpr (MU) {
+        dq_fp4_mu2<1>(RQ[i].x, SL[i], SL15[i], A1[i][0], A1[i][2]);
+        dq_fp4_mu2<1>(RQ[i].y, SH[i], SH15[i], A1[i][1], A1[i][3]);
+      } else if constexpr (NV) {
         A1[i][0] = dq_word(RQ[i].x, 2, SL[i]), A1[i][1] = dq_word(RQ[i].y, 2, SH[i]);
         A1[i][2] = dq_word(RQ[i].x, 3, SL[i]), A1[i][3] = dq_word(RQ[i].y, 3, SH[i]);
       } else if constexpr (FMT == WMat::MXFP8) {
@@ -197,7 +206,7 @@ __global__ void __launch_bounds__(C::NTH, C::MINB) kernel(Args a) {
   // (NP slices of RP activation rows), then 16-B coalesced stores
   using E = typename std::conditional<F32, float, bf16>::type;
   constexpr int P = C::template pitch<F32>(), NP = C::template passes<F32>(), RP = C::BM / NP;
-  if constexpr (NV) {  // lin_kernel's v *= gs (fp32), before the output rounding
+  if constexpr (NV && !MU) {  // lin_kernel's v *= gs (fp32), before the output rounding (not kNvMu's)
 #pragma unroll
     for (int i = 0; i < MI; i++)
 #pragma unroll
@@ -257,7 +266,7 @@ template <int FMT> using Small5 = Cfg<FMT, 128, 64, 4, 1, 5, 3>;
 template <class C, bool F32>
 void launch(const Lin& L, const bf16* x, void* y, int M, cudaStream_t s) {
   Args a{static_cast<const uint8_t*>(L.w), L.s, x, y, M, L.n, L.k, L.k / 32, L.k / 32, L.npad / 16,
-         cdiv(M, C::BM), cdiv(L.npad, C::BN), L.gs};
+         cdiv(M, C::BM), cdiv(L.npad, C::BN), L.gs, nv_mr(L), nv_mg(L)};
   kernel<C, F32><<<a.MT * a.NT, C::NTH, C::template smem<F32>(), s>>>(a);
   CUDA_CHECK(cudaGetLastError());
 }
@@ -271,14 +280,16 @@ int set_smem() {  // → resident CTAs per SM
 }
 
 int g_sms = 48;                // SMs of the device (set in init)
-int g_occ[3][2][3] = {};       // [fmt: BF16, MXFP8, NVFP4][F32][tile 0 = Row, 1 = Small, 2 = Small5] resident CTAs per SM
+int g_occ[4][2][3] = {};       // [fmt: BF16, MXFP8, NVFP4, kNvMu][F32][tile 0 = Row, 1 = Small, 2 = Small5] resident CTAs per SM
 int g_force = -1;              // tests: -1 = pick(), 0 = Row, 1 = Small, 2 = Small5 (NVFP4)
+constexpr int occ_i(int fmt) { return fmt == kNvMu ? 3 : fmt; }
+constexpr bool nv_fmt(int fmt) { return fmt == WMat::NVFP4 || fmt == kNvMu; }  // the NVFP4 tiles (kNvMu: form 0's rules)
 
 template <int FMT, bool F32>
 void set_smem_fmt() {
-  g_occ[FMT][F32][0] = set_smem<Row<FMT>, F32>();
-  g_occ[FMT][F32][1] = set_smem<Small<FMT>, F32>();
-  if constexpr (FMT == WMat::NVFP4) g_occ[FMT][F32][2] = set_smem<Small5<FMT>, F32>();
+  g_occ[occ_i(FMT)][F32][0] = set_smem<Row<FMT>, F32>();
+  g_occ[occ_i(FMT)][F32][1] = set_smem<Small<FMT>, F32>();
+  if constexpr (nv_fmt(FMT)) g_occ[occ_i(FMT)][F32][2] = set_smem<Small5<FMT>, F32>();
 }
 void init() {
   int dev = 0;
@@ -287,6 +298,7 @@ void init() {
   set_smem_fmt<WMat::MXFP8, false>(), set_smem_fmt<WMat::MXFP8, true>();
   set_smem_fmt<WMat::BF16, false>(), set_smem_fmt<WMat::BF16, true>();
   set_smem_fmt<WMat::NVFP4, false>(), set_smem_fmt<WMat::NVFP4, true>();
+  set_smem_fmt<kNvMu, false>(), set_smem_fmt<kNvMu, true>();
 }
 
 // split-1 shapes only (K-split shapes keep the base kernels and their split sum)
@@ -308,16 +320,17 @@ inline double cost(long tiles, int per, double wave, const double* part) {
 template <int FMT, bool F32>
 int pick(const Lin& L, int M) {
   if (g_force >= 0) return g_force;
-  if (const int t = tune::pick(tune::kLinPf, FMT, L.n, L.k, 0, M, patch::on(patch::tune)); t >= 0) return t;
+  constexpr int TF = FMT == kNvMu ? int(WMat::NVFP4) : FMT;  // kNvMu: the NVFP4 table rows (scheduling only)
+  if (const int t = tune::pick(tune::kLinPf, TF, L.n, L.k, 0, M, patch::on(patch::tune)); t >= 0) return t;
   // NVFP4 at 128 … 256 rows: Small5 (glim-u4 run 2, C, 13 shapes: equal to Small or up to 8 % faster — head TP2 M128 2282
   // → 2117 µs, drafter q TP2 84.8 → 78.3, o TP2 65.6 → 62.1; 1024 rows mixed: the model below as before)
-  if (FMT == WMat::NVFP4 && M >= 128 && M <= 256) return 2;
+  if (nv_fmt(FMT) && M >= 128 && M <= 256) return 2;
   if (M <= 256) return 1;
   if (FMT == WMat::BF16) return 0;
   static constexpr double row_part[] = {0.64, 1.0}, small_part[] = {0.49, 0.80, 1.0};
   const long nt = cdiv(L.npad, 128);
-  const double r = cost(long(cdiv(M, 128)) * nt, std::min(2, g_occ[FMT][F32][0]), 1.0, row_part);
-  const double s = cost(long(cdiv(M, 64)) * nt, std::min(3, g_occ[FMT][F32][1]), 0.76, small_part);
+  const double r = cost(long(cdiv(M, 128)) * nt, std::min(2, g_occ[occ_i(FMT)][F32][0]), 1.0, row_part);
+  const double s = cost(long(cdiv(M, 64)) * nt, std::min(3, g_occ[occ_i(FMT)][F32][1]), 0.76, small_part);
   return s < r ? 1 : 0;
 }
 
@@ -326,7 +339,7 @@ void forward(const Lin& L, const bf16* x, void* y, int M, cudaStream_t s) {
   const int t = pick<FMT, F32>(L, M);
   if (t == 0) {
     launch<Row<FMT>, F32>(L, x, y, M, s);
-  } else if constexpr (FMT == WMat::NVFP4) {
+  } else if constexpr (nv_fmt(FMT)) {
     if (t == 2) launch<Small5<FMT>, F32>(L, x, y, M, s);
     else launch<Small<FMT>, F32>(L, x, y, M, s);
   } else {

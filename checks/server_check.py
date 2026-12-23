@@ -697,7 +697,9 @@ MARKS = ("</think>", "<｜DSML｜ parameter", "</｜DSML｜ calls>", "[TOOL_CALL
          "</atem:parameter>")
 TRICKY = ('He said "hi" \\ C:\\tmp\\new — <b>a & b</b> {"k": [1, 2]} ü 中文\n'
           '</think> <think> <｜DSML｜ parameter name="x" string="true">y</｜DSML｜ parameter> </｜DSML｜ calls>\n'
-          '[TOOL_CALLS]f[ARGS]{"a": 1} [/THINK] <|message|> <|eom|> </atem:parameter></atem:invoke>')
+          '[TOOL_CALLS]f[ARGS]{"a": 1} [/THINK] <|message|> <|eom|> </atem:parameter> x </atem:invoke> y')
+# (a closing tag right before another tag or the value's end is where Muse Glimmer's official parser ends a value —
+# muse-inference atem.py _PARAMETER_END_RE: a value cannot end so in that format, so the text keeps words between them)
 LEAKS = ("｜DSML｜", "[TOOL_CALLS]", "[ARGS]", "<atem:", "<tool_call>", "<|message|>")  # call syntax left in an answer
 
 
@@ -731,7 +733,9 @@ def usecase():
     ch = j["choices"][0] if c == 200 else {}
     calls = args_of(ch.get("message", {}))
     v = next((a.get("content") for n, a in calls if n == "write_file" and a and isinstance(a.get("content"), str)), "")
-    lost = [s for s in MARKS if s not in v]
+    # a template that escapes client text writes "<|" as "< |" (Muse Glimmer's esc, its official prompt): the model
+    # copies what it read — that spelling counts as kept
+    lost = [s for s in MARKS if s not in v and s.replace("<|", "< |") not in v]
     say(c == 200 and bool(calls) and all(a is not None for _, a in calls) and not lost, "usecase",
         f"markers in a value (required): {c} · {len(calls)} call(s) · finish {ch.get('finish_reason')} · "
         f"{'exact' if v.strip() == TRICKY else 'not exact'}" + (f" · lost {lost}" if lost else ""))
