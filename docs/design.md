@@ -34,7 +34,10 @@ stay 16-bit either way: decode is bound by reading the weights, and FP8 operands
   the same bytes a step, so neither waits for the other. One all-reduce a layer for the MoE.
 - **Head**: vocabulary halves. **Indexer, compressors, router, mHC, embedding, vision tower**: on both.
 - **Engram**: each rank reads its half of the table rows from its own copy of the shards; the rows are gathered.
-- All-reduces are fp32 sums in rank order, rounded once.
+- **Prompt chunks, layers 0–19**: the per-row work both ranks would repeat (mHC boundaries, Engram gate, router,
+  q_a + kv rows, the indexer of layers 2 / 8 / 14) is split by rows between the ranks, and the attention's and the MoE's
+  sums are reduce-scattered there instead of all-reduced; the same bits as the whole-chunk form.
+- All-reduces and reduce-scatters are fp32 sums in rank order, rounded once.
 
 ## Prompt reading: bounded replay
 

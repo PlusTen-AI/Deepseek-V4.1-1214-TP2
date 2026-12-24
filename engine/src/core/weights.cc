@@ -422,7 +422,7 @@ int64_t parse_heads(const std::string& name, const std::string& tp, std::vector<
 }
 std::vector<int64_t> parse_rng(const std::string& name, const std::string& tp, int world) {  // world + 1 bounds
   std::vector<int64_t> b;
-  for (auto& s : split(tp.substr(4), ',')) b.push_back(std::stoll(s));
+  for (auto& s : split(tp.substr(tp.find(':') + 1), ',')) b.push_back(std::stoll(s));
   bool ok = b.size() == size_t(world) + 1;
   for (size_t i = 1; ok && i < b.size(); i++) ok = b[i - 1] <= b[i];
   if (!ok) qlog::fail("weights", "%s: bad rule %s (world %d)", name.c_str(), tp.c_str(), world);
@@ -440,6 +440,15 @@ int seg_dim(const std::string& tp) {
   const size_t c = tp.find(':');
   if (c == 3) return 0;
   if (c == std::string::npos || c > 5) return -1;
+  for (size_t i = 3; i < c; i++)
+    if (!std::isdigit(static_cast<unsigned char>(tp[i]))) return -1;
+  return std::stoi(tp.substr(3, c - 3));
+}
+// rng<k>:… → k (k ≥ 1), else −1 (rng: is dim 0's rule, handled by name)
+int rng_dim(const std::string& tp) {
+  if (tp.rfind("rng", 0) != 0) return -1;
+  const size_t c = tp.find(':');
+  if (c == std::string::npos || c < 4 || c > 5) return -1;
   for (size_t i = 3; i < c; i++)
     if (!std::isdigit(static_cast<unsigned char>(tp[i]))) return -1;
   return std::stoi(tp.substr(3, c - 3));
@@ -506,6 +515,16 @@ std::vector<Weights::Extent> rule_extents(const std::string& name, const std::st
       dst += uint64_t(h) * rb;
       base += x;
     }
+  } else if (int k = rng_dim(tp); k > 0) {  // rng<k>: dim k indices [b_r, b_r+1), for every index of the dims before it
+    auto b = parse_rng(name, tp, W);
+    if (k >= int(shape.size()) || b[W] != shape[k])
+      qlog::fail("weights", "%s: %s ≠ dim%d", name.c_str(), tp.c_str(), k);
+    uint64_t outer = 1, inner = isz;
+    for (int i = 0; i < k; i++) outer *= shape[i];
+    for (size_t i = k + 1; i < shape.size(); i++) inner *= shape[i];
+    const uint64_t dk = shape[k], len = uint64_t(b[r + 1] - b[r]) * inner;
+    for (uint64_t o = 0; o < outer; o++)
+      if (len) e.push_back({(o * dk + uint64_t(b[r])) * inner, len, o * len});
   } else if (int k = seg_dim(tp); k > 0) {  // seg<k>: the same along dim k, for every index of the dims before it
     const auto n = parse_seg(name, tp, W);
     int64_t sum = 0;
@@ -550,6 +569,9 @@ std::vector<int64_t> rule_shape(const std::string& name, const std::string& tp, 
     int64_t rows = 0;
     for (auto x : parse_seg(name, tp, W)) rows += x / W;
     s[0] = rows;
+  } else if (int k = rng_dim(tp); k > 0 && k < int(s.size())) {
+    auto b = parse_rng(name, tp, W);
+    s[k] = b[r + 1] - b[r];
   } else if (int k = seg_dim(tp); k > 0 && k < int(s.size())) {
     int64_t n = 0;
     for (auto x : parse_seg(name, tp, W)) n += x / W;

@@ -355,6 +355,11 @@ void Comm::rs_bf16(bf16* buf, size_t n, cudaStream_t s) {  // P261: NCCL — the
   if (use_rdma()) return rd_->reduce_scatter_bf16(buf, n, s);
   NCCL_CHECK(ncclAllReduce(buf, buf, size_t(world_) * n, ncclBfloat16, ncclSum, nc_, s));
 }
+void Comm::rs_f32(float* buf, size_t n, cudaStream_t s) {  // P905: NCCL — the all-reduce itself (same bits)
+  if (world_ == 1) return;
+  if (use_rdma()) return rd_->reduce_scatter_f32(buf, n, s);  // (the ring: its default, the all-reduce of every part)
+  NCCL_CHECK(ncclAllReduce(buf, buf, size_t(world_) * n, ncclFloat32, ncclSum, nc_, s));
+}
 void Comm::ag_rows(const AgPiece* p, int np, int M, cudaStream_t s, bool bg) {
   if (M <= 0) return;
   if (world_ == 1) return own_rows(p, np, M, s);
@@ -651,6 +656,10 @@ void Comm::reduce_scatter_bf16(bf16* buf, size_t n, cudaStream_t s) {
   CT('R', 2 * n);
   issue(s, [=](cudaStream_t x) { rs_bf16(buf, n, x); }, 'R', 2 * n);
 }
+void Comm::reduce_scatter_f32(float* buf, size_t n, cudaStream_t s) {
+  CT('S', 4 * n);
+  issue(s, [=](cudaStream_t x) { rs_f32(buf, n, x); }, 'S', 4 * n);
+}
 void Comm::all_gather_bf16(const bf16* send, bf16* recv, size_t n, cudaStream_t s) {
   CT('H', 2 * n);
   issue(s, [=](cudaStream_t x) { ag_flat(send, recv, n * 2, ncclBfloat16, n, x); }, '?', 0, gch());
@@ -675,6 +684,10 @@ int Comm::all_reduce_f32_async(float* buf, size_t n, cudaStream_t s) {
 int Comm::reduce_scatter_bf16_async(bf16* buf, size_t n, cudaStream_t s) {
   CT('r', 2 * n);
   return issue_async(s, [=](cudaStream_t x) { rs_bf16(buf, n, x); }, 'R', 2 * n);
+}
+int Comm::reduce_scatter_f32_async(float* buf, size_t n, cudaStream_t s) {
+  CT('s', 4 * n);
+  return issue_async(s, [=](cudaStream_t x) { rs_f32(buf, n, x); }, 'S', 4 * n);
 }
 int Comm::all_gather_rows_async(const AgPiece* p, int np, int M, cudaStream_t s) {
   CT('g', ag_bytes(p, np, M));

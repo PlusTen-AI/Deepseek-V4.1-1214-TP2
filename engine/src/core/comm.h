@@ -29,6 +29,9 @@
 // [r·n, (r+1)·n) ends as the all-reduce would leave it (world 2: the same bf16(float(a) + float(b)) of the same two
 // values — RDMA: rdma_ar's add with the peer's half as the source; NCCL: an all-reduce of every part). World 2: the
 // peer's half is left as sent (this rank's partial); world > 2: the other parts are unspecified.
+// P905 sp_rs32 — reduce_scatter_f32: the same on the fp32 path (buf [world·n] fp32; rank r's part as all_reduce_f32
+// leaves it — the same fp32 adds: world 2 RDMA rdma_ar's fp32 add with the peer's half as the source, NCCL / the ring
+// the all-reduce of every part). No patch is read here: a caller picks the call (core/program PColl::rs32).
 //
 // P707 zc_a2a — zero-copy puts (rdma_ar.h): zc_alloc gives NIC-registered activation memory (nullptr without the RDMA
 // transport or if either rank cannot register it: then the caller keeps cudaMalloc memory); put / put_async move byte
@@ -65,7 +68,7 @@
 // to XX_COMM_TRACE_FILE.rank<r> (TSV; events pre-created at start when that is set).
 //
 // XX_COMM_CALLS=<path> (diagnostics, read at start): every collective call as one line of <path>.rank<r>, written as
-// it is issued (line-buffered: complete up to a hang) — call number, kind (A F R G E X H Z, T all_to_all, N
+// it is issued (line-buffered: complete up to a hang) — call number, kind (A F R S G E X H Z, T all_to_all, N
 // all_reduce_add_norm; lowercase asynchronous),
 // bytes, "c" while the stream is being captured (a graph's replays are not lines), the caller (symbol + offset, else
 // module + offset). Every rank must write the same lines but for the callers' addresses: diff the ranks' files to find
@@ -112,6 +115,7 @@ class Comm {
   int world() const { return world_; }
   void all_reduce_bf16(bf16* buf, size_t n, cudaStream_t s);                     // in place, sum
   void reduce_scatter_bf16(bf16* buf, size_t n, cudaStream_t s);                 // P261 (above): n per part
+  void reduce_scatter_f32(float* buf, size_t n, cudaStream_t s);                 // P905 (above): n per part
   void all_gather_bf16(const bf16* send, bf16* recv, size_t n_per_rank, cudaStream_t s);
   void all_reduce_f32(float* buf, size_t n, cudaStream_t s);
   void all_gather_f32(const float* send, float* recv, size_t n_per_rank, cudaStream_t s);  // recv = [rank0 | … ]
@@ -135,6 +139,7 @@ class Comm {
   int all_reduce_bf16_async(bf16* buf, size_t n, cudaStream_t s);
   int all_reduce_f32_async(float* buf, size_t n, cudaStream_t s);
   int reduce_scatter_bf16_async(bf16* buf, size_t n, cudaStream_t s);
+  int reduce_scatter_f32_async(float* buf, size_t n, cudaStream_t s);
   int all_gather_rows_async(const AgPiece* p, int np, int M, cudaStream_t s);  // (RDMA: rdma_ar's bg path)
   int exchange_rows_async(const AgPiece* p, int np, int M, cudaStream_t s);    // P710
   int all_to_all_async(const A2aPiece* p, int np, int M, cudaStream_t s);     // (bg: few CTAs beside compute)
@@ -166,6 +171,7 @@ class Comm {
   void ar_bf16(bf16* buf, size_t n, cudaStream_t s);
   void ar_f32(float* buf, size_t n, cudaStream_t s);
   void rs_bf16(bf16* buf, size_t n, cudaStream_t s);
+  void rs_f32(float* buf, size_t n, cudaStream_t s);
   void ag_rows(const AgPiece* p, int np, int M, cudaStream_t s, bool bg = false);
   void xg_rows(const AgPiece* p, int np, int M, cudaStream_t s, bool bg);  // P710: the ring's exchange, else ag_rows
   void a2a(const A2aPiece* p, int np, int M, cudaStream_t s, bool bg);
@@ -191,7 +197,8 @@ class Comm {
   size_t scratch_bytes_ = 0;
   std::vector<void*> scratch_old_;  // outgrown scratch buffers, freed at close: a captured graph keeps its address
   void* scratch(size_t need);       // scratch_ of at least need bytes (grown, never freed while open)
-  // XX_COMM_TRACE (above): records {kind (A all-reduce, F fp32 all-reduce, R reduce-scatter, G gather, E row exchange
+  // XX_COMM_TRACE (above): records {kind (A all-reduce, F fp32 all-reduce, R reduce-scatter, S fp32 reduce-scatter,
+  // G gather, E row exchange
   // (bytes: the gather's it stands for), Z put; J join; M mark),
   // label, bytes / ticket / mark number, events}
   struct Trace {

@@ -23,14 +23,15 @@ for the Spark.
 
 <!-- NUMBERS: server/bench_lite.py, 2026-12-17, engine 1.0.0 on one pair, served defaults + effort max; the cold-prompt read
      from a prefill run on the same day and server; the KL from the pack's card (Weights). A new version adds a column and
-     keeps the earlier ones. -->
-| DeepSeek-V4.1-Flash 1.0 on 2× DGX Spark (2.8 pack · 1M · served defaults · effort max) | 1.0 |
-| :--- | ---: |
-| quality: KL from the original checkpoint, final answers | **0.0143** |
-| reading a cold 131K-token prompt | **3,577 tok/s** · 36.6 s |
-| the next turn (+8,006 new tokens), first token | **3.31 s** |
-| one agent writing code, tok/s | **84.8** |
-| four agents at once, total, tok/s | **154.2** |
+     keeps the earlier ones. 1.0.13 (2026-12-25, same pair): the cold-prompt read and the next turn measured again the
+     same way; the outputs are the same bits as 1.0 (same KL), the decode step unchanged (not re-measured). -->
+| DeepSeek-V4.1-Flash on 2× DGX Spark (2.8 pack · 1M · served defaults · effort max) | 1.0 | 1.0.13 |
+| :--- | ---: | ---: |
+| quality: KL from the original checkpoint, final answers | **0.0143** | **0.0143** |
+| reading a cold 131K-token prompt | 3,577 tok/s · 36.6 s | **3,962 tok/s** · 33.1 s |
+| the next turn (+8,006 new tokens), first token | 3.31 s | **3.04 s** |
+| one agent writing code, tok/s | **84.8** | unchanged |
+| four agents at once, total, tok/s | **154.2** | unchanged |
 
 ```sh
 git clone https://github.com/PlusTen-AI/Deepseek-V4.1-1214-TP2.git && cd Deepseek-V4.1-1214-TP2
@@ -40,7 +41,7 @@ cp serve.local.toml.example serve.local.toml   # the worker, its CX7 address, th
 ./stop.sh          # drains, stops both, reports that nothing is left behind
 ```
 
-**Engine: Plus 1.0.12** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
+**Engine: Plus 1.0.13** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
 
 ## Why this engine
 
@@ -96,15 +97,15 @@ original run with DeepSeek's `inference/model.py`.
 | 1 agent writing prose | 62.7 | 63 % |
 | 4 at once writing prose (total) | 139.0 | 71 % |
 
-| Prefill (a cold prompt · one request) | tok/s | first token |
-| :--- | ---: | ---: |
-| 8,192 tokens | 2,757 | 2.97 s |
-| 32,768 tokens | 3,252 | 10.07 s |
-| 65,536 tokens | 3,464 | 18.92 s |
-| 131,072 tokens | **3,577** | 36.64 s |
-| 262,144 tokens | 3,534 | 74.17 s |
+| Prefill (a cold prompt · one request) | 1.0 · tok/s | 1.0 · first token | 1.0.13 · tok/s | 1.0.13 · first token |
+| :--- | ---: | ---: | ---: | ---: |
+| 8,192 tokens | 2,757 | 2.97 s | 3,025 | 2.71 s |
+| 32,768 tokens | 3,252 | 10.07 s | 3,677 | 8.91 s |
+| 65,536 tokens | 3,464 | 18.92 s | 3,976 | 16.48 s |
+| 131,072 tokens | 3,577 | 36.64 s | **3,962** | 33.08 s |
+| 262,144 tokens | 3,534 | 74.17 s | **4,020** | 65.21 s |
 
-A prompt near the 1M limit (998,935 tokens) is read and answered in 366 s.
+A prompt near the 1M limit (998,935 tokens) is read and answered in 366 s (engine 1.0).
 
 ### FP8 prompt chunks
 

@@ -35,21 +35,23 @@ struct Lay {
 };
 
 // FOLD: S > 1; KF: groups end inside a chunk (fold checked after each k16 step); PDL: slab mode; RDY: P1321's ready
-// mode (one grid, a programmatic dependent of the call's rotation: the CTA waits for its rows' counters)
-template <int K, int OUT, bool FOLD, bool KF, bool PDL, bool RDY = false>
-__global__ void __launch_bounds__(NTH, 2) kernel(TArgs a) {
+// mode (one grid, a programmatic dependent of the call's rotation: the CTA waits for its rows' counters; a P1403 member
+// with its operand given has none: rdy null, no wait). bid: the CTA's index in its call's grid (P1403: in its member's)
+template <int K, int OUT, bool FOLD, bool KF, bool PDL, bool RDY>
+__device__ __forceinline__ void body(const TArgs& a, const int bid) {
   if constexpr (PDL && !RDY) pdl_wait(), pdl_launch();  // this slab's xh is complete; the next slab's rotation may start
   if constexpr (RDY) pdl_launch();
   using C = Lay<K>;
   constexpr int A_ST = C::A_ST, STAGE = C::STAGE, TW = 8 * K, LW = lane_words<K>(), CH = 8 * TW / 4;
   extern __shared__ __align__(128) unsigned char sm[];
-  const int NB = a.out / 128, MB = (a.M + BM - 1) / BM, bid = blockIdx.x;
+  const int NB = a.out / 128, MB = (a.M + BM - 1) / BM;
   const int grp = bid / (GM * NB), fm = grp * GM, gm = min(MB - fm, GM), ig = bid % (GM * NB);
   const int nb = ig / gm, m0 = (fm + ig % gm) * BM;
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t4 = lane & 3;
   const int nkc = a.in / BK;
   const uint32_t* tb = a.t + size_t(nb) * a.bs;  // this column block's 8 tiles of a k tile are contiguous
-  if constexpr (RDY) tiled::rdy_wait(a, m0, BM);
+  if constexpr (RDY)
+    if (a.rdy) tiled::rdy_wait(a, m0, BM);
 
   auto load = [&](int c, int slot) {
     unsigned char* st = sm + slot * STAGE;
@@ -148,6 +150,28 @@ __global__ void __launch_bounds__(NTH, 2) kernel(TArgs a) {
   }
   if constexpr (RDY) tiled::rdy_done();
 }
+template <int K, int OUT, bool FOLD, bool KF, bool PDL, bool RDY = false>
+__global__ void __launch_bounds__(NTH, 2) kernel(TArgs a) {
+  body<K, OUT, FOLD, KF, PDL, RDY>(a, blockIdx.x);
+}
+// P1403 (p1403_pfn.cuh): the members of one exl3_linear_n call as one grid (members of one FOLD / KF form) — member
+// i's CTAs [c0[i], c0[i + 1]), each its own call's CTA bid − c0[i]
+struct TArgsN {
+  TArgs a[4];
+  int c0[5];
+  int n;
+};
+__device__ __forceinline__ int member_of(const TArgsN& p, int bid) {
+  int i = 0;
+#pragma unroll
+  for (int j = 1; j < 4; ++j) i += j < p.n && bid >= p.c0[j];
+  return i;
+}
+template <int K, int OUT, bool FOLD, bool KF, bool RDY>
+__global__ void __launch_bounds__(NTH, 2) kernel_n(const __grid_constant__ TArgsN p) {
+  const int i = member_of(p, blockIdx.x);
+  body<K, OUT, FOLD, KF, false, RDY>(p.a[i], blockIdx.x - p.c0[i]);
+}
 
 // xh of rows [0, gridDim.y) (exl3_rotate's values). In slab mode (launched as a programmatic dependent of the previous
 // slab's GEMM; x is older than both) it lets its GEMM launch at once and CTA (0, 0) exits only after the previous GEMM.
@@ -169,9 +193,16 @@ void set_smem() {
                                   Lay<K>::SMEM));
   CUDA_CHECK(cudaFuncSetAttribute(kernel<K, OUT, FOLD, KF, true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                   Lay<K>::SMEM));
-  if constexpr (tiled::rdy_form(K, OUT))  // P1321's ready mode (its forms only)
+  if constexpr (tiled::rdy_form(K, OUT)) {  // P1321's ready mode, P1403's grids (their forms only)
     CUDA_CHECK(cudaFuncSetAttribute(kernel<K, OUT, FOLD, KF, true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                     Lay<K>::SMEM));
+    if constexpr (OUT == kBF16) {
+      CUDA_CHECK(cudaFuncSetAttribute(kernel_n<K, OUT, FOLD, KF, true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                      Lay<K>::SMEM));
+      CUDA_CHECK(cudaFuncSetAttribute(kernel_n<K, OUT, FOLD, KF, false>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                      Lay<K>::SMEM));
+    }
+  }
 }
 template <int K, int OUT>
 void init_o() {

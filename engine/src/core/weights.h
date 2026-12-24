@@ -9,6 +9,9 @@
 //                   or for this rank's 1/W of the groups (s). Output field-major: field 0 of each kept group, then
 //                   field 1 … (e.g. heads:32:192r,256s, W 2 → field 0 of all 32 groups, then field 1 of this rank's 16)
 //   rng:b0,…,bW     dim0 rows [b_r, b_r+1) on rank r (W + 1 bounds; e.g. a table whose rows split by heads)
+//   rng<k>:b0,…,bW  the same along dim k ≥ 1: indices [b_r, b_r+1) of dim k on rank r, for every index of the dims
+//                   before it (all dims after it whole) — an uneven split of a later dim (e.g. FITQ streams
+//                   [96, N/16, W] of a pruned expert cut at 128-blocks of N = 6272: rng1:0,200,392 = 25 | 24 blocks)
 //   seg:n0,n1,…     dim0 = segments of n0, n1, … rows in this order (Σ = dim0), each split as d0 (rank r keeps rows
 //                   [r·n/W, (r+1)·n/W) of each); output segment by segment (e.g. a fused [q | k | v] projection)
 //   seg<k>:n0,n1,…  the same along dim k ≥ 1, for every index of the dims before it (all dims after it whole); e.g.

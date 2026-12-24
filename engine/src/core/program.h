@@ -49,7 +49,7 @@
 //          patch on, when they name one) run on this rank's half of each lane (Lanes::own); what a
 //          non-SP call then reads is all-gathered in place (one gather per run of SP ops, ≤ kAgMaxPieces buffers,
 //          ending a segment); a bf16 all-reduce whose result only SP ops read becomes a reduce-scatter (rank r's half
-//          gets the all-reduce's bytes). `own_first`: a row-wise non-SP op reading a gathered buffer runs on this
+//          gets the all-reduce's bytes) — an fp32 one too while its PColl::rs32 patch is on (P905). `own_first`: a row-wise non-SP op reading a gathered buffer runs on this
 //          rank's rows first, then — after the join — on the peer's.
 // Concurrent rows (P530): decode_path() (step.h) picks the decode plan for decode-kind steps up to its rows; an op's
 // side placement also needs M ≤ its side_rows (its side-stream workspace).
@@ -82,6 +82,11 @@ class PComm {
   virtual int world() const = 0;
   virtual int all_reduce(void* buf, size_t n, bool f32, cudaStream_t s, bool async) = 0;
   virtual int reduce_scatter(bf16* buf, size_t n, cudaStream_t s, bool async) = 0;
+  // P905 (PColl::rs32): buf [world·n] fp32, rank r's part as all_reduce leaves it. A stand-in without it: the
+  // all-reduce of the whole buffer (every part summed — a superset)
+  virtual int reduce_scatter_f32(float* buf, size_t n, cudaStream_t s, bool async) {
+    return all_reduce(buf, size_t(world()) * n, true, s, async);
+  }
   virtual int gather_rows(const AgPiece* p, int np, int M, cudaStream_t s, bool async) = 0;
   // PColl::xchg: gather_rows' rows [M] in world parts (Lanes::part) — each rank receives the other ranks' pieces of its
   // own part's rows only (Comm::exchange_rows). A stand-in without it: the gather (every row — a superset)
@@ -93,13 +98,14 @@ class PComm {
   // stand-in without one ignores it
   virtual void mark(const char* what, int i, cudaStream_t s) { (void)what, (void)i, (void)s; }
 };
-class CommP final : public PComm {  // the engine's: Comm (P075 tickets, P261 reduce-scatter, P076 row gathers)
+class CommP final : public PComm {  // the engine's: Comm (P075 tickets, P261 / P905 reduce-scatters, P076 row gathers)
  public:
   explicit CommP(Comm& c) : c_(c) {}
   int rank() const override { return c_.rank(); }
   int world() const override { return c_.world(); }
   int all_reduce(void* buf, size_t n, bool f32, cudaStream_t s, bool async) override;
   int reduce_scatter(bf16* buf, size_t n, cudaStream_t s, bool async) override;
+  int reduce_scatter_f32(float* buf, size_t n, cudaStream_t s, bool async) override;
   int gather_rows(const AgPiece* p, int np, int M, cudaStream_t s, bool async) override;
   int exchange_rows(const AgPiece* p, int np, int M, cudaStream_t s, bool async) override;
   void join(int t, cudaStream_t s) override { c_.join(t, s); }
@@ -138,6 +144,11 @@ struct PColl {
   // rows a later op's all-reduce carries in the same call (the op then writes into that buffer). Its buffers stay in
   // the op's reads / writes (conservative)
   int off = 0;
+  // kAllReduce with f32, lanes + sp: a patch id (patches.def; 0: none). While it is on, the fp32 all-reduce becomes an
+  // fp32 reduce-scatter (PComm::reduce_scatter_f32) under the bf16 rule — every later read of its buffer, until it is
+  // written again, by an SP op: rank r's part of each lane gets the all-reduce's bytes (the same fp32 adds), the others
+  // are not read (P905 sp_rs32)
+  int rs32 = 0;
 };
 struct POp {
   std::string name;

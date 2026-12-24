@@ -73,6 +73,21 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     a.sink = P<float>(sink), a.cs = P<float2>(cs), a.o = P<bf16>(o), a.ldo = o.stride(0);
     csa_attn(a, R(rows), int(rows.size(0)), prefill, P<float>(ws), size_t(ws.numel()) * 4, st());
   });
+  // P4760: the prefill kind with the wo_a operands instead of o — xh [4, rows, 4096] fp16, suh [4, 4096] fp16
+  m.def("attn_xh", [](torch::Tensor q, torch::Tensor staged, torch::Tensor ring, torch::Tensor comp, torch::Tensor idx,
+                      torch::Tensor cnt, torch::Tensor sink, torch::Tensor cs, torch::Tensor xh, torch::Tensor suh,
+                      torch::Tensor rows, torch::Tensor ws) {
+    CsaAttn a;
+    a.q = P<bf16>(q), a.ldq = q.stride(0), a.staged = P<uint8_t>(staged), a.ring = ring_of(ring);
+    a.comp = P<uint8_t>(comp), a.comp_stride = comp.numel() ? comp.stride(0) : 0;
+    a.idx = P<int>(idx), a.cnt = P<int>(cnt), a.ldi = idx.numel() ? int(idx.stride(0)) : kCsaListLd;
+    a.sink = P<float>(sink), a.cs = P<float2>(cs), a.o = nullptr;
+    TORCH_CHECK(xh.is_contiguous() && xh.size(0) == 4 && xh.size(2) == kOGroupIn && xh.scalar_type() == torch::kHalf, "xh");
+    TORCH_CHECK(suh.is_contiguous() && suh.size(0) == 4 && suh.size(1) == kOGroupIn && suh.scalar_type() == torch::kHalf, "suh");
+    a.xh = reinterpret_cast<half*>(xh.data_ptr()), a.xh_gs = xh.stride(0);
+    for (int j = 0; j < 4; j++) a.suh[j] = reinterpret_cast<const half*>(suh.data_ptr()) + j * kOGroupIn;
+    csa_attn(a, R(rows), int(rows.size(0)), true, P<float>(ws), size_t(ws.numel()) * 4, st());
+  });
   m.def("idx_q_prep", [](torch::Tensor qi, torch::Tensor wp, torch::Tensor rows, torch::Tensor cs, torch::Tensor q,
                          torch::Tensor w) {
     IdxQ iq;

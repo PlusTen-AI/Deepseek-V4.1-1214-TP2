@@ -255,6 +255,10 @@ class Engine {
   bf16 *qi_ = nullptr, *wp_ = nullptr;   // indexer: wq_b(qr) [R][4096] · weights_proj(x) [R][32]
   IdxQ iq_;                      // its queries [R][32][68] + weights [R][32]
   int *idx_ = nullptr, *cnt_ = nullptr;  // the latest index source's picks [R][512] / [R]
+  int* cnt16_ = nullptr;         // P4740: the index layers' counts below layer 20 in 16-byte rows [R][4] (the SP gather's)
+  uint8_t* rt_ = nullptr;        // P4741: the router's rows [R][64] (ids [6] at 0, weights [6] at 32: the SP gather's)
+  int* rid_ = nullptr;           // … the ids / weights as moe_route writes them and the experts read them [R][6]
+  float* rwt_ = nullptr;
   idxsel::Cand* blk_ = nullptr;  // layer 20's candidate blocks [R][2048] (read by 24 … 36)
   float2 *cs_win_ = nullptr, *cs_cmp_ = nullptr, *cs_grp_ = nullptr;  // the step's RoPE tables [R][32]
   float *ar_ = nullptr, *sd_ = nullptr;  // fp32 partials [R][5120]: attention out / MoE out (+ shared), the shared w2

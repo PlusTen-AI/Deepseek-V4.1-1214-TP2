@@ -55,6 +55,8 @@ ap.add_argument("--dsv41-pf", action="store_true", help="DeepSeek-V4.1's TP2 den
                 "calls: P1304 / P1314 × slabs / P1321 bits, µs, the chunk's sums")
 ap.add_argument("--pf-parts", action="store_true", help="--dsv41-pf: also the rotation alone and the GEMM alone a call")
 ap.add_argument("--pf-rot", action="store_true", help="--dsv41-pf: also P1321's rotation alone at M 4096 (bits, µs)")
+ap.add_argument("--pf-dense", action="store_true", help="P1402 exl3_pf2a (P1308's rule at every DSV41 shape: vs fp64, "
+                "bits, µs) and P1403 exl3_pfn (exl3_linear_n at the prefill kind, operand given: bits, µs) — DSV41 TP2")
 ap.add_argument("--dsv-var", default="dk2,dkt", help="--dsv41: the variants timed a call (every variant's bits are checked)")
 ap.add_argument("--dsv-ms", default="1,2,3,4,6,16,17,18,20,24", help="--dsv41: the rows (M) checked and timed")
 ap.add_argument("--dsv-groups", default="dk2+n,dk2+n+dkt", help="--dsv41: the op-group variants timed (40 layers)")
@@ -177,7 +179,7 @@ sys.path.insert(0, STAGE)
 import ext  # noqa: E402
 
 LOG = os.path.join(ext.CACHE, "exl3d-build.log")
-if a.dk or a.q8 or a.dsv41 or a.dsv41_pf:  # the library alone (no HY4 TU): its new paths against its current ones
+if a.dk or a.q8 or a.dsv41 or a.dsv41_pf or a.pf_dense:  # the library alone (no HY4 TU): its new paths against its current ones
     try:
         X = ext.load("exl3d", ["tests/bind/exl3d_k.cu"], log=LOG)
     except Exception:
@@ -1031,6 +1033,220 @@ def dsvpf_main():
             bt.append(f"{M}:{kernel_of(k >= 3072 and n >= 3072, v[0], M, v[1], n).replace(' + P1321', 'a')}")
         print(f"[pf] best {nm} (M:kernel, a = P1321): " + " ".join(bt))
 
+def pfd_main():
+    """--pf-dense: P1402 exl3_pf2a and P1403 exl3_pfn at DeepSeek-V4.1-Flash-1214's TP2 dense shapes (one rank; DSV41's
+    switches, P1321 on — the current calls are the base):
+    a. P1402 vs fp64 (y fp32, M 256: rms |Δ| / rms ref, max |Δ| / max |ref|, each row's max |Δ| / max |ref row| median
+       and max) beside the current rule (the dec chain: P1304 / P1314; wo_b P1308 already); P1402 bitwise: a row alone,
+       2 halves and rows [100, 300) == the whole (M 1901), slabs (P1321 off) == P1321, bf16 out == bf16(fp32)
+    b. P1403: each member == its own exl3_linear call, bitwise (P1402 off and on): groups qk (wq_a + wkv on x), sh13
+       (w1 + w3 on x), oa (wo_a × 4 on o's 4 column slices; and with each operand given as exl3_rotate's xh) at
+       M 4096 / 1901 / 640 / 123
+    c. µs a call (graph of back-to-back calls over weight copies, median of 5) at the chunk's lane rows: each shape
+       current vs P1402; each group single calls vs P1403 (oa: + operand given) — the chunk's sums (layers 0–19's 40 ×
+       4096-row lanes, 20–39's replay lanes), FLOP floor 103.2 TFLOPS"""
+    base = [True, True, True, True, True, False, False, True, True, True, True, False, True]  # DSV41 patches.def
+
+    def use(pf2a=False, pfn=False, pfa=True):
+        X.set_model(base + [True, True, True, True, True, pfa, pf2a, pfn])  # dk pf3 dk2 dkn dkt | pfa pf2a pfn
+
+    PEAK = 103.2e12
+    HAD = 0.088388347648
+    # name → (in, out, bits, output mode (1 bf16, 0 fp32), calls a lane-layer)
+    shapes = {"wq_a": (5120, 1280, 4, 1, 1), "wq_b": (1280, 16384, 4, 1, 1), "wkv": (5120, 512, 4, 1, 1),
+              "wo_a": (4096, 1024, 4, 1, 4), "wo_b": (4096, 5120, 4, 0, 1), "sh13": (5120, 1152, 4, 1, 2),
+              "sh2": (1152, 5120, 4, 0, 1), "iq_b": (1280, 4096, 6, 1, 0)}
+    calls = {4096: 40}
+    for kk in range(20):
+        R = 128 + (19 - kk) * 127
+        for m in (R - min(640, R), min(640, R)):
+            if m > 0:
+                calls[m] = calls.get(m, 0) + 1
+    MS = sorted(calls, reverse=True)
+    for wh, nm in ((2, "P1308 BM 128"), (7, "P1308 BM 128 ready"), (8, "P1308 BM 64 ready"), (9, "P1403 P1308 BM 128"),
+                   (10, "P1403 P1308 BM 64"), (11, "P1403 P1304"), (6, "P1321 rotation beside P1308"),
+                   (12, "P1403 rotation beside P1308")):
+        r = X.kinfo(wh)
+        print(f"[pfd] {nm}: {r[0]} registers, {r[1]} B dynamic + {r[4]} B static smem, {r[2]} CTAs an SM")
+    gx = torch.Generator(device=dev).manual_seed(25)
+    XP = {k: torch.randn(4096, k, generator=gx, device=dev).bfloat16() for k in (1152, 1280, 4096, 5120)}
+    O = torch.randn(4096, 16384, generator=gx, device=dev).bfloat16()  # attention output rows (4 wo_a slices)
+    W = {nm: gen(f"pfd {nm}", k, n, b) for nm, (k, n, b, _, _) in shapes.items()}
+    W["wo_a"] = [gen(f"pfd wo_a {j}", 4096, 1024, 4) for j in range(4)]
+    W["sh13"] = [gen(f"pfd sh {j}", 5120, 1152, 4) for j in range(2)]
+
+    def w1(nm):
+        return W[nm][0] if isinstance(W[nm], list) else W[nm]
+
+    # a. P1402 vs fp64 and its bits
+    for nm, (k, n, b, mode, _) in shapes.items():
+        Wt = w1(nm)
+        x = XP[k][:256]
+        xh = X.rotate(*Wt, x)
+        wp = X.reconstruct(*Wt, 0)
+        ref = fwht64(xh.double() @ wp.double()) * HAD * Wt[2].double()
+        del wp
+        out = {}
+        for tag, f in (("current", False), ("P1402", True)):
+            use(pf2a=f)
+            y = X.linear(*Wt, x, PF, 0).double()
+            d = (y - ref).abs()
+            rr = (d.amax(-1) / ref.abs().amax(-1)).float()
+            out[tag] = ((d.pow(2).mean().sqrt() / ref.pow(2).mean().sqrt()).item(), (d.max() / ref.abs().max()).item(),
+                        rr.median().item(), rr.max().item())
+        c, p = out["current"], out["P1402"]
+        ok = p[0] <= c[0] * 1.0001 and p[1] <= c[1] * 1.0001
+        print(f"[pfd] a {nm} K{b} {k}→{n} S {X.split(k, n)} vs fp64 (rms · max · row median · row max): current "
+              f"{c[0]:.3e} {c[1]:.3e} {c[2]:.3e} {c[3]:.3e} → P1402 {p[0]:.3e} {p[1]:.3e} {p[2]:.3e} {p[3]:.3e} "
+              f"(×{p[0] / c[0]:.2f} rms) {check(ok, f'pfd {nm} P1402 error <= current')}")
+        del ref, xh
+        use(pf2a=True)
+        xx = XP[k][:1901]
+        yw = X.linear(*Wt, xx, PF, 0)
+        res = [same(X.linear(*Wt, xx[100:101], PF, 0)[0], yw[100]),
+               same(torch.cat([X.linear(*Wt, xx[:950], PF, 0), X.linear(*Wt, xx[950:], PF, 0)]), yw),
+               same(X.linear(*Wt, xx[100:300], PF, 0), yw[100:300]),
+               same(X.linear(*Wt, xx, PF, 1), yw.bfloat16())]
+        use(pf2a=True, pfa=False)
+        res.append(same(X.linear(*Wt, xx, PF, 0), yw))
+        print(f"[pfd] a {nm} P1402 row / halves / 200 rows / bf16 / slabs == M 1901: "
+              f"{check(all(res), f'pfd {nm} P1402 invariance')} {res}")
+
+    # b. P1403 bits
+    def members(g, M, given=False):  # [ws], [xs], [ys], [xhs]
+        if g == "qk":
+            ms = [(W["wq_a"], XP[5120][:M]), (W["wkv"], XP[5120][:M])]
+        elif g == "sh13":
+            ms = [(W["sh13"][j], XP[5120][:M]) for j in range(2)]
+        else:
+            ms = [(W["wo_a"][j], O[:M, 4096 * j:4096 * (j + 1)]) for j in range(4)]
+        ys = [torch.empty(M, w[0].shape[1] * 16, dtype=torch.bfloat16, device=dev) for w, _ in ms]
+        xhs = [X.rotate(*w, xm) if given else torch.empty(0, dtype=torch.half, device=dev) for w, xm in ms]
+        return [list(w) for w, _ in ms], [xm for _, xm in ms], ys, xhs
+
+    for f in (False, True):
+        for g in ("qk", "sh13", "oa", "oa xh"):
+            res = []
+            for M in (4096, 1901, 640, 123):
+                ws_, xs, ys, xhs = members(g.split()[0], M, g.endswith("xh"))
+                use(pf2a=f)
+                refs = [X.linear(*w, xm, PF, 1) for w, xm in zip(ws_, xs)]
+                use(pf2a=f, pfn=True)
+                wsp = torch.full((X.ws_bytes_pfn(ws_, M) + 256,), 0xFF, dtype=torch.uint8, device=dev)
+                taken = X.into_nk(ws_, xs, ys, wsp, PF, xhs)
+                res.append(taken and all(same(y, r) for y, r in zip(ys, refs)))
+            print(f"[pfd] b P1403 {g} (P1402 {'on' if f else 'off'}) == own calls at M 4096 / 1901 / 640 / 123: "
+                  f"{check(all(res), f'pfd P1403 {g} P1402 {f}')} {res}")
+    if a.no_time:
+        return
+
+    # c. µs
+    def tg(fn, n, reps=5):
+        for i in range(n):
+            fn(i)
+        torch.cuda.synchronize()
+        st = torch.cuda.Stream()
+        gr = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(gr, stream=st):
+            for i in range(n):
+                fn(i)
+        gr.replay()
+        torch.cuda.synchronize()
+        ts = []
+        for _ in range(reps):
+            e0, e1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+            e0.record()
+            gr.replay()
+            e1.record()
+            e1.synchronize()
+            ts.append(e0.elapsed_time(e1) * 1000 / n)
+        del gr
+        return statistics.median(ts)
+
+    def copies(Wt, k, n, b):
+        nc = max(2, min(16, -(-64 * 2 ** 20 // (k * n * b // 8))))
+        return [Wt] + [tuple(t.clone() for t in Wt) for _ in range(nc - 1)]
+
+    T = {}
+    for nm, (k, n, b, mode, cnt) in shapes.items():
+        mats = copies(w1(nm), k, n, b)
+        nc = len(mats)
+        dt = torch.bfloat16 if mode == 1 else torch.float32
+        y = torch.empty(4096, n, dtype=dt, device=dev)
+        ws = torch.empty(X.ws_bytes(*mats[0], 4096) + 256, dtype=torch.uint8, device=dev)
+        for M in (MS if cnt else [4096]):
+            xs, ys = XP[k][:M], y[:M]
+            for tag, f in (("cur", False), ("P1402", True)):
+                use(pf2a=f)
+                T[(nm, tag, M)] = tg(lambda i: X.into(*mats[i % nc], xs, PF, mode, ys, ws), max(nc, 3))
+        fl = 2.0 * 4096 * k * n / PEAK * 1e6
+        print(f"[pfd] c {nm} M 4096: floor {fl:.1f} µs · current {T[(nm, 'cur', 4096)]:.1f} "
+              f"(×{T[(nm, 'cur', 4096)] / fl:.2f}) · P1402 {T[(nm, 'P1402', 4096)]:.1f} (×{T[(nm, 'P1402', 4096)] / fl:.2f})")
+        del mats, ws, y
+        torch.cuda.empty_cache()
+    G = {"qk": ["wq_a", "wkv"], "sh13": ["sh13", "sh13"], "oa": ["wo_a"] * 4}
+    for g in ("qk", "sh13", "oa"):
+        sets = []
+        for c in range(3):  # weight copies (groups cycled)
+            ms = members(g, 4096, False)[0]
+            sets.append([[t.clone() for t in w] for w in ms] if c else ms)
+        for M in MS:
+            _, xs, ys, _ = members(g, M, False)
+            xhs_g = members(g, M, True)[3] if g == "oa" else None
+            wsp = torch.empty(max(X.ws_bytes_pfn(sets[0], M), max(X.ws_bytes(*w, M) for w in sets[0])) + 256,
+                              dtype=torch.uint8, device=dev)
+            empt = [torch.empty(0, dtype=torch.half, device=dev)] * len(xs)
+            for f in (False, True):
+                tg_ = "P1402" if f else "cur"
+                use(pf2a=f)
+                T[(g, tg_ + " calls", M)] = tg(lambda i: [X.into(*w, xm, PF, 1, ym, wsp) for w, xm, ym in
+                                                       zip(sets[i % 3], xs, ys)], 3)
+                use(pf2a=f, pfn=True)
+                T[(g, tg_ + " P1403", M)] = tg(lambda i: X.into_nk(sets[i % 3], xs, ys, wsp, PF, empt), 3)
+                if xhs_g is not None:
+                    T[(g, tg_ + " P1403 xh", M)] = tg(lambda i: X.into_nk(sets[i % 3], xs, ys, wsp, PF, xhs_g), 3)
+            del wsp
+        cells = [f"{t} {T[(g, t, 4096)]:.1f}" for t in ("cur calls", "cur P1403", "P1402 calls", "P1402 P1403")
+                 + (("cur P1403 xh", "P1402 P1403 xh") if g == "oa" else ())]
+        print(f"[pfd] c group {g} M 4096 µs: " + " · ".join(cells))
+        del sets
+        torch.cuda.empty_cache()
+
+    def tsum(key, part):  # ms over the chunk (part: True layers 0–19, False 20–39, None both)
+        t = 0.0
+        for M, c in calls.items():
+            if part is not None and part != (M == 4096):
+                continue
+            t += c * key(M)
+        return t / 1e3
+    single = lambda tag: lambda M: sum(T[(nm, tag, M)] * shapes[nm][4] for nm in shapes if shapes[nm][4])  # noqa: E731
+    floor = lambda M: sum(2.0 * M * shapes[nm][0] * shapes[nm][1] / PEAK * 1e6 * shapes[nm][4] for nm in shapes)  # noqa: E731
+
+    def grouped(tag, xh):  # qk, sh13, oa as groups (P1403), wq_b / wo_b / sh2 single
+        def f(M):
+            t = sum(T[(nm, tag, M)] for nm in ("wq_b", "wo_b", "sh2"))
+            t += T[("qk", tag + " P1403", M)] + T[("sh13", tag + " P1403", M)]
+            return t + T[("oa", tag + (" P1403 xh" if xh else " P1403"), M)]
+        return f
+    arms = [("current", single("cur")), ("P1402", single("P1402")), ("current + P1403", grouped("cur", False)),
+            ("P1402 + P1403", grouped("P1402", False)), ("P1402 + P1403 + oa xh", grouped("P1402", True)),
+            ("current + P1403 + oa xh", grouped("cur", True))]
+    for part, lab in ((True, "layers 0–19"), (False, "layers 20–39"), (None, "chunk")):
+        fl = tsum(floor, part)
+        print(f"[pfd] c {lab} ms (wq_a wq_b wkv wo_a×4 wo_b sh13×2 sh2 a lane-layer): floor {fl:.1f} · " +
+              " · ".join(f"{n_} {tsum(k_, part):.1f} (×{tsum(k_, part) / fl:.2f})" for n_, k_ in arms))
+    print("[pfd] c iq_b M 4096 (6 calls in layers 0–19): current "
+          f"{T[('iq_b', 'cur', 4096)]:.1f} · P1402 {T[('iq_b', 'P1402', 4096)]:.1f} µs")
+    for nm in shapes:
+        if shapes[nm][4]:
+            print(f"[pfd] c {nm} chunk ms: current {tsum(lambda M: T[(nm, 'cur', M)] * shapes[nm][4], None):.1f} · "
+                  f"P1402 {tsum(lambda M: T[(nm, 'P1402', M)] * shapes[nm][4], None):.1f}")
+
+
+if a.pf_dense:
+    pfd_main()
+    print(f"[exl3d] {'FAIL: ' + '; '.join(FAIL) if FAIL else 'OK: all checks passed'}")
+    sys.exit(1 if FAIL else 0)
 if a.dsv41_pf:
     dsvpf_main()
     print(f"[exl3d] {'FAIL: ' + '; '.join(FAIL) if FAIL else 'OK: all checks passed'}")

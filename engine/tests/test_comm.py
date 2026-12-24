@@ -4,7 +4,9 @@
 Common (core/comm, kernels/comm through the engine's Comm; no weights): tools/common_check.sh runs --parts bits when
 kernels/comm, core/comm.* or core/transport.h change (TP2, beside test_frame); exit 1 when a bits check fails.
 Parts:
-  bits     all-reduce bf16 / fp32 (LL, fused, large paths; P077 on/off), row-piece all-gathers (P076, LL / fused /
+  bits     all-reduce bf16 / fp32 (LL, fused, large paths; P077 on/off), reduce-scatters bf16 (P261) / fp32 (P905)
+           (this rank's half against the expected sum and the all-reduce's own half; LL, fused, large by kernels and
+           by P131's copy engines, async P075; the peer's half left as sent), row-piece all-gathers (P076, LL / fused /
            large, plain and async P075) and P710 row exchanges (the pair's half-bytes form) against NCCL and the
            expected values — bitwise
   dec      the decode / verify step's collectives at M = 1 / 4 / 8: µs per call back-to-back and behind a weight-stream
@@ -168,6 +170,34 @@ if "bits" in PARTS:
         torch.cuda.synchronize()
         check(same(t, exp), f"all-reduce async {dt} n={n}")
     m.set_patch("rdma_ar", True)
+    # reduce-scatters (P261 bf16, P905 fp32): buf [2·h]; this rank's half == the expected sum == the all-reduce's
+    # bytes of that half (the old path), every transport path; RDMA leaves the peer's half as sent
+    ce0 = m.patch_on("rdma_ce")
+    for dt, h in [(torch.bfloat16, h) for h in (2048, 32 * 4096, 2048 * 5120)] + \
+                 [(torch.float32, h) for h in (1024, 1001, 32 * 8192, 2048 * 5120)]:
+        x0, x1 = gen(2 * h, 0, 5, dt), gen(2 * h, 1, 5, dt)
+        exp = (x0.float() + x1.float()).to(dt)
+        mine = x0 if a.rank == 0 else x1
+        own, peer = slice(a.rank * h, (a.rank + 1) * h), slice((1 - a.rank) * h, (2 - a.rank) * h)
+        t = mine.clone()
+        m.ar(t)  # the old path: the all-reduce of the whole buffer
+        torch.cuda.synchronize()
+        ref = t[own].clone()
+        for name, pat, async_ in (("nccl", {"rdma_ar": False}, False),
+                                  ("rdma", {"rdma_ar": True, "rdma_ce": False}, False),
+                                  ("rdma+ce", {"rdma_ar": True, "rdma_ce": True}, False),
+                                  ("rdma+ce async", {"rdma_ar": True, "rdma_ce": True}, True)):
+            for k, v in pat.items():
+                m.set_patch(k, v)
+            t = mine.clone()
+            m.join(m.rs(t, async_))
+            torch.cuda.synchronize()
+            check(same(t[own], exp[own]) and same(t[own], ref), f"reduce-scatter {dt} h={h} {name}")
+            if name != "nccl":
+                check(same(t[peer], mine[peer]), f"reduce-scatter {dt} h={h} {name}: the peer's half changed")
+        say(f"[bits] reduce-scatter {dt} h={h}: own half == all-reduce's ({'ok' if same(t[own], ref) else 'DIFF'})")
+    m.set_patch("rdma_ar", True)
+    m.set_patch("rdma_ce", ce0)
     # row-piece all-gathers: 3 pieces into 2 buffers (one shared), bf16 / fp32 / raw bytes; sentinel elsewhere
     for M, widths in ((1, (512, 2048, 1024)), (4, (512, 1024, 1024)), (64, (2048, 2048, 512)), (300, (4096, 1024, 2048)),
                       (2048, (2048, 2048, 1024))):

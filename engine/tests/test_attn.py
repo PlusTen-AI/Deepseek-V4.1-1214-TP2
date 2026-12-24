@@ -59,7 +59,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(HERE)), "tools",
 import attn_ref as A  # noqa: E402
 
 ap = argparse.ArgumentParser()
-ap.add_argument("--only", default="rope,qrope,kv,cmp,attn,idx,idxdec,deckeys,pf,pf32,mspf,ms")
+ap.add_argument("--only", default="rope,qrope,kv,cmp,attn,idx,idxdec,deckeys,pf,pf32,mspf,ms")  # (+ xh: P4760)
 ap.add_argument("--build", action="store_true", help="compile only")
 ap.add_argument("--reps", type=int, default=20)
 a = ap.parse_args()
@@ -90,7 +90,7 @@ def say(name, msg, ok=True):
 def bits(x, y):  # differing elements (bitwise)
     if x.dtype in (torch.float32, torch.int32):
         return int((x.contiguous().view(torch.int32) != y.contiguous().view(torch.int32)).sum())
-    if x.dtype == torch.bfloat16:
+    if x.dtype in (torch.bfloat16, torch.float16):
         return int((x.contiguous().view(torch.int16) != y.contiguous().view(torch.int16)).sum())
     return int((x != y).sum())
 
@@ -846,6 +846,56 @@ if "pf32" in ONLY:
             f"rows: P4612 median {r12.median().item():.2e} max {r12.max().item():.2e} → P4620 median "
             f"{r20.median().item():.2e} max {r20.max().item():.2e}; P4620 vs P4612 {err(out[4620], out[4612]):.2e}")
         del S, ref, out
+    pf_mode(4612)
+
+# ------------------------------------------------------------------------------------------------------------------ xh
+def rot_ref(o, suh):  # the EXL3 library's rot128 of bf16 rows o [M, 4·4096] with suh [4, 4096] → [4, M, 4096] fp16
+    M = o.shape[0]
+    v = o.float().view(M, 4, 4096).transpose(0, 1) * suh.float().view(4, 1, 4096)  # (fp32 products)
+    v = v.reshape(4, M, 32, 128)
+    s = 1
+    while s < 128:  # strides 1, 2, … 64: lo' = lo + hi, hi' = lo − hi (fp32, one op each)
+        w = v.view(4, M, 32, 128 // (2 * s), 2, s)
+        lo, hi = w[..., 0, :], w[..., 1, :]
+        v = torch.stack((lo + hi, lo - hi), dim=-2).reshape(4, M, 32, 128)
+        s *= 2
+    return (v * torch.tensor(0.088388347648, dtype=torch.float32, device=dev)).half().reshape(4, M, 4096)
+
+
+if "xh" in ONLY:  # P4760: the attention's xh == rot128 of its o, bitwise (P4619 and P4620), + ms at 4096 rows
+    suh = (torch.randn(4, 4096, generator=g, device=dev) * 0.5).half()
+    for P0, M, ratio, comp_on, tag in ((70001, 64, 2, True, "full lists"), (5000, 96, 2, False, "window only"),
+                                       (200, 560, 1, True, "560 rows r1")):
+        S = attn_setup(P0, M, ratio=ratio, comp_on=comp_on)
+        for mode in (4619, 4620):
+            pf_mode(mode)
+            o = attn_call(S, (0, M), prefill=True)
+            xh = torch.full((4, M + 5, 4096), float("nan"), dtype=torch.half, device=dev)
+            rows = torch.cat([S["rows"], torch.tensor([[0, -1, 0, 0, 0, 0]] * 5, dtype=I32, device=dev)])
+            pad = lambda t: torch.cat([t, torch.zeros(5, *t.shape[1:], dtype=t.dtype, device=dev)])  # noqa: E731
+            ws = torch.zeros(max(1, m.attn_ws_bytes(M + 5) // 4), dtype=F32, device=dev)
+            m.attn_xh(pad(S["q"]), S["st"], S["ring"], S["comp"], pad(S["idx"]) if S["idx"].numel() else EI,
+                      pad(S["cnt"]) if S["cnt"].numel() else EI, S["sink"], pad(S["cs"]), xh, suh, rows, ws)
+            ref = rot_ref(o, suh)
+            nb = bits(xh[:, :M], ref)
+            npad = int((xh[:, M:].view(torch.int16) != 0).sum())
+            say(f"P4760 xh {tag} P{mode} == rot128(o)", ("same bits" if not nb else f"DIFF {nb}") + f", padding {npad}",
+                not nb and not npad)
+        del S
+    xh = torch.zeros(4, 4096, 4096, dtype=torch.half, device=dev)
+    o = torch.zeros(4096, 32 * 512, dtype=BF16, device=dev)
+    wsa = torch.zeros(max(1, m.attn_ws_bytes(4096) // 4), dtype=F32, device=dev)
+    pf_mode(4619)
+    for P0 in (0, 131072):
+        S = attn_setup(P0, 4096)
+        t0 = timeit(lambda: m.attn(S["q"], S["st"], S["ring"], S["comp"], S["idx"], S["cnt"], S["sink"], S["cs"], o,
+                                   S["rows"], True, wsa))
+        t1 = timeit(lambda: m.attn_xh(S["q"], S["st"], S["ring"], S["comp"], S["idx"], S["cnt"], S["sink"], S["cs"], xh,
+                                      suh, S["rows"], wsa))
+        nb = bits(xh, rot_ref(o, suh))
+        say(f"ms pf 4096 rows @{P0} P4619 o → xh", f"{t0:.3f} → {t1:.3f} ms; xh == rot128(o) "
+            + ("same bits" if not nb else f"DIFF {nb}"), not nb)
+        del S
     pf_mode(4612)
 
 # -------------------------------------------------------------------------------------------------------------- mspf32

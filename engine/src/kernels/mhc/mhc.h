@@ -38,6 +38,11 @@ struct MhcPolicy {
   static constexpr bool kPrePrev = true;
   static constexpr bool kNormRounded = true;
 };
+// P4742 mhc_y32: the prompt chunks' MODE 3 boundary reading the fp32 all-reduced sum itself (mhc_lib kInF32: each value
+// rounded to bf16 as loaded — the bits of y = bf16(sum)), so no y is written before it
+struct MhcPolicy32 : MhcPolicy {
+  static constexpr bool kInF32 = true;
+};
 
 // one mixer (a sublayer boundary): the library's Mixer — fnq [5120 h][24][4 j] fp32, fnb (layer 0's / a drafter's first
 // attention mixer only), sb [27] (base, scale), nw [5120] (the norm of the sublayer after the boundary)
@@ -60,6 +65,10 @@ void mhc_first(const MhcW& m, const bf16* e, bf16* R, int r0, int M, float* post
                bool dec, cudaStream_t s);
 void mhc_boundary(const MhcW& m, const bf16* out, bf16* R, int r0, int M, float* post, float* comb, float* pre,
                   bf16* inp, bool dec, cudaStream_t s);
+// P4742: the same prompt-chunk boundary (pf2) with out the fp32 sum [·][5120] (MhcPolicy32) — mhc_boundary's bits on
+// y = bf16(out)
+void mhc_boundary32(const MhcW& m, const float* out, bf16* R, int r0, int M, float* post, float* comb, float* pre,
+                    bf16* inp, cudaStream_t s);
 void mhc_stored(const MhcW& m, bf16* R, int r0, int M, float* post, float* comb, float* pre, bf16* inp, bool dec,
                 cudaStream_t s);
 // post alone (R ← post(R, out)); pointers at the call's first row

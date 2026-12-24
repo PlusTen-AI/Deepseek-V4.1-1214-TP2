@@ -74,7 +74,7 @@ def read_table(path):
 
 def rank_bytes(r, rk):
     """bytes rank rk holds of this tensor, by the table's tp rule (the loader's grammar: rep · skip · own:k · d<k> (col,
-    row) · heads:G:<n><r|s>,… · rng:a,b,c · seg:a,b,… · csf:<rule> — counted at the stored size)"""
+    row) · heads:G:<n><r|s>,… · rng:a,b,c / rng<k>:a,b,c · seg:a,b,… / seg<k>:… · csf:<rule> — counted at the stored size)"""
     tp, d, n = r["tp"], r["dims"], r["nbytes"]
     if tp.startswith("csf:"):
         tp = tp[4:]
@@ -84,15 +84,16 @@ def rank_bytes(r, rk):
         return n
     if tp.startswith("own:"):
         return n if int(tp[4:]) == rk else 0
-    if re.fullmatch(r"d\d", tp) or tp in ("col", "row") or tp.startswith("seg:"):
+    if re.fullmatch(r"d\d", tp) or tp in ("col", "row") or re.match(r"seg\d*:", tp):
         return n // WORLD
     if tp.startswith("heads:"):
         _, g, fl = tp.split(":")
         g, fl = int(g), [(int(x[:-1]), x[-1]) for x in fl.split(",")]
         return sum(k * (g if s == "r" else g // WORLD) for k, s in fl) * (n // d[0])
-    if tp.startswith("rng:"):
-        a = [int(x) for x in tp[4:].split(",")]
-        return (a[rk + 1] - a[rk]) * (n // d[0])
+    m = re.fullmatch(r"rng(\d*):(.*)", tp)
+    if m:  # rng: (dim 0) / rng<k>: (dim k)
+        a = [int(x) for x in m.group(2).split(",")]
+        return (a[rk + 1] - a[rk]) * (n // d[int(m.group(1) or 0)])
     raise SystemExit(f"[floor] {r['name']}: unknown tp rule {tp}")
 
 

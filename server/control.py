@@ -28,8 +28,10 @@ has none to the ranks across the ring), and big copies (image, checkpoint, repo)
                                         model.download_rank; its words are the model's)
   --ablit (with start / restart / check / download) the model's uncensored variant: the settings its
                                         server/model.py ablit_sets(S) gives, under --set (a model without the hook
-                                        stops); the folder it names must be there (else the model's how), the files
-                                        its download_extra names are fetched by the start where missing
+                                        stops); the folder it names must be there (else the model's how; the model's
+                                        ablit_check looks further), the files its download_extra names are fetched
+                                        by the start where missing; download --ablit: the model's ablit_make makes
+                                        that folder, if it has one
   stop                                  both ranks down; their logs are kept in <work>/results/serve/ for 7 days;
                                         the server of whichever world runs here (the model's WORLDS: its container
                                         on this node — ./stop.sh is one for every world; world 1: serve-tp1/)
@@ -95,6 +97,13 @@ DOWNLOAD_EXTRA = getattr(model, "download_extra", None)
 # the nodes, the copy path, the image, the weights check), args = the words after `download` (--set taken out) → the
 # exit code. Without the hook such a model's download says that its parts are cut by the model's split tool
 DOWNLOAD_RANK = getattr(model, "download_rank", None)
+# MODEL (server/model.py ablit_check(ctl) / ablit_make(ctl, args), optional): --ablit's folder beyond its MARKER on this
+# node — ablit_check: the model's own look at it on the nodes once the MARKER is there (→ (what is wrong, "" = good; the
+# [ablit] line's words, "" = none)); ablit_make: ./start.sh download --ablit makes the folder where it is missing (args =
+# the words after `download`; → the exit code). Without them: the MARKER only, and download --ablit stops on a missing
+# folder as start does
+ABLIT_CHECK = getattr(model, "ablit_check", None)
+ABLIT_MAKE = getattr(model, "ablit_make", None)
 
 
 def q(s):
@@ -1190,6 +1199,9 @@ class Ctl:
             words.append(f"{key} = {fv}" + (" (--set)" if key in self.ablit_set else ""))
             if key == "paths.weights" and key not in self.ablit_set and not os.path.isfile(os.path.join(fv, MARKER)):
                 miss = f"{fv}: no checkpoint there on {self.host} (no {MARKER}) — {self.ablit_how}"
+        if not miss and ABLIT_CHECK:  # MODEL: ablit_check(ctl) — the model's look at the folder on the nodes
+            miss, more = ABLIT_CHECK(self)
+            words += [more] if more else []
         hr = self.holder or 0
         for x in ([] if miss or not DOWNLOAD_EXTRA else DOWNLOAD_EXTRA(self.S) or ()):
             have = self.sh(hr, f"test -f {q(os.path.join(self.S['paths']['weights'], x[3]))}").returncode == 0
@@ -1563,6 +1575,8 @@ def main(argv):
         c = Ctl(over, ablit)
     except settings.SettingsError as e:
         qlog.fail("start", str(e))
+    if cmd == "download" and c.ablit and ABLIT_MAKE:  # MODEL: ablit_make(ctl, args) — the folder made where missing
+        return ABLIT_MAKE(c, rest[1:]) or 0
     if cmd in ("start", "restart", "download"):
         c.ablit_ready()
     if cmd == "start":

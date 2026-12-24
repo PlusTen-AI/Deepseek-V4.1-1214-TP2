@@ -17,7 +17,9 @@
 // Check = true counts and places only ids in [0, E) (a pair without an expert is left out, as HY4's valid_e); false
 // trusts every id (ERNIE).
 // Scratch: hist [PC][E] int. Launch: plan_count<<<PC, 256>>>, plan_place<<<PC, E>>> (E a multiple of 32, ≤ 1024;
-// a chunk of ≤ 65535 pairs: P ≤ PC · 65535).
+// a chunk of ≤ 65535 pairs: P ≤ PC · 65535). PDL (template, default false): the kernel starts with P380's entry
+// (griddepcontrol.launch_dependents, then .wait) — for a launch with the programmatic stream serialization attribute
+// (e.g. kernels/misc/p380_pdl.cuh p380::launch); the rest the same instructions.
 #pragma once
 #include <cstdint>
 
@@ -32,8 +34,17 @@ __device__ __forceinline__ bool plan_ok(int e) {
   else return true;
 }
 
-template <int E, int PC, bool Check>
+template <bool PDL>
+__device__ __forceinline__ void plan_enter() {
+  if constexpr (PDL) {
+    asm volatile("griddepcontrol.launch_dependents;\n" :::);
+    asm volatile("griddepcontrol.wait;\n" ::: "memory");
+  }
+}
+
+template <int E, int PC, bool Check, bool PDL = false>
 __global__ void __launch_bounds__(256) plan_count(const int* __restrict__ ids, int P, int* hist) {
+  plan_enter<PDL>();
   __shared__ int c[E];
   for (int e = threadIdx.x; e < E; e += 256) c[e] = 0;
   __syncthreads();
@@ -46,10 +57,11 @@ __global__ void __launch_bounds__(256) plan_count(const int* __restrict__ ids, i
   for (int e = threadIdx.x; e < E; e += 256) hist[blockIdx.x * E + e] = c[e];
 }
 
-template <int E, int NP, int PC, bool Check, class Out>
+template <int E, int NP, int PC, bool Check, class Out, bool PDL = false>
 __global__ void __launch_bounds__(E) plan_place(const int* __restrict__ ids, int P, const int* __restrict__ hist,
                                                 Out out) {
   static_assert(E % 32 == 0 && E <= 1024, "a thread per expert");
+  plan_enter<PDL>();
   constexpr int NW = E / 32;
   __shared__ uint16_t h[NW][E];  // a sub-chunk's counts, then its bases inside the chunk's
   __shared__ int s_off[E], s_wc[NW], s_wn[NW], s_wa[NW];

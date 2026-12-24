@@ -49,22 +49,25 @@ __device__ __forceinline__ void mma0(float (&d)[4], const uint32_t (&a)[4], cons
       : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]), "f"(0.f));
 }
 
-// RDY: P1321's ready mode (one grid, a programmatic dependent of the call's rotation: the CTA waits for its rows)
-template <int K, int OUT, int BM, bool PDL, bool RDY = false>
-__global__ void __launch_bounds__(NTH, MINB) kernel(TArgs a) {
+// RDY: P1321's ready mode (one grid, a programmatic dependent of the call's rotation: the CTA waits for its rows; a
+// P1403 member with its operand given has no counters: rdy null, no wait). bid: the CTA's index in its call's grid
+// (P1403: in its member's part of the grid)
+template <int K, int OUT, int BM, bool PDL, bool RDY>
+__device__ __forceinline__ void body(const TArgs& a, const int bid) {
   if constexpr (PDL && !RDY) pdl_wait(), pdl_launch();  // this slab's xh is complete; the next slab's rotation may start
   if constexpr (RDY) pdl_launch();
   using C = Lay<K, BM>;
   constexpr int TW = C::TW, NT = C::NT, KT = C::KT, ST = C::ST, MI = C::MI, LW = lane_words<K>();
   constexpr int ACH = BK / 8, BCH = NT * TW / 4;  // 16-B pieces: a row's chunk of xh / a k tile's NT trellis tiles
   extern __shared__ __align__(128) unsigned char sm[];
-  const int NB = a.out / 128, MB = (a.M + BM - 1) / BM, bid = blockIdx.x;
+  const int NB = a.out / 128, MB = (a.M + BM - 1) / BM;
   const int grp = bid / (GM * NB), fm = grp * GM, gm = min(MB - fm, GM), ig = bid % (GM * NB);
   const int nb = ig / gm, m0 = (fm + ig % gm) * BM;
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t4 = lane & 3;
   const int nkc = a.in / BK;
   const uint32_t* tb = a.t + size_t(nb) * a.bs;  // this column block's 8 tiles of a k tile are contiguous
-  if constexpr (RDY) tiled::rdy_wait(a, m0, BM);
+  if constexpr (RDY)
+    if (a.rdy) tiled::rdy_wait(a, m0, BM);
 
   auto load = [&](int c, int slot) {
     unsigned char* st = sm + slot * C::STAGE;
@@ -162,6 +165,28 @@ __global__ void __launch_bounds__(NTH, MINB) kernel(TArgs a) {
   }
   if constexpr (RDY) tiled::rdy_done();
 }
+template <int K, int OUT, int BM, bool PDL, bool RDY = false>
+__global__ void __launch_bounds__(NTH, MINB) kernel(TArgs a) {
+  body<K, OUT, BM, PDL, RDY>(a, blockIdx.x);
+}
+// P1403 (p1403_pfn.cuh): the members of one exl3_linear_n call as one grid — member i's CTAs [c0[i], c0[i + 1]), each
+// its own call's CTA bid − c0[i] (RDY: a programmatic dependent of the members' rotation grid; else an ordinary launch)
+struct TArgsN {
+  TArgs a[4];
+  int c0[5];
+  int n;
+};
+__device__ __forceinline__ int member_of(const TArgsN& p, int bid) {
+  int i = 0;
+#pragma unroll
+  for (int j = 1; j < 4; ++j) i += j < p.n && bid >= p.c0[j];
+  return i;
+}
+template <int K, int OUT, int BM, bool RDY>
+__global__ void __launch_bounds__(NTH, MINB) kernel_n(const __grid_constant__ TArgsN p) {
+  const int i = member_of(p, blockIdx.x);
+  body<K, OUT, BM, false, RDY>(p.a[i], blockIdx.x - p.c0[i]);
+}
 
 template <int K, int OUT, int BM>
 void set1() {
@@ -169,9 +194,16 @@ void set1() {
                                   Lay<K, BM>::SMEM));
   CUDA_CHECK(cudaFuncSetAttribute(kernel<K, OUT, BM, true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                   Lay<K, BM>::SMEM));
-  if constexpr (tiled::rdy_form(K, OUT))  // P1321's ready mode (its forms only)
+  if constexpr (tiled::rdy_form(K, OUT)) {  // P1321's ready mode, P1403's grids (their forms only)
     CUDA_CHECK(cudaFuncSetAttribute(kernel<K, OUT, BM, true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                     Lay<K, BM>::SMEM));
+    if constexpr (OUT == kBF16) {
+      CUDA_CHECK(cudaFuncSetAttribute(kernel_n<K, OUT, BM, true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                      Lay<K, BM>::SMEM));
+      CUDA_CHECK(cudaFuncSetAttribute(kernel_n<K, OUT, BM, false>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                      Lay<K, BM>::SMEM));
+    }
+  }
 }
 template <int K>
 void init_k() {
@@ -228,7 +260,9 @@ void run_bm(const Exl3Lin& w, const XT* x, int M, int ldx, void* y, int ldy, cud
 // The shapes P1308 takes (shape only, never M: a shape's prefill rows keep one chain at every chunk size): in and out
 // both ≥ 3072 (attention gate / o_proj, dense FFN) — where it beats P1304 with the rotation included; the narrow or
 // short-k shapes (q_a, kv_a, q_b, indexer q, shared expert, latent down / up) expose more rotation here: P1304
-bool takes(const Exl3Lin& w) { return w.in >= 3072 && w.out >= 3072; }
+// P1402 exl3_pf2a (off by default): every shape of ≥ 3072 outputs, any in (DeepSeek-V4.1's q_b, shared down, indexer
+// q: short k, wide out — faster here with the rotation included; the narrow outputs stay P1304's, faster there)
+bool takes(const Exl3Lin& w) { return w.out >= 3072 && (w.in >= 3072 || exl3_model().pf2a); }
 
 // The call (prefill kind, any M; ws = xh [M, in] fp16)
 template <int K, class XT, int OUT>

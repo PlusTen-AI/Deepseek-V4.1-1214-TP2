@@ -6,9 +6,9 @@ and the link sampler (rank<R>.link.tsv + .ports; optional):
   wall / busy        the chunk's trace span and the main + side streams' op time (union of the op intervals)
   idle               the rest: waiting on a join of a collective (idle_coll, by the collective's kind and issuing op)
                      or host gaps (idle_host)
-  collectives        count, bytes, time by kind (A all-reduce, F fp32 all-reduce, R reduce-scatter, G gather,
-                     E row exchange, T all-to-all, N all-reduce + norm, Z put: core/comm.h), queueing before the comm
-                     stream takes one
+  collectives        count, bytes, time by kind (A all-reduce, F fp32 all-reduce, R reduce-scatter, S fp32
+                     reduce-scatter, G gather, E row exchange, T all-to-all, N all-reduce + norm, Z put: core/comm.h),
+                     queueing before the comm stream takes one
   overlap            compute × collectives, compute × link (ports busy), the link's time at half its line rate or more
   link               per port: GB, active ms, wire ms at --line-gbps (a port's line rate a direction), GB/s while active
   layers             per layer: span, busy, idle, the waits by collective, ms by op; its kind (below)

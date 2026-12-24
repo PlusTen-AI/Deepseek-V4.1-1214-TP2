@@ -73,6 +73,14 @@ std::vector<int> exl3d_kinfo(int which) {
   else if (which == 5) pf::init(), get(reinterpret_cast<const void*>(pf::kernel<4, kBF16, true, false, true, true>), pf::Lay<4>::SMEM, pf::NTH);
   else if (which == 7) pf2::init(), get(reinterpret_cast<const void*>(pf2::kernel<4, kBF16, 128, true, true>), pf2::Lay<4, 128>::SMEM, pf2::NTH);
 #endif
+#ifdef PLUS_EXL3_PF2A
+  // P1403: P1308's BM 64 ready mode, the members' grids (P1308 BM 128 / 64, P1304 folds at chunk ends), its rotation
+  else if (which == 8) pf2::init(), get(reinterpret_cast<const void*>(pf2::kernel<4, kBF16, 64, true, true>), pf2::Lay<4, 64>::SMEM, pf2::NTH);
+  else if (which == 9) pf2::init(), get(reinterpret_cast<const void*>(pf2::kernel_n<4, kBF16, 128, true>), pf2::Lay<4, 128>::SMEM, pf2::NTH);
+  else if (which == 10) pf2::init(), get(reinterpret_cast<const void*>(pf2::kernel_n<4, kBF16, 64, true>), pf2::Lay<4, 64>::SMEM, pf2::NTH);
+  else if (which == 11) pf::init(), get(reinterpret_cast<const void*>(pf::kernel_n<4, kBF16, true, false, true>), pf::Lay<4>::SMEM, pf::NTH);
+  else if (which == 12) get(reinterpret_cast<const void*>(pfn::rot_kernel<pfa::kStages1308>), 0, 128);
+#endif
   else get(reinterpret_cast<const void*>(pf::rot_kernel<bf16>), 0, 128);
   return {fa.numRegs, smem, nb, th, int(fa.sharedSizeBytes)};
 }
