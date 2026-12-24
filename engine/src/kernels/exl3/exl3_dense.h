@@ -20,7 +20,8 @@
 //     mid, mid_fr, mid_tk, P1304's tiles, tiled, P1313's and P1324's turned-over MMA) runs that chain: a row's bits
 //     never depend on M, the kernel or the other rows (batch invariant).
 //   kExl3Prefill (prompt chunks): with a workspace, at any M, the prefill kernels — the wide shapes (in and out ≥ 3072,
-//     Exl3Model::pf2: HY4 P1308) under the prefill rule: per output and 64-k piece one 4-MMA chain from +0, the pieces
+//     Exl3Model::pf2: HY4 P1308; out ≥ 3072 at any in with Exl3Model::pf2a, P1402) under the prefill rule: per
+//     output and 64-k piece one 4-MMA chain from +0, the pieces
 //     summed in order in fp32 (deterministic, any chunk / row order gives the same row; not the dec bits); the other
 //     shapes P1304's 64-row tiles (the dec chain, the dec bits). Without a workspace a call runs the dec chain.
 //   kExl3Prefill8 / kExl3PrefillF8 (prompt chunks under a model's prefill_8bit setting "int8" / "fp8"; lossy, no engine
@@ -57,7 +58,10 @@
 //     P1321 (off by default) the rotation ahead of one GEMM grid instead of slabs — P1304's kernel for P1304 / P1314's
 //     shapes, P1308's for its own: a persistent rotation grid in row-block order counting finished 64-row blocks, the
 //     GEMM a programmatic dependent whose CTAs wait for their rows' counts (p1321_pfa.cuh; x bf16, K 4 … 6, y fp32 /
-//     bf16, ≥ 1600 rows or ≥ 1280 outputs) — the same chains, same bits;
+//     bf16, ≥ 1600 rows or ≥ 1280 outputs) — the same chains, same bits; P1402 (off by default) P1308's prefill rule
+//     at every shape of ≥ 3072 outputs (its kernel and chain — new bits for the shapes it adds: the prefill rule); P1403 (off by default)
+//     exl3_linear_n at the prefill kind: the members as one rotation grid + one GEMM grid in P1321's ready mode (one
+//     kernel for all: P1308's or P1304's), an operand given (Exl3Call::xh) not rotated (p1403_pfn.cuh) — same bits;
 //   - PDL entry (Exl3Model::pdl: the weights requested before griddepcontrol.wait, x read / y written after it);
 //   - same-input pairs as one launch + finish epilogues (P1305 / P1306 / P1311: exl3_linear2 …);
 //   - graph-capturable: no host sync, no allocation, no global state written by a call (exl3_init() once before any
@@ -123,8 +127,13 @@ struct Exl3Model {
                          //   operand, 8 rows the B operand: 3 MMAs a tile and k step instead of 4) — same bits
   bool pfa = false;      // P1321 exl3_pfa: prefill kind, the rotation ahead of one GEMM grid (ready counters in ws)
                          //   instead of row slabs — P1304's kernel (P1304 / P1314's shapes), P1308's (p1321_pfa.cuh)
+  bool pf2a = false;     // P1402 exl3_pf2a: with pf2, P1308's prefill rule at every shape of ≥ 3072 outputs (any in)
+                         //   — a shape's prefill rows change bits once (the prefill rule: G1 --pf gates it)
+  bool pfn = false;      // P1403 exl3_pfn: exl3_linear_n at the prefill kind — one rotation grid, one GEMM grid for
+                         //   the members, an operand given (Exl3Call::xh) rotated by nobody (p1403_pfn.cuh) — same bits
 };
-#define PLUS_EXL3_PFA 1  // (tests/bind: a base library without Exl3Model::pfa)
+#define PLUS_EXL3_PFA 1   // (tests/bind: a base library without Exl3Model::pfa)
+#define PLUS_EXL3_PF2A 1  // (tests/bind: a base library without Exl3Model::pf2a / pfn, Exl3Call::xh)
 Exl3Model exl3_model();  // MODEL: kernels/exl3/exl3.cu (read at every launch: patch switches apply at once)
 
 constexpr int kExl3Fused = 16;   // rows of one fused-kernel CTA
@@ -180,6 +189,13 @@ bool exl3_linear_acc_bf16(const Exl3Lin& w, int kind, const bf16* x, int M, int 
 // false = not taken (switch off, prefill kind, no ws, a member outside P1313's shapes (S > 1, ≤ 16384 outputs) or of
 // other bits): nothing launched, the caller runs the members' exl3_linear calls. ws: exl3_ws_bytes_n of the members at
 // the call's M or more (0 when exl3_linear_n can never take them).
+// P1403 exl3_pfn (prefill kind kExl3Prefill, any M): the members as one rotation grid (P1321's, the members' pieces
+// in turn) and one GEMM grid (P1308's kernel when P1308 takes every member, P1304's when it takes none and the members
+// fold alike) in P1321's ready mode — each y bitwise exl3_linear(*w, kExl3Prefill, x, M, ldx, y, …, ldy) under the
+// same switches. A member with xh set has its operand given: xh [M, in] fp16 (row stride in), exl3_rotate's values of
+// that member's x (x unused) — its rows are not rotated, its CTAs do not wait (xh is older than the call). false = not
+// taken (switch off, no ws, K > 6, a member x not bf16 …): the caller runs the members' calls. ws: exl3_ws_bytes_pfn
+// of the members that are rotated (an xh member needs none) at the call's M or more.
 #define PLUS_EXL3_LINEAR_N 1  // (tests/bind: a base library without exl3_linear_n)
 struct Exl3Call {
   const Exl3Lin* w;
@@ -187,9 +203,11 @@ struct Exl3Call {
   int ldx;
   bf16* y;
   int ldy;
+  const half* xh = nullptr;  // P1403 (prefill kind): the member's operand given, [M, in] rows (x unused)
 };
 bool exl3_linear_n(const Exl3Call* c, int n, int kind, int M, cudaStream_t s, void* ws);
 size_t exl3_ws_bytes_n(const Exl3Lin* const* w, int n, int M);
+size_t exl3_ws_bytes_pfn(const Exl3Lin* const* w, int n, int M);  // P1403: the rotated members' xh + counters
 
 // Shared-memory opt-ins of every kernel; call once before any graph capture (calls do it lazily too)
 void exl3_init();

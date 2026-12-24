@@ -64,6 +64,12 @@ if P8 != "off" and P8 not in getattr(model, "PREFILL_8BIT", ()):
 PA8 = bool(sv.get("prefill_attn_fp8", False))
 if PA8 and not getattr(model, "PREFILL_ATTN_FP8", False):
     qlog.fail("serve", "server.prefill_attn_fp8: this model's engine has no FP8 prompt attention (set it false)")
+# server.fitq_act: "a16" (default) or a FITQ activation form this model's engine has ("a8", "a8_prefill" — MODEL:
+# server/model.py FITQ_ACT; none by default) — handed to init in cfg.extra["fitq_act"]
+FA = str(sv.get("fitq_act", "a16"))
+if FA != "a16" and FA not in getattr(model, "FITQ_ACT", ()):
+    qlog.fail("serve", f'server.fitq_act "{FA}": this model has '
+                       f'{", ".join(getattr(model, "FITQ_ACT", ())) or "no FITQ A8 form"} ("a16" = as the pack\'s values)')
 ND = dc.get("drafts", model.DRAFTS)
 lo, hi = getattr(model, "DRAFTS_RANGE", (model.DRAFTS, model.DRAFTS))
 if dc["draft"] and not lo <= ND <= hi:
@@ -274,7 +280,7 @@ def init_engine(eng, rank):
     """iface 1 init (D: every rank with its own rank) → the engine's facts, checked against this server's interface."""
     cfg = iface.cfg(a.model, a.table, rank, WORLD, head, cl["nccl_port"], sv["slots"], sv["context"],
                     max(sv["chunk"], LOGIT_ROWS), LOGIT_ROWS, KV_POOL, DRAFT, os.environ.get(names.env("LINKS"), ""),
-                    {**model.init_extra(S), "prefill_8bit": P8, "prefill_attn_fp8": PA8, "memory_hard_floor_gib": HARD,
+                    {**model.init_extra(S), "prefill_8bit": P8, "prefill_attn_fp8": PA8, "fitq_act": FA, "memory_hard_floor_gib": HARD,
                      "memory_rank0_gib": RANK0_GIB if HARD > 0 else 0.0, "memory_dip_gib": DIP_GIB if HARD > 0 else 0.0})
     facts = eng.init(cfg)
     try:

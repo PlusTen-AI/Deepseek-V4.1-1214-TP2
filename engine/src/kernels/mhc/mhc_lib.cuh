@@ -56,6 +56,11 @@
 //             same buffer before any chain reads them: the same bits. Why: on sm_121 the bulk copy is a driver routine
 //             (cpa_load's comment); this form links none.
 //
+// kInF32     (an optional policy member, default false): MODE 1 / 3's `in` (the sublayer output) points at fp32 values,
+//             each rounded to bf16 as it is loaded (rbf: the bits a separate f32 → bf16 pass gives, kernels/misc
+//             f32_to_bf16) — the boundary reads an fp32 all-reduce's sum and no y = bf16(sum) is written before it
+//             (DSV4.1 P4742). The rest of the call is the bf16 form's: the same bits. (The tail reads bf16 `in` only.)
+//
 // Workspace: chunk partials ws_off<P>(c, m) of absolute row m (6.5 KB a row; H 5120: 8.1 KB) + one ticket a row,
 // reserve<P>(rows) once at load (before any graph capture; policies of other shapes in one module: the largest);
 // a call on rows [r0, r0 + M) uses absolute rows r0 … — calls on disjoint row ranges may run concurrently, calls on
@@ -107,6 +112,10 @@ template <class P, class = void>
 struct norm_rounded_of : std::false_type {};
 template <class P>
 struct norm_rounded_of<P, std::void_t<decltype(P::kNormRounded)>> : std::integral_constant<bool, P::kNormRounded> {};
+template <class P, class = void>
+struct in_f32_of : std::false_type {};  // kInF32 (above)
+template <class P>
+struct in_f32_of<P, std::void_t<decltype(P::kInF32)>> : std::integral_constant<bool, P::kInF32> {};
 
 // a policy's shape
 template <class P>
@@ -401,6 +410,19 @@ __device__ __forceinline__ void pre_prev(const Args& a, int m, float (&pre)[4]) 
   }
 }
 
+// the sublayer output's dims h0 … h0 + 7 of row m as 8 bf16 (kInF32: 8 fp32 values rounded to bf16 as loaded — pack2,
+// round to nearest even each: rbf's bits)
+template <class P>
+__device__ __forceinline__ uint4 out8(const Args& a, int m, int h0) {
+  if constexpr (in_f32_of<P>::value) {
+    const float* ip = reinterpret_cast<const float*>(a.in) + (size_t)m * Shp<P>::kHidden + h0;
+    const float4 f0 = *reinterpret_cast<const float4*>(ip), f1 = *reinterpret_cast<const float4*>(ip + 4);
+    return make_uint4(pack2(f0.x, f0.y), pack2(f0.z, f0.w), pack2(f1.x, f1.y), pack2(f1.z, f1.w));
+  } else {
+    return *reinterpret_cast<const uint4*>(a.in + (size_t)m * Shp<P>::kHidden + h0);
+  }
+}
+
 // ---- the unit: row m, dims h0 … h0 + 7 of a chunk → v (x_q for q = 4(h0 + k) + j at v[4k + j]; MODE 2: v[k] = e) ------
 // MODE 1 / 3 write R' (the post) in place, MODE 2 writes R = [e, e, e, e] (not kEmbedFromR); chunks own disjoint dims.
 template <class P, int MODE>
@@ -419,7 +441,7 @@ __device__ __forceinline__ void make_unit(const Args& a, int m, int h0, float (&
     }
 #pragma unroll
     for (int j = 0; j < 4; j++) unpack8(*reinterpret_cast<const uint4*>(r + j * Shp<P>::kHidden + h0), xi[j]);
-    unpack8(*reinterpret_cast<const uint4*>(a.in + (size_t)m * Shp<P>::kHidden + h0), o);
+    unpack8(out8<P>(a, m, h0), o);
 #pragma unroll
     for (int j = 0; j < 4; j++) {
       uint32_t wv[4];
@@ -777,7 +799,7 @@ __device__ __forceinline__ void unit_load(const Args& a, int m, int h0, Unit& d)
 #pragma unroll
     for (int j = 0; j < 4; j++) d.r[j] = *reinterpret_cast<const uint4*>(r + j * Shp<P>::kHidden + h0);
     if constexpr (is_post(MODE)) {
-      d.o = *reinterpret_cast<const uint4*>(a.in + (size_t)m * Shp<P>::kHidden + h0);
+      d.o = out8<P>(a, m, h0);
 #pragma unroll
       for (int i = 0; i < 4; i++) d.cm[i] = reinterpret_cast<const float4*>(a.comb + (size_t)m * 16)[i];
       d.p = *reinterpret_cast<const float4*>(a.post + (size_t)m * 4);
@@ -1270,8 +1292,8 @@ inline Args make_args(const void* w, const float* sb, const bf16* nw, const bf16
   using S = Shp<P>;
   if (r0 < 0 || !g_ws || r0 + M > g_rows || ws_floats<P>(r0 + M) * 4 > g_ws_bytes)
     qlog::fail("mhc", "rows %d … %d beyond the %d reserved (mhc reserve at load)", r0, r0 + M - 1, g_rows);
-  const size_t o = size_t(r0);
-  Args a{w,           sb,           nw,  R ? R + o * S::kHcDim : nullptr, in ? in + o * S::kHidden : nullptr,
+  const size_t o = size_t(r0), io = o * S::kHidden * (in_f32_of<P>::value ? 2 : 1);  // (kInF32: 2 bf16 slots a value)
+  Args a{w,           sb,           nw,  R ? R + o * S::kHcDim : nullptr, in ? in + io : nullptr,
          post + o * 4, comb + o * 16, inp + o * S::kHidden, g_ws, g_cnt, M, r0};
   a.pre_in = pre_in ? pre_in + o * 4 : nullptr;
   a.pre_out = pre_out ? pre_out + o * 4 : nullptr;

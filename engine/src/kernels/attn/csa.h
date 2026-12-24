@@ -107,6 +107,13 @@ struct CsaAttn {
   const float2* cs = nullptr;   // [M][32] the inverse RoPE of the output (win: layers 0, 1; cmp: 2 … 39)
   bf16* o = nullptr;            // [M] rows of 32 heads × 512 at row stride ldo
   long ldo = 32 * 512;
+  // P4760 attn_xh (prefill kind under P4619 / P4620 only): instead of o, the operands of the 4 wo_a group slices —
+  // group j (heads 8j … 8j + 7 of the rank) as rows [M][4096] at xh + j·xh_gs (row stride 4096): the common EXL3
+  // library's rot128 of o's bf16 values (fp16(H128(o · suh[j]) · kHad), its fp32 steps in its order), the xh an
+  // exl3_linear call on o would make (exl3_linear_n takes it as Exl3Call::xh)
+  half* xh = nullptr;
+  long xh_gs = 0;
+  const half* suh[4] = {};  // wo_a[j].suh (4096 each)
 };
 // prefill = false: the chunk-fold kernel (latent dec.cuh k_dec + k_dec_fold: decode / verify bits, batch-invariant);
 // true: the one-pass kernel (pf.cuh k_pf: the prefill rule — deterministic, chunk-size invariant, its own tiling).

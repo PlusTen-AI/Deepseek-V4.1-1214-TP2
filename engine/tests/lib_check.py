@@ -10,7 +10,7 @@ base moves its pin (no weights, one GPU; the two builds ~2.5 min on a GB10).
   Mac, in a dev export of any engine:   python3 engine/tests/lib_check.py --agent <name> [--base <rev>]
       = --prep (scratch/lib_check/<rev>: tools/export.sh <this model> --common <rev>, this tree's tests/bind and ext.py
         laid over it), then tools/agent.sh <name> --gpu python3 engine/tests/lib_check.py --base <rev>
-  node (dev container, after --prep):  python3 engine/tests/lib_check.py [--base <rev>] [--only linear,gemm,idxsel,exl3,exl3d,ihc,mhc,gqa]
+  node (dev container, after --prep):  python3 engine/tests/lib_check.py [--base <rev>] [--only linear,gemm,idxsel,exl3,exl3d,fitqd,ihc,mhc,gqa]
       [--build: compile both builds only]
 Cases (each in both patch states):
   linear  kernels/linear (tests/bind/tune.cpp): bf16, MXFP8 W8A16, bf16 + the P013 12-bit copy, the 12-bit copy only
@@ -31,6 +31,10 @@ Cases (each in both patch states):
           / epilogue entries (K 8 M 8, K 5 M 32), an output row stride (ldy 2·out); "off" = every Exl3Model switch off
           (the base paths). A tree without the library (bases before it) builds and runs nothing for it: its cases
           are "new, no base"
+  fitqd   kernels/fitq (fitq_dense.h, tests/bind/fitqd.cpp + fitqd_k.cu; format kernels/expert/fmt_fitq.cuh): the FITQ
+          2.0 dense linear, fq3p5 / fq5 / fq6 (rot_out 128, and 1 at fq6) — A16 dec M 1 / 16 / 40, prefill M 200,
+          fp32 / bf16 / acc / ldy / no workspace, xh and q − c; A8 (FitqModel a8) at M 16 / 200; "off" = pdl off. New
+          since common-1.6.30: "new, no base" against older bases
   ihc     kernels/mhc ihc_lib.cuh (tests/bind/ihclib.cpp + ihclib_k.cu): the iHC boundary under Hy4's policy shape (D 3072,
           ε 1e-5) — sublayer pre <8> with / without the post step, the head <4>: base k_stats + k_finish at T 1 / 6 / 64 /
           65 / 300 / 4096, onepass (P2410) at T 65 / 300 / 4096, dec (P2411) at T 1 / 6 / 24 / 64, dec + norm (P2412) at
@@ -67,19 +71,20 @@ import zlib
 HERE = os.path.dirname(os.path.abspath(__file__))
 ENG = os.path.dirname(HERE)          # engine/
 TREE = os.path.dirname(ENG)          # the export (repo root)
-FAMS = ("linear", "gemm", "idxsel", "exl3", "exl3d", "ihc", "mhc", "gqa")
+FAMS = ("linear", "gemm", "idxsel", "exl3", "exl3d", "fitqd", "ihc", "mhc", "gqa")
 BUILD = {  # family → (binding, engine-relative sources): the same lists as the family's own test / tools/tune.py
     "linear": ("tune", ["src/kernels/linear/linear.cu", "src/core/weights.cc", "src/model/patches.cc"]),
     "gemm": ("gemmlib", ["tests/bind/gemmlib_inst.cu", "src/core/weights.cc"]),
     "idxsel": ("idxsel", ["tests/bind/idxsel_k.cu"]),
     "exl3": ("exl3lib", ["tests/bind/exl3lib_k.cu"]),
     "exl3d": ("exl3d", ["tests/bind/exl3d_k.cu"]),
+    "fitqd": ("fitqd", ["tests/bind/fitqd_k.cu"]),
     "ihc": ("ihclib", ["tests/bind/ihclib_k.cu"]),
     "mhc": ("mhcfam", ["tests/bind/mhcfam_k.cu"]),
     "gqa": ("gqalib", ["tests/bind/gqalib_k.cu", "tests/bind/gqalib_ergo.cu", "tests/bind/gqalib_ink.cu",
                        "tests/bind/gqalib_glim.cu"]),
 }
-LIB = {"exl3d": "kernels/exl3/exl3_dense.h", "ihc": "kernels/mhc/ihc_lib.cuh"}  # a family whose library a base may not have yet (then: skipped there)
+LIB = {"exl3d": "kernels/exl3/exl3_dense.h", "fitqd": "kernels/fitq/fitq_dense.h", "ihc": "kernels/mhc/ihc_lib.cuh"}  # a family whose library a base may not have yet (then: skipped there)
 # library paths this tool does not run, and where they are checked (printed with every run)
 ELSEWHERE = [
     ("kernels/expert fmt_nvfp4_a4 (W4A4) + pair_chain, kernels/moe_common (route / top-k / plan / chain / sync)",
@@ -513,6 +518,38 @@ def side():
             for op, nm in ((0, "linear2"), (1, "silu"), (2, "round"), (3, "acc_bf16")):
                 put(f"exl3d pair K {bits} M {M} {nm}", X.pair(op, list(A), list(B), x, DEC, y0=y0))
 
+    # ---- fitqd (the dense FITQ 2.0 linear) ----
+    def fitqd():
+        X = load("fitqd")
+        X.init()
+        for code, cv, W, unit, k, n, ro in (("fq3p5", 0x87, 28, 0.14546478, 1536, 384, 128),
+                                            ("fq5", 0x8A, 40, 0.03301749, 5632, 256, 128),
+                                            ("fq6", 0x8C, 48, 0.03549775, 5632, 256, 128), ("fq6", 0x8C, 48, 0.03549775, 5632, 384, 1)):
+            g = seed(f"fitqd {code} {k} {n} {ro}")
+            L = (torch.randint(-2**31, 2**31 - 1, (k // 16, n // 16, W), dtype=torch.int32, generator=g).to(dev),
+                 (torch.rand(n, generator=g) * 0.02 + 0.005).to(dev),
+                 (torch.randint(0, 2, (k,), generator=g) * 2 - 1).half().to(dev),
+                 ((torch.randint(0, 2, (n,), generator=g) * 2 - 1).half() if ro > 1 else torch.empty(0).half()).to(dev),
+                 cv, unit, ro)
+            x = torch.randn(200, k, generator=g).bfloat16().to(dev)
+            y0 = torch.randn(16, n, generator=g).to(dev)
+            lab = f"fitqd {code} {k}→{n} rot {ro}"
+            X.set_model(not a.off, False)
+            for kind, ms in ((0, (1, 16, 40)), (1, (200,))):
+                for M in ms:
+                    for mode in (0, 1):
+                        put(f"{lab} A16 {('dec', 'prefill')[kind]} M {M} {('fp32', 'bf16')[mode]}",
+                            X.linear(*L, x[:M], mode, None, kind, True, 0))
+            put(f"{lab} A16 dec M 16 acc", X.linear(*L, x[:16], 2, y0, 0, True, 0))
+            put(f"{lab} A16 dec M 16 ldy", X.linear(*L, x[:16], 0, None, 0, True, 2 * n))
+            put(f"{lab} A16 dec M 16 no workspace", X.linear(*L, x[:16], 0, None, 0, False, 0))
+            put(f"{lab} xh, q − c", [X.rotate(*L, x[:16]), X.reconstruct(*L)])
+            X.set_model(not a.off, True)
+            for kind, M in ((0, 16), (1, 200)):
+                put(f"{lab} A8 {('dec', 'prefill')[kind]} M {M}", X.linear(*L, x[:M], 0, None, kind, True, 0))
+            put(f"{lab} A8 operand", list(X.quant8(*L, x[:16])))
+            X.set_model(not a.off, False)
+
     # ---- ihc ----
     def ihc():
         m = load("ihc")
@@ -735,8 +772,8 @@ def side():
     for fam in ONLY:
         if fam in absent:
             continue
-        {"linear": linear, "gemm": gemm, "idxsel": idxsel, "exl3": exl3, "exl3d": exl3d, "ihc": ihc, "mhc": mhc,
-         "gqa": gqa}[fam]()
+        {"linear": linear, "gemm": gemm, "idxsel": idxsel, "exl3": exl3, "exl3d": exl3d, "fitqd": fitqd, "ihc": ihc,
+         "mhc": mhc, "gqa": gqa}[fam]()
     torch.cuda.synchronize()
     res["_s"] = round(time.time() - t, 1)
     with open(a.out, "w") as f:

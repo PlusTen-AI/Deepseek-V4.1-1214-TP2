@@ -28,7 +28,15 @@ all-reduce as an fp32 add, rank order).
   rule on the fp32 rotation (bitwise), the up / down F vs
   fp64 on the kernels' own operands × the e4m3 weights, the up epilogue's xd8 (bytes + s) vs torch on the raw F (expf
   ulps counted), dq == the CPU down epilogue on the raw F (bitwise); rows 0 / 4095 / 8191 alone, 2 × 4096 and a
-  poisoned repeat == 8192 (bitwise); out vs A16 (rel, information); then ms prefill 8192 A16 vs q8 (experts, all)"""
+  poisoned repeat == 8192 (bitwise); out vs A16 (rel, information); then ms prefill 8192 A16 vs q8 (experts, all)
+  --patches '+a,+b': these patches on for every check (1 … 6) — a same-bits prompt patch then meets the CPU / fp64 /
+  dec checks itself
+  --pf-ab 'a;b;a+b': after the checks (no section 7), each arm (patches joined by +) off vs on at prompt chunk 8192
+  (TP rank 0, EP rank 0): dq and out fp32 / bf16 bitwise, experts ms (graph, L2 flushed, median of 7) and the stage
+  split (moe_test_stages: rot | up | down) of the base and of each arm; the base's empty up grids alone
+  --route-tc: P4754 moe_route_tc (prefill rule): the logits vs fp64 (2048 rows; random rows and rows with outlier
+  channels) for the base chain and the tensor-core chain in fp32 ulps of Σ|x·w|, the top-6 vs the fp64 choice and
+  base vs tc (8192 rows), rows alone / 2 × 4096 == 8192 (bitwise), route ms base vs tc"""
 import argparse
 import json
 import os
@@ -58,6 +66,9 @@ ap.add_argument("--q", action="store_true", help="P2711 moe_dec_q only: off vs o
 ap.add_argument("--qm", default="1,2,3,4,6,12,24", help="--q: the real-routing widths (rows: the first M of ⌈M / 6⌉ windows)")
 ap.add_argument("--q8", action="store_true", help="the official precision (q8 Q8FU) only: its checks and prefill 8192 "
                 "ms A16 vs q8")
+ap.add_argument("--patches", default="", help="'+a,+b': patches on for every check")
+ap.add_argument("--pf-ab", default="", help="'a;b;a+b': prompt-chunk arms off vs on (bits, ms, stages)")
+ap.add_argument("--route-tc", action="store_true", help="P4754 moe_route_tc: precision vs fp64, routing, ms")
 a = ap.parse_args()
 
 t0 = time.time()
@@ -188,6 +199,9 @@ print(f"[moe] layers packed: main up {sorted(set(MAIN.ku))} down {sorted(set(MAI
       f"{m.scratch_bytes(0, 128) / 2**20:.1f} MiB ({time.time() - t1:.0f} s)", flush=True)
 
 Y = torch.randn(8192, H, device=dev, generator=gen).bfloat16()
+for _p in filter(None, a.patches.split(",")):
+    m.patch(_p.lstrip("+-"), not _p.startswith("-"))
+    print(f"[moe] patch {_p} for every check", flush=True)
 IMG = (torch.arange(8192, device=dev) % 5 == 2).to(torch.uint8)
 
 
@@ -778,6 +792,192 @@ y20 = Y[:20].contiguous()
 o20 = forward(4, y20, True)[2]
 ok(all(bits_eq(forward(4, y20[t:t + 1].contiguous(), True)[2], o20[t:t + 1]) for t in range(20)) and
    bits_eq(forward(4, y20, False)[2], o20), "drafter: dec rows alone == batched (20), dec == prefill kind — bitwise")
+
+
+# ---- --pf-ab / --route-tc: the prompt-chunk patches (P4750 …) ---------------------------------------------------------
+def set_arm(arm, on):
+    for nm_ in arm.split("+"):
+        m.patch(nm_, on)
+
+
+def pf_out(slot, ids, wts):  # experts + combine fp32 / bf16 at 8192 rows, dq
+    T = ids.shape[0]
+    m.poison(slot)
+    m.experts(slot, Y, ids, wts, False)
+    of = torch.empty(T, H, device=dev)
+    ob = torch.empty(T, H, dtype=torch.bfloat16, device=dev)
+    m.combine_into(slot, ids, EMPTY, of)
+    m.combine_into(slot, ids, EMPTY, ob)
+    return of, ob, m.dq(slot, T * LAY[slot].K)
+
+
+def stage_ms(slot, ids, wts):  # rot | up | down of one call (cumulative launch sets)
+    st_ = {}
+    for mk in (2, 6, 14):
+        m.stages(mk)
+        st_[mk] = timed(lambda: m.experts(slot, Y, ids, wts, False), 7)
+    m.stages(31)
+    return dict(rot=st_[2], up=st_[6] - st_[2], down=st_[14] - st_[6])
+
+
+def timed_ab(fn, arm, rounds=3, n=7):
+    """fn off vs on (arm's patches), each captured as its own graph, replays alternated: rounds × n each (L2 flushed
+    before each) → the two medians (µs)"""
+    gs = []
+    for on in (False, True):
+        set_arm(arm, on)
+        torch.cuda.synchronize()
+        s_ = torch.cuda.Stream()
+        s_.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(s_):
+            fn()
+        torch.cuda.current_stream().wait_stream(s_)
+        g_ = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g_):
+            fn()
+        gs.append(g_)
+    set_arm(arm, False)
+    ts = [[], []]
+    for _ in range(rounds):
+        for k_, g_ in enumerate(gs):
+            for _ in range(n):
+                torch.amax(flush, dim=0, out=fsink)
+                e0, e1 = torch.cuda.Event(True), torch.cuda.Event(True)
+                e0.record()
+                g_.replay()
+                e1.record()
+                torch.cuda.synchronize()
+                ts[k_].append(e0.elapsed_time(e1))
+    return statistics.median(ts[0]) * 1e3, statistics.median(ts[1]) * 1e3
+
+
+if a.pf_ab or a.route_tc:
+    for _p in filter(None, a.patches.split(",")):
+        m.patch(_p.lstrip("+-"), _p.startswith("-"))  # back to the defaults for the arms
+    arms = [x for x in a.pf_ab.split(";") if x]
+    for slot, tag in ((2, "TP"), (0, "EP")):
+        if not arms:
+            break
+        T, K = 8192, LAY[slot].K
+        ids, wts = route(slot, Y, False)
+        torch.cuda.synchronize()
+        nm_ = m.info(slot)[2]
+        tf = nm_ * 3 * 2 * H * LAY[slot].slots[slot]["ni"] / 1e12
+        base = pf_out(slot, ids, wts)
+        for arm in arms:
+            set_arm(arm, True)
+            got = pf_out(slot, ids, wts)
+            set_arm(arm, False)
+            eq = [bits_eq(x, y) for x, y in zip(base, got)]
+            ok(all(eq), f"{arm} {tag} prompt 8192: out fp32 / out bf16 / dq == off, bitwise {eq} "
+               f"({int((base[0] != got[0]).sum())} out values differ)")
+            del got
+        if slot != 2:
+            continue  # ms: TP rank 0 (the engine's split)
+        for arm in arms:  # experts off vs on alternated (3 rounds × 7), and the down alone the same way
+            t_off, t_on = timed_ab(lambda: m.experts(slot, Y, ids, wts, False), arm)
+            m.stages(8)
+            d_off, d_on = timed_ab(lambda: m.experts(slot, Y, ids, wts, False), arm)
+            m.stages(31)
+            print(f"[moe] pf-ab {tag} +{arm} (alternated, median of 21 each): experts {t_off / 1e3:.2f} → {t_on / 1e3:.2f} ms "
+                  f"({(t_on - t_off) / 1e3:+.2f}; FLOP floor {tf / TFS * 1e3:.2f}) · the down alone {d_off / 1e3:.2f} → "
+                  f"{d_on / 1e3:.2f} ms ({(d_on - d_off) / 1e3:+.2f})", flush=True)
+        del base
+    if a.route_tc:
+        t1 = time.time()
+        slot, T = 2, 8192
+        img = img_of(slot, T)
+        ids_b, w_b = route(slot, Y, False)
+        lp_b = m.logits(slot, T)
+        m.patch("moe_route_tc", True)
+        ids_t, w_t = route(slot, Y, False)
+        lp_t = m.logits(slot, T)
+        _ = route(slot, Y[:24].contiguous(), False)
+        lp_24 = m.logits(slot, 24)
+        _ = route(slot, Y[:4096].contiguous(), False)
+        lp_a = m.logits(slot, 4096)
+        _ = route(slot, Y[4096:].contiguous(), False, 4096)
+        lp_c = m.logits(slot, 4096)
+        ok(bits_eq(lp_24, lp_t[:24]) and bits_eq(torch.cat([lp_a, lp_c]), lp_t),
+           "route_tc: logits rows of 24 / 2 × 4096 == the same rows inside 8192 (bitwise: row-wise, batch invariant)")
+        ok(not bits_eq(lp_b, lp_t), "route_tc: the logits differ from the dec chain's (another sum order: the prefill rule)")
+        rt_b = rt_t = None
+        m.patch("moe_route_tc", False)
+        W64 = MAIN.router.double()
+        Wa = MAIN.router.double().abs()
+        bias, bias_vl = MAIN.bias.double(), MAIN.bias_vl.double()
+
+        def choose(l, rows):  # the official rule on fp64 logits → ids [n, 6], the 6th − 7th gap
+            sp = torch.where(l > 20, l, torch.log1p(torch.exp(l)))
+            sc_ = sp.sqrt() + torch.where(IMG[rows].bool()[:, None], bias_vl[None], bias[None])
+            v, i = torch.sort(sc_, dim=1, descending=True, stable=True)
+            return i[:, :6].sort(dim=1).values, (v[:, 5] - v[:, 6])
+
+        def prec(tag, y, n=2048):
+            for on in (False, True):
+                m.patch("moe_route_tc", on)
+                ii, _ = route(slot, y, False)
+                lp = m.logits(slot, y.shape[0])
+                if on:
+                    lpt, idt = lp, ii
+                else:
+                    lpb, idb = lp, ii
+            m.patch("moe_route_tc", False)
+            rows = torch.arange(n, device=dev)
+            yd = y[:n].double()
+            res, l64, sabs = {}, 0, 0
+            for h in range(2):
+                ks = slice(h * 2560, (h + 1) * 2560)
+                r64 = yd[:, ks] @ W64[:, ks].T
+                sab = yd[:, ks].abs() @ Wa[:, ks].T
+                l64, sabs = l64 + r64, sabs + sab
+                u = sab * 2.0 ** -24
+                for nm2, lp in (("base", lpb), ("tc", lpt)):
+                    e = (lp[:n, h].double() - r64).abs() / u.clamp_min(1e-300)
+                    res[(nm2, h)] = (float(e.max()), float(e.pow(2).mean().sqrt()), float(e.mean()))
+            u = sabs * 2.0 ** -24
+            full = {}
+            for nm2, lp in (("base", lpb), ("tc", lpt)):
+                lf = (lp[:n, 0] + lp[:n, 1]).double()  # route_row's fp32 add of the halves
+                e = (lf - l64).abs() / u
+                full[nm2] = (float(e.max()), float(e.pow(2).mean().sqrt()))
+            i64, gap = choose(l64, rows)
+            ib, it_ = idb[:n].long().sort(dim=1).values, idt[:n].long().sort(dim=1).values
+            db, dt = (ib != i64).any(1), (it_ != i64).any(1)
+            dbt = (idb.long().sort(dim=1).values != idt.long().sort(dim=1).values).any(1)
+            near = gap < 1e-6
+            print(f"[moe] route_tc {tag}: |logit − fp64| in fp32 ulps of Σ|x·w| (max / rms / mean) — half 0 base "
+                  f"{res[('base', 0)][0]:.2f} / {res[('base', 0)][1]:.3f} / {res[('base', 0)][2]:.3f}, tc {res[('tc', 0)][0]:.2f} / "
+                  f"{res[('tc', 0)][1]:.3f} / {res[('tc', 0)][2]:.3f}; half 1 base {res[('base', 1)][0]:.2f} / "
+                  f"{res[('base', 1)][1]:.3f} / {res[('base', 1)][2]:.3f}, tc {res[('tc', 1)][0]:.2f} / {res[('tc', 1)][1]:.3f} / "
+                  f"{res[('tc', 1)][2]:.3f}; full logit (halves added) base {full['base'][0]:.2f} / {full['base'][1]:.3f}, tc "
+                  f"{full['tc'][0]:.2f} / {full['tc'][1]:.3f}", flush=True)
+            print(f"[moe] route_tc {tag}: top-6 set ≠ the fp64 choice in {int(db.sum())} (base) / {int(dt.sum())} (tc) of {n} "
+                  f"rows; base ≠ tc in {int(dbt.sum())} of {y.shape[0]} rows; fp64 6th − 7th score gap < 1e-6 in "
+                  f"{int(near.sum())} rows (min gap {float(gap.min()):.2e}; rows ≠ fp64 among them base "
+                  f"{int((db & near).sum())}, tc {int((dt & near).sum())})", flush=True)
+            return max(res[('tc', 0)][1], res[('tc', 1)][1]) <= max(res[('base', 0)][1], res[('base', 1)][1]) and \
+                full['tc'][1] <= full['base'][1], int(dt.sum()) <= int(db.sum())
+
+        g2 = torch.Generator(device=dev).manual_seed(a.seed + 7)
+        yo = Y.float()
+        ch = torch.randperm(H, device=dev, generator=g2)[:8]
+        yo[:, ch] *= 40.0  # outlier channels (massive activations)
+        yo *= torch.exp(torch.randn(8192, 1, device=dev, generator=g2) * 0.5)  # row-norm spread
+        yo = yo.bfloat16().contiguous()
+        r1 = prec("random rows", Y)
+        r2 = prec("outlier rows", yo)
+        ok(r1[0] and r2[0], "route_tc: the tensor-core logits' rms error vs fp64 (each half, and the full logit) ≤ the "
+           "base chain's on both row sets")
+        ok(r1[1] and r2[1], "route_tc: top-6 sets ≠ fp64 for no more rows than the base chain (2048 rows, both sets)")
+        ids2, wts2 = torch.empty(T, 6, dtype=torch.int32, device=dev), torch.empty(T, 6, device=dev)
+        r_off, r_on = timed_ab(lambda: m.route_into(slot, Y, img, False, ids2, wts2), "moe_route_tc")
+        print(f"[moe] route_tc (alternated, median of 21 each): route (router + top-6 + plan) prefill 8192 "
+              f"{r_off / 1e3:.3f} → {r_on / 1e3:.3f} ms ({(r_on - r_off) / 1e3:+.3f}; tensor-core floor of the router "
+              f"{8192 * 384 * 5120 * 2 / TFS * 1e3:.3f} ms)", flush=True)
+        print(f"[moe] route_tc done ({time.time() - t1:.0f} s)", flush=True)
+    print(f"[moe] {'all ok' if not fails else 'FAILED: ' + '; '.join(fails)} ({time.time() - t0:.0f} s)")
+    sys.exit(1 if fails else 0)
 
 if a.no_time or fails:
     print(f"[moe] {'all ok' if not fails else 'FAILED: ' + '; '.join(fails)} ({time.time() - t0:.0f} s)")

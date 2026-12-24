@@ -161,6 +161,10 @@ class Transport {
   // all-reduce leaves it (the same sum, the same bits). The other parts: world 2 — this rank's partial, unchanged;
   // world > 2 — unspecified (a caller reads only its own part).
   virtual void reduce_scatter_bf16(bf16* buf, size_t n, cudaStream_t s) = 0;
+  // P905 (optional): the same in fp32 — buf [world·n] fp32, rank r's part [r·n, (r+1)·n) ends as all_reduce_f32 leaves
+  // it (the same fp32 sum, the same bits). This default is the all-reduce of the whole buffer (every part summed: a
+  // superset, the same sums); the pair (RdmaAR) sends only the peer's half
+  virtual void reduce_scatter_f32(float* buf, size_t n, cudaStream_t s) { all_reduce_f32(buf, size_t(world()) * n, s); }
   // P076: rows [M] of np ≤ kAgMaxPieces pieces: rank r's piece j of row m (from its src) lands at dst + m·dst_ld + off +
   // r·stride on every rank (the own part copied too). bg: issued under compute (P261 lanes) — no CTAs spinning on SMs
   // while the NIC moves large data

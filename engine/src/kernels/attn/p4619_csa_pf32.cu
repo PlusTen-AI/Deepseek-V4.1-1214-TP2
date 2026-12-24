@@ -344,6 +344,80 @@ __device__ __forceinline__ void pv_block(const uint8_t* cod, const uint8_t* scl,
   }
 }
 
+// P4760 attn_xh: a head's 16 values (dims dbase … +15, bf16 as stored) → the wo_a operand (the common EXL3 library's
+// rot128: x · suh, the butterflies of strides 1, 2, … 64 in that order — lo' = lo + hi, hi' = lo − hi, fp32 — then
+// fp16(· kHad)). Strides 1 … 8 in the thread, 16 / 32 across the lanes t (xor 1 / 2), 64 across the PV warp pair
+// (lw, lw ^ 1: the even warp holds dims 0 … 63 of the 128-block) through shared memory (the group's score handoff and
+// q areas, free between its last block and the next row's first barrier): each warp hands the other the 8 values it
+// needs and makes 8 of the 16 output pairs. Called by every warp of the group (its barriers).
+constexpr float kHadX = 0.088388347648f;  // fmt_exl3.cuh kHad
+__device__ __forceinline__ void xh_store(const Args& A, uint8_t* sm, int r, int hg, int hh, int lw, int dbase,
+                                         const uint32_t (&wv)[8], int bar_hg) {
+  const int lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3, j = 2 * hg + hh;
+  const half* su = (j == 0 ? A.a.suh[0] : j == 1 ? A.a.suh[1] : j == 2 ? A.a.suh[2] : A.a.suh[3]) + g * kD + dbase;
+  float v[16];
+#pragma unroll
+  for (int i = 0; i < 2; ++i) {
+    const uint4 sv = __ldg(reinterpret_cast<const uint4*>(su + 8 * i));
+    const uint32_t sw[4] = {sv.x, sv.y, sv.z, sv.w};
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+      const float2 sf = __half22float2(*reinterpret_cast<const __half2*>(&sw[q]));
+      v[8 * i + 2 * q] = __fmul_rn(latent::bf_lo(wv[4 * i + q]), sf.x);
+      v[8 * i + 2 * q + 1] = __fmul_rn(latent::bf_hi(wv[4 * i + q]), sf.y);
+    }
+  }
+#pragma unroll
+  for (int st = 1; st < 16; st <<= 1)
+#pragma unroll
+    for (int e = 0; e < 16; ++e)
+      if (!(e & st)) {
+        const float lo = v[e], hi = v[e + st];
+        v[e] = __fadd_rn(lo, hi);
+        v[e + st] = __fsub_rn(lo, hi);
+      }
+#pragma unroll
+  for (int m = 1; m <= 2; m <<= 1)
+#pragma unroll
+    for (int e = 0; e < 16; ++e) {
+      const float o = __shfl_xor_sync(0xffffffffu, v[e], m);
+      v[e] = (t & m) ? __fsub_rn(o, v[e]) : __fadd_rn(v[e], o);
+    }
+  // the pair's handoff: the odd warp's dims 0 … 7 to the even warp (area a), the even warp's 8 … 15 to the odd (area b);
+  // the even warp makes outputs e 0 … 7 of both halves, the odd e 8 … 15 (lo' = even + odd, hi' = even − odd)
+  const int slot = ((lw >> 1) * 32 + lane) * 8;
+  float* xa = reinterpret_cast<float*>(sm + kOffSx) + hg * (4 * 32 * 8) + slot;
+  float* xb = reinterpret_cast<float*>(sm + kOffQhi + hg * (2 * kQHi * 32 * 16)) + slot;
+  const bool odd = lw & 1;
+  if (hh) bar_sync(bar_hg, 256);  // the previous head half's handoff read
+  float* mine = odd ? xa : xb;
+  float hv[8];  // the values handed over (static indices: v stays in registers)
+#pragma unroll
+  for (int e = 0; e < 8; ++e) hv[e] = odd ? v[e] : v[8 + e];
+  *reinterpret_cast<float4*>(mine) = make_float4(hv[0], hv[1], hv[2], hv[3]);
+  *reinterpret_cast<float4*>(mine + 4) = make_float4(hv[4], hv[5], hv[6], hv[7]);
+  bar_sync(bar_hg, 256);
+  const float* theirs = odd ? xb : xa;
+  float p[8];
+  *reinterpret_cast<float4*>(p) = *reinterpret_cast<const float4*>(theirs);
+  *reinterpret_cast<float4*>(p + 4) = *reinterpret_cast<const float4*>(theirs + 4);
+  const int k0 = odd ? 8 : 0;  // this warp's outputs e = k0 … k0 + 7
+  uint32_t lo[4], hi[4];
+#pragma unroll
+  for (int e = 0; e < 8; e += 2) {
+    const float a0 = odd ? p[e] : v[e], b0 = odd ? v[8 + e] : p[e];  // the even warp's, the odd warp's value
+    const float a1 = odd ? p[e + 1] : v[e + 1], b1 = odd ? v[9 + e] : p[e + 1];
+    const half2 x = __floats2half2_rn(__fmul_rn(__fadd_rn(a0, b0), kHadX), __fmul_rn(__fadd_rn(a1, b1), kHadX));
+    const half2 y = __floats2half2_rn(__fmul_rn(__fsub_rn(a0, b0), kHadX), __fmul_rn(__fsub_rn(a1, b1), kHadX));
+    lo[e >> 1] = *reinterpret_cast<const uint32_t*>(&x);
+    hi[e >> 1] = *reinterpret_cast<const uint32_t*>(&y);
+  }
+  // the even warp's dims (lo') and the odd warp's (hi'): dbase of the even warp = this dbase − 64 · odd
+  half* dst = A.a.xh + (size_t)j * A.a.xh_gs + (size_t)r * kOGroupIn + g * kD + (dbase - 64 * odd) + k0;
+  *reinterpret_cast<uint4*>(dst) = make_uint4(lo[0], lo[1], lo[2], lo[3]);
+  *reinterpret_cast<uint4*>(dst + 64) = make_uint4(hi[0], hi[1], hi[2], hi[3]);
+}
+
 __device__ __forceinline__ uint32_t finish_pair(float x0, float x1, int d, const float2* tb) {
   x0 = latent::rbf(x0), x1 = latent::rbf(x1);
   if (d >= kNopeD) {
@@ -366,9 +440,15 @@ __global__ void __launch_bounds__(kThreads, 1) k_attn_pf32(Args A) {
   float* red_l = red_m + 4 * kHH;
   uint16_t* ps = reinterpret_cast<uint16_t*>(sm + kOffP) + hg * kHH * kPS;
   const uint4* qhi = reinterpret_cast<const uint4*>(sm + kOffQhi) + (hg * 2 + dg) * kQHi * 32 + lane;
-  // padding rows of this CTA's rows: o = 0
+  // padding rows of this CTA's rows: o = 0 (P4760: their operands, rot128(0) = +0)
   for (int r = blockIdx.x; r < A.M; r += gridDim.x) {
     if (A.rows[r].slot >= 0) continue;
+    if (A.a.xh) {
+      for (int i = tid; i < kHeadsR * kD / 8; i += kThreads)
+        reinterpret_cast<uint4*>(A.a.xh + (size_t)(i / (kOGroupIn / 8)) * A.a.xh_gs + (size_t)r * kOGroupIn)
+            [i % (kOGroupIn / 8)] = make_uint4(0, 0, 0, 0);
+      continue;
+    }
     uint4* dst = reinterpret_cast<uint4*>(A.a.o + (size_t)r * A.a.ldo);
     for (int i = tid; i < kHeadsR * kD / 8; i += kThreads) dst[i] = make_uint4(0, 0, 0, 0);
   }
@@ -546,10 +626,14 @@ __global__ void __launch_bounds__(kThreads, 1) k_attn_pf32(Args A) {
           wv[4 + i] = finish_pair(latent::final_o(o[2 * i][2 * hh + 1], aa, dd),
                                   latent::final_o(o[2 * i + 1][2 * hh + 1], aa, dd), dbase + 8 + 2 * i, tb);
         }
-        uint4* dst = reinterpret_cast<uint4*>(A.a.o + (size_t)cur.r * A.a.ldo + (size_t)(kHH * hg + g + 8 * hh) * kD +
-                                              dbase);
-        dst[0] = make_uint4(wv[0], wv[1], wv[2], wv[3]);
-        dst[1] = make_uint4(wv[4], wv[5], wv[6], wv[7]);
+        if (A.a.xh) {  // P4760: the wo_a operand of these values instead of o
+          xh_store(A, sm, cur.r, hg, hh, lw, dbase, wv, bar_hg);
+        } else {
+          uint4* dst = reinterpret_cast<uint4*>(A.a.o + (size_t)cur.r * A.a.ldo +
+                                                (size_t)(kHH * hg + g + 8 * hh) * kD + dbase);
+          dst[0] = make_uint4(wv[0], wv[1], wv[2], wv[3]);
+          dst[1] = make_uint4(wv[4], wv[5], wv[6], wv[7]);
+        }
       }
     }
     if (!nxt.nb) break;

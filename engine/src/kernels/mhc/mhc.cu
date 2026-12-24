@@ -64,6 +64,14 @@ void mhc_boundary(const MhcW& m, const bf16* out, bf16* R, int r0, int M, float*
   else lib::pf2<P, 3>(a, 4, false, s, cpa());
 }
 
+void mhc_boundary32(const MhcW& m, const float* out, bf16* R, int r0, int M, float* post, float* comb, float* pre,
+                    bf16* inp, cudaStream_t s) {
+  if (M <= 0) return;
+  const auto a = lib::make_args<MhcPolicy32>(m.fnq, m.sb, m.nw, reinterpret_cast<const bf16*>(out), R, r0, M, post, comb,
+                                             inp, pre, pre);
+  lib::pf2<MhcPolicy32, 3>(a, 4, false, s, cpa());
+}
+
 void mhc_stored(const MhcW& m, bf16* R, int r0, int M, float* post, float* comb, float* pre, bf16* inp, bool dec,
                 cudaStream_t s) {
   if (M <= 0) return;

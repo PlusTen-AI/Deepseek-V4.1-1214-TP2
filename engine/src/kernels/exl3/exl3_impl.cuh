@@ -377,6 +377,7 @@ void rotate(const Exl3Lin& w, const XT* x, int M, int ldx, half* xh, cudaStream_
 #include "kernels/exl3/p1313_dk.cuh"   // P1313 (dk::): dec kind ≤ 64 rows, rows rotated once, L2-prefetched stream
 #include "kernels/exl3/p1314_pf3.cuh"  // P1314 (pf3::): prefill kind, 128 × 128 CTAs of 128-row warps, same chain
 #include "kernels/exl3/p1321_pfa.cuh"  // P1321 (pfa::): prefill kind, the rotation ahead of one GEMM grid, same kernels
+#include "kernels/exl3/p1403_pfn.cuh"  // P1403 (pfn::): exl3_linear_n at the prefill kind, one rotation + one GEMM grid
 #include "kernels/exl3/q8_pf.cuh"      // kExl3Prefill8 / kExl3PrefillF8 (q8::): the 8-bit forms (fmt_exl3.cuh Q8I / Q8F)
 
 namespace PLUS_NS {
@@ -779,9 +780,22 @@ bool exl3_linear_acc_bf16(const Exl3Lin& w, int kind, const bf16* x, int M, int 
 // P1320 (p1313_dk.cuh run_n): false = not taken (switch off, prefill kind, no ws, a member outside P1313's shapes or of
 // other bits), nothing launched
 bool exl3_linear_n(const Exl3Call* c, int n, int kind, int M, cudaStream_t s, void* ws) {
+  if (kind == kExl3Prefill) {  // P1403 (p1403_pfn.cuh)
+    if (!exl3_model().pfn || !ws || n < 1 || n > pfn::kMax || M < 1) return false;
+    for (int i = 0; i < n; ++i) {
+      if (!c[i].w || !c[i].y || (!c[i].x && !c[i].xh)) return false;
+      check(*c[i].w);
+      if (c[i].w->bits != c[0].w->bits) return false;
+    }
+    bool taken = false;
+    by_k(c[0].w->bits, [&](auto k) {
+      if constexpr (tiled::rdy_form(decltype(k)::value, kBF16)) taken = pfn::run_n<decltype(k)::value>(c, n, M, s, ws);
+    });
+    return taken;
+  }
   if (kind != kExl3Dec || !exl3_model().dkn || !ws || n < 1 || n > dk::kMaxN || M < 1 || M > dk::kMaxRows) return false;
   for (int i = 0; i < n; ++i) {
-    if (!c[i].w || !c[i].x || !c[i].y) return false;
+    if (!c[i].w || !c[i].x || !c[i].y || c[i].xh) return false;
     check(*c[i].w);
     if (!dk::shape_ok(*c[i].w, M) || c[i].w->bits != c[0].w->bits) return false;
   }
@@ -793,6 +807,10 @@ size_t exl3_ws_bytes_n(const Exl3Lin* const* w, int n, int M) {
   for (int i = 0; i < n; ++i)
     if (!dk::shape_ok(*w[i], 1)) return 0;  // exl3_linear_n never takes such a call
   return dk::ws_bytes_n(w, n, M);
+}
+size_t exl3_ws_bytes_pfn(const Exl3Lin* const* w, int n, int M) {
+  if (n < 1 || n > pfn::kMax) qlog::fail("exl3", "exl3_ws_bytes_pfn: %d members", n);
+  return pfn::ws_bytes(w, n, M);
 }
 
 void exl3_init() { tiled::init(), pf::init(), pf2::init(), fr::init(), pf3::init(), q8::init(); }

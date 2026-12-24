@@ -64,7 +64,9 @@ std::pair<torch::Tensor, void*> out_buf(int M, int out, int ld, int off, at::Ten
 // switches in exl3_dense.h's order (pdl nocl deep fin pf pair epi w2 pf2 mid mid_fr mid_pair mid_tk | dk pf3 |
 // dk2 dkn | dkt | pfa): 13 (P1300–P1312; the others keep the library's defaults, off), 15, 17, 18 or 19
 void set_model(std::vector<bool> s) {
-#if defined(PLUS_EXL3_PFA)
+#if defined(PLUS_EXL3_PF2A)
+  constexpr size_t NS = 21;
+#elif defined(PLUS_EXL3_PFA)
   constexpr size_t NS = 19;
 #elif defined(PLUS_EXL3_DK16)
   constexpr size_t NS = 18;  // a base library without P1321
@@ -73,8 +75,8 @@ void set_model(std::vector<bool> s) {
 #else
   constexpr size_t NS = 15;  // a base library without P1319 / P1320
 #endif
-  TORCH_CHECK(s.size() == 13 || s.size() == 15 || s.size() == 17 || s.size() == 18 || s.size() == 19,
-              "13, 15, 17, 18 or 19 switches");
+  TORCH_CHECK(s.size() == 13 || s.size() == 15 || s.size() == 17 || s.size() == 18 || s.size() == 19 || s.size() == 21,
+              "13, 15, 17, 18, 19 or 21 switches");
   TORCH_CHECK(s.size() <= NS, "the library has ", NS, " switches");
   P::Exl3Model m;
   bool* f[NS] = {&m.pdl, &m.nocl, &m.deep, &m.fin, &m.pf, &m.pair, &m.epi, &m.w2, &m.pf2, &m.mid, &m.mid_fr, &m.mid_pair,
@@ -87,6 +89,9 @@ void set_model(std::vector<bool> s) {
 #endif
 #ifdef PLUS_EXL3_PFA
                  , &m.pfa
+#endif
+#ifdef PLUS_EXL3_PF2A
+                 , &m.pf2a, &m.pfn
 #endif
   };
   for (size_t i = 0; i < s.size(); ++i) *f[i] = s[i];
@@ -194,6 +199,42 @@ bool into_n(std::vector<std::vector<torch::Tensor>> ws, std::vector<torch::Tenso
   }
   return P::exl3_linear_n(c.data(), n, 0, M, cur(), wsp.numel() ? wsp.data_ptr() : nullptr);
 }
+#ifdef PLUS_EXL3_PF2A
+// P1403: exl3_linear_n at a kind (1: the prefill kind), members as into_n, xhs[i] the member's operand given (an empty
+// tensor: x rotated by the call) — [M, in] fp16 contiguous
+bool into_nk(std::vector<std::vector<torch::Tensor>> ws, std::vector<torch::Tensor> xs, std::vector<torch::Tensor> ys,
+             torch::Tensor wsp, int kind, std::vector<torch::Tensor> xhs) {
+  const int n = int(ws.size());
+  TORCH_CHECK(n >= 1 && n <= 4 && int(xs.size()) == n && int(ys.size()) == n && int(xhs.size()) == n, "1 … 4 members");
+  std::vector<P::Exl3Lin> w(n);
+  std::vector<P::Exl3Call> c(n);
+  const int M = int(ys[0].size(0));
+  for (int i = 0; i < n; ++i) {
+    w[i] = lin(ws[i][0], ws[i][1], ws[i][2]);
+    TORCH_CHECK(ys[i].stride(1) == 1 && ys[i].size(1) == w[i].out && ys[i].size(0) == M &&
+                ys[i].scalar_type() == torch::kBFloat16, "y [M, out] bf16");
+    const bool given = xhs[i].numel() > 0;
+    if (given) {
+      TORCH_CHECK(xhs[i].is_contiguous() && xhs[i].size(0) == M && xhs[i].size(1) == w[i].in &&
+                  xhs[i].scalar_type() == torch::kHalf, "xh [M, in] fp16");
+    } else {
+      TORCH_CHECK(xs[i].stride(1) == 1 && xs[i].size(1) == w[i].in && xs[i].size(0) == M &&
+                  xs[i].scalar_type() == torch::kBFloat16, "x [M, in] bf16");
+    }
+    c[i] = P::Exl3Call{&w[i], given ? nullptr : reinterpret_cast<const bf16*>(xs[i].data_ptr()),
+                       given ? 0 : int(xs[i].stride(0)), reinterpret_cast<bf16*>(ys[i].data_ptr()), int(ys[i].stride(0)),
+                       given ? reinterpret_cast<const half*>(xhs[i].data_ptr()) : nullptr};
+  }
+  return P::exl3_linear_n(c.data(), n, kind, M, cur(), wsp.numel() ? wsp.data_ptr() : nullptr);
+}
+int64_t ws_bytes_pfn(std::vector<std::vector<torch::Tensor>> ws, int M) {
+  std::vector<P::Exl3Lin> w;
+  for (auto& t : ws) w.push_back(lin(t[0], t[1], t[2]));
+  std::vector<const P::Exl3Lin*> p;
+  for (auto& x : w) p.push_back(&x);
+  return int64_t(P::exl3_ws_bytes_pfn(p.data(), int(p.size()), M));
+}
+#endif
 int64_t ws_bytes_n(std::vector<std::vector<torch::Tensor>> ws, int M) {
   std::vector<P::Exl3Lin> w;
   for (auto& t : ws) w.push_back(lin(t[0], t[1], t[2]));
@@ -360,6 +401,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 #ifdef PLUS_EXL3_LINEAR_N
   m.def("into_n", &into_n);
   m.def("ws_bytes_n", &ws_bytes_n);
+#ifdef PLUS_EXL3_PF2A
+  m.def("into_nk", &into_nk);
+  m.def("ws_bytes_pfn", &ws_bytes_pfn);
+#endif
 #endif
 #ifdef EXL3D_Q8
   m.def("rotate8", &rotate8);

@@ -41,6 +41,8 @@
 // anything (counters included), so it only hides the launch gap; results unchanged.
 // P261 sp_resid — reduce-scatter of two equal halves: the all-reduce's path with a separate source — each rank sends
 // the peer's half and adds the received half into its own (the same bf16(float(a) + float(b)) per element).
+// P905 sp_rs32 — the same reduce-scatter on the fp32 path (reduce_scatter_f32: the fp32 add of all_reduce_f32 per
+// element, half the bytes on the link).
 // Small calls (decode / verify; per-call phases measured with probe(), test_comm.py dec — ~2 µs GPU start → doorbell,
 // 4–6 µs doorbell → the peer's data on the GPU, ~1 µs to the next kernel):
 // P118 ar_bf_post — a chunk's data WRITE and flag WRITE (fused / large paths) as two single-WQE posts: libmlx5 sends a lone WQE
@@ -103,6 +105,9 @@ class RdmaAR final : public Transport {  // "pair": world 2 (core/transport.h)
   void all_reduce_f32(float* buf, size_t n, cudaStream_t s) override;  // fp32 adds (max_elems counts bf16)
   // P261: buf [2·n] bf16; rank r's half [r·n, (r+1)·n) ← its own + the peer's (the peer's half is sent, not changed)
   void reduce_scatter_bf16(bf16* buf, size_t n, cudaStream_t s) override;
+  // P905: buf [2·n] fp32; rank r's half ← its own + the peer's (fp32 adds: all_reduce_f32's bits; the peer's half is
+  // sent, not changed) — P261's form on the fp32 path (2 bf16 slots an element)
+  void reduce_scatter_f32(float* buf, size_t n, cudaStream_t s) override;
   // P076: rows [M] of np ≤ kAgMaxPieces pieces (rows split in several calls when a call exceeds the staging).
   // bg (P261: gathers under compute): the one-kernel fused path only up to 1 MiB, as the all-reduce — above it the
   // large path, so no CTAs sit on SMs (spinning, at the comm stream's priority) while the NIC moves the data

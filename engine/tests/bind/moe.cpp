@@ -281,5 +281,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("xh_bytes", [](int s, int64_t n) { return scratch_bytes_view(ns::moe_xh(g_s[sl(s)]), n); });
   m.def("xd_bytes", [](int s, int64_t n) { return scratch_bytes_view(ns::moe_xd(g_s[sl(s)]), n); });
   m.def("patch", [](const std::string& name, bool on) { ns::patch::set(name, on); });
+  m.def("stages", [](int mask) { ns::moe_test_stages(mask); });
   m.def("q_words", [](int ni, int k2) { return ns::moe_q_words(ni, k2); });
 }

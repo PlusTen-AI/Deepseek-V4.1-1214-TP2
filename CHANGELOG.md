@@ -2,6 +2,11 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.0.13 — 2026-12-25
+- prefill, layers 0–19 of a prompt chunk: the per-row work both nodes repeated is split between them (the mHC boundaries, the Engram gate, the router, the attention's q_a + kv rows, the indexer of layers 2 / 8 / 14; P261 with P4740–P4743), the attention's and the MoE's fp32 sums reduce-scattered there instead of all-reduced (P905), and the shared expert's w1 + w3 and the four wo_a slices one grouped call each with wo_a's input rotation done at the end of the attention (P1403, P4760): an 8,192-token chunk 2,590 → 2,272 ms at position 0 and 2,825 → 2,426 ms at 131,072; the same bits (outputs unchanged), decode unchanged
+- common: the fp32 reduce-scatter (P905), the mHC library's fp32 input, the EXL3 prefill rule at every shape of ≥ 3072 outputs (P1402; off here — it fails the correctness gate's noise floor on short prompts) and grouped prompt calls (P1403), all off by default; other engines' outputs unchanged
+- image `dsv41-plus:7cf8afc4` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.0.12 — 2026-12-24
 - common: 12-23 speed work: faster common kernels (same bits), DeltaProduct prefill in the official chunk form, decode attention key split; release.sh skips unreleased engines
 - image `dsv41-plus:7cf8afc4` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)

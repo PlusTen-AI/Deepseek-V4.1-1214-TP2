@@ -95,6 +95,13 @@ prefill_8bit = "off"
 # (server/model.py PREFILL_ATTN_FP8; others refuse to start). Lossy as prefill_8bit; the reply's tokens as before.
 # A model that offers either states its measured loss (KL) and gain beside its defaults in serve.model.toml.
 prefill_attn_fp8 = false
+# FITQ 2.0 linears and routed experts (kernels/fitq): "a16" = activations as 16-bit values (the pack's values exactly,
+# fp32 sums), "a8" = activations int8 per (row, 128-block) on the int8 tensor cores in every step (b12x's A8 contract,
+# kernels/fitq/fitq_dense.h) or "a8_prefill" = the same in prompt chunks only (verify / draft / decode as "a16") where
+# the model's engine has it (server/model.py FITQ_ACT; others refuse to start). Lossy as prefill_8bit ("a8": in decode
+# too, every token's numbers change; "a8_prefill": the prompt's, as prefill_8bit); a model that offers it states its
+# loss and gain.
+fitq_act = "a16"
 # Prompt rows a prefill step reads while other requests are decoding (0 = chunk): a new prompt's chunk is then read in
 # pieces of this many rows (≥ 512; the chunk's rest ≥ 512) with a decode round between two, so the running replies
 # wait one piece instead of a whole chunk. The same output (each piece runs the prefill kernels, which give a row the

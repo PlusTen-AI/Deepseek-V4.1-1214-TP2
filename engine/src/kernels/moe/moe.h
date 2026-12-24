@@ -52,7 +52,11 @@
 //   chain16 (no dq); one persistent decode launch = P2711 moe_dec_q (p2711_moe_dec_q.cuh: 8 ≤ T ≤ 48 rows). Tried, not faster (12-17, test_moe prefill 8192 rank 0, the same
 //   bits): Ergo's P2950 form (the decoded tile as the MMA's A, 8-row groups of members as B, 3–4 stages, L2-hinted
 //   loads; k_rot kept — its in-kernel rotation would be redone by each of an item's 9 (TP) / 18 (EP) column CTAs, two
-//   operands) — experts TP 39.59 → 39.44 ms, EP 33.84 → 34.05 (8 warps); up / down 16-warp forms within ±1 %.
+//   operands) — experts TP 39.59 → 39.44 ms, EP 33.84 → 34.05 (8 warps); up / down 16-warp forms within ±1 %. 12-25
+//   (TP 8192, the same bits, retired P4750 / P4751 / P4753): each range's up over its item window (Mistral 5 Flash
+//   P2985) 38.85 → 39.31 ms, the down alone in the P2950 form (P2987) 38.85 → 38.51, L2 bulk prefetch of the down's
+//   weights 4 chunks ahead: the down 10.23 → 10.22 ms. Stages then: rot 7.0 (≈ its byte floor), up 21.5, down 11.0 ms.
+//   Not tried again: 128-row items (Inkling P2715, Ergo P2950's notes, Mistral 5 Flash P2986: slower each time).
 #pragma once
 #include <cuda_fp16.h>
 #include <cstddef>
@@ -195,6 +199,8 @@ void moe_scratch_poison(MoeScratch* sc, cudaStream_t s);
 // Raw probe (null: off): the MMA sums before the epilogues, fp32 — up [members][2][ni] (gate | up, by member), down
 // [members][5120] (by member). Timing never runs with it on.
 void moe_test_raw(float* raw_up, float* raw_dn);
+// Tests only (stage ms): the prompt kind's A16 launches a moe_experts call issues — 2 rot, 4 up, 8 down; default all
+void moe_test_stages(int mask);
 // the scratch's xh (the last range's up operand rows: fp16 A16 / xh8 under q8) — tests
 const void* moe_xh(const MoeScratch* sc);
 // A plain read of n local experts' packed words (device int32 [n] local ids: w1, w3, w2 at their widths; 16-byte

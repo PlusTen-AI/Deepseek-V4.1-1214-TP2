@@ -10,7 +10,8 @@
 //
 // Flow (P = K·T pairs, pair p = K·t + k; members = this rank's pairs grouped by local expert, m = a member index):
 //   route    logit halves lp [T][2][E] (dec: one launch reading the router once for all T rows; prefill: a tiled kernel
-//            — the same per-(row, expert, half) chain), then top-K + weights + local ids (dec: inside the one-block plan;
+//            — the same per-(row, expert, half) chain; P4754 moe_route_tc: the prompt kind's on the tensor cores in a
+//            prefill rule, p4754_route_tc.cuh), then top-K + weights + local ids (dec: inside the one-block plan;
 //            prefill: a warp a row, then moe_common's two-launch plan — the same members, an integer function)
 //   rot      xh row m − m0 = [fp16(H128(y[t] · suh1[le]) · 2^-3.5) | the same with suh3]   (CTA = a member; dec: all
 //            members, m0 = 0; prefill: a range of ≤ xh_rows members, the range's up runs before the next range's rot)
@@ -833,6 +834,9 @@ static_assert(int(exl3::kQ8Fp8U) == kMoeQ8Fp8U, "moe.h kMoeQ8Fp8U");
 // P2711 moe_dec_q: the decode-kind experts as one persistent queue launch (a fragment of this namespace)
 #include "kernels/moe/p2711_moe_dec_q.cuh"
 
+// P4754 moe_route_tc: the prompt kind's router logits on the tensor cores (a fragment of this namespace)
+#include "kernels/moe/p4754_route_tc.cuh"
+
 // ---- combine: CTA = (row, 1024 columns), thread = 4 columns. The row's pairs on this rank sorted by expert id (≤ 6,
 // insertion sort), acc = 0 then acc + d in that order (fp32), + add; fp32 or bf16 out
 __global__ void __launch_bounds__(256) k_comb(const bf16* __restrict__ dq, const int* __restrict__ ids, int K, int e0,
@@ -985,6 +989,7 @@ void with_ni(int ni, F&& f) {
 
 float* g_raw_up = nullptr;
 float* g_raw_dn = nullptr;
+int g_stages = 14;  // moe_test_stages (tests only): the prompt kind's A16 launches a call issues (moe.h)
 using Q8U = exl3::Q8FU;  // the official precision's form (moe.h)
 
 void pack_dev_k(int k2, int Kt, int Nt, const int16_t* src, uint32_t* d, cudaStream_t s) {
@@ -1065,6 +1070,11 @@ MoeScratch* moe_scratch(const MoeCfg& c, int max_rows) {
   CUDA_CHECK(cudaMalloc(&s->qs, q_sum_floats(c, s->pq) * 4));
   CUDA_CHECK(cudaMalloc(&s->qc, nw * 4));
   CUDA_CHECK(cudaMemset(s->qc, 0, nw * 4));  // P2711's counters are 0 between calls
+  static bool attr = false;  // P4754's router: 96 KiB of stages (the opt-in, once)
+  if (!attr) {
+    CUDA_CHECK(cudaFuncSetAttribute(k_router_tc, cudaFuncAttributeMaxDynamicSharedMemorySize, kRtSmem));
+    attr = true;
+  }
   return s;
 }
 
@@ -1090,6 +1100,7 @@ void moe_scratch_poison(MoeScratch* sc, cudaStream_t s) {
   CUDA_CHECK(cudaMemsetAsync(sc->dq, 0xff, P * H * 2, s));
 }
 void moe_test_raw(float* raw_up, float* raw_dn) { g_raw_up = raw_up, g_raw_dn = raw_dn; }
+void moe_test_stages(int mask) { g_stages = mask; }
 const void* moe_xh(const MoeScratch* sc) { return sc->xh; }
 
 void moe_pack(int ni, int k2u, int k2d, const int16_t* w1, const int16_t* w3, const int16_t* w2, uint32_t* gu,
@@ -1181,6 +1192,8 @@ void moe_route(const MoeW& W, MoeScratch* sc, const bf16* y, const uint8_t* img,
       launch(k_router_dec<1, wpc>, dim3(ctas), dim3(wpc * 32), size_t(router_smem<1>()), s, y, W.router, T, E, sc->lp);
     else
       launch(k_router_dec<2, wpc>, dim3(ctas), dim3(wpc * 32), size_t(router_smem<2>()), s, y, W.router, T, E, sc->lp);
+  } else if (patch::on(patch::moe_route_tc)) {  // P4754: the prefill rule
+    launch(k_router_tc, dim3(E / kRtN * 2, cdiv(T, kRtM)), dim3(kRtT), size_t(kRtSmem), s, y, W.router, T, E, sc->lp);
   } else {
     launch(k_router_pf, dim3(E / 32, cdiv(T, 16), 2), dim3(256), 0, s, y, W.router, T, E, sc->lp);
   }
@@ -1234,14 +1247,14 @@ void moe_experts(const MoeW& W, MoeScratch* sc, const bf16* y, const int* ids, c
     }
     // the up in member ranges that fit xh (an integer partition: every member's chain is the same in any range); a
     // range's rot waits on the previous range's up before it writes xh. Column block fastest: an item's CTAs run
-    // together, so its operand rows come from DRAM once (then L2).
-    const int n = cdiv(P, sc->xh_rows);
+    // together, so its operand rows come from DRAM once (then L2). g_stages: tests only (stage ms).
+    const int n = cdiv(P, sc->xh_rows), sg = g_stages;
     for (int j = 0; j < n; ++j) {
       const int s0 = int(long(P) * j / n), s1 = int(long(P) * (j + 1) / n);
-      launch(k_rot, dim3(s1 - s0), dim3(256), 0, s, y, a, s0, s1);
-      launch(k_up_pf<NI>, dim3(NI / 128, items), dim3(256), size_t(kSmemUpPf), s, a, make_int2(s0, s1));
+      if (sg & 2) launch(k_rot, dim3(s1 - s0), dim3(256), 0, s, y, a, s0, s1);
+      if (sg & 4) launch(k_up_pf<NI>, dim3(NI / 128, items), dim3(256), size_t(kSmemUpPf), s, a, make_int2(s0, s1));
     }
-    launch(k_dn_pf<NI>, dim3(H / 256, items), dim3(256), size_t(kSmemDnPf), s, a);
+    if (sg & 8) launch(k_dn_pf<NI>, dim3(H / 256, items), dim3(256), size_t(kSmemDnPf), s, a);
   });
 }
 

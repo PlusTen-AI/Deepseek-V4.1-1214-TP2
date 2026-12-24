@@ -259,7 +259,12 @@ if PF:  # the prefill points
     at = 0
     for p0 in PF:
         E.set_history(0, at)
-        fill_to(p0, at)
+        if p0 > at:  # the fill up to the point, timed (the defaults; with the chunk at `at`'s wall: a cold prompt's time)
+            tf = timed(lambda: fill_to(p0, at), 1)
+            say(f"[prof] fill {at} → {p0} ({-(-(p0 - at) // CH)} chunks of ≤ {CH}): {tf / 1e3:.2f} s "
+                f"({(p0 - at) / tf * 1e3:.0f} tok/s)")
+        else:
+            fill_to(p0, at)
 
         def chunk(p0=p0):
             E.set_history(0, p0)

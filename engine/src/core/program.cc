@@ -33,6 +33,11 @@ int CommP::reduce_scatter(bf16* buf, size_t n, cudaStream_t s, bool async) {
   c_.reduce_scatter_bf16(buf, n, s);
   return -1;
 }
+int CommP::reduce_scatter_f32(float* buf, size_t n, cudaStream_t s, bool async) {  // P905
+  if (async) return c_.reduce_scatter_f32_async(buf, n, s);
+  c_.reduce_scatter_f32(buf, n, s);
+  return -1;
+}
 int CommP::gather_rows(const AgPiece* p, int np, int M, cudaStream_t s, bool async) {
   if (async) return c_.all_gather_rows_async(p, np, M, s);
   c_.all_gather_rows(p, np, M, s);
@@ -443,7 +448,10 @@ std::unique_ptr<Program::Plan> Program::build_lanes(int M, const PMode& m) {
           half[k] = 0;
         }
     for (int k : in.wk) half[k] = spon[i], lastw[k] = i;
-    if (issued(in.op->coll) && in.op->coll.kind == PColl::kAllReduce && !in.op->coll.f32 && (!whole(i) || whole_lanes)) {
+    // (P905: an fp32 all-reduce too while its PColl::rs32 patch is on)
+    const PColl& ac = in.op->coll;
+    const bool rs_ok = !ac.f32 || (ac.rs32 && patch::on(patch::Id(ac.rs32)));
+    if (issued(ac) && ac.kind == PColl::kAllReduce && rs_ok && (!whole(i) || whole_lanes)) {
       const int k = bkey(in.op->coll.buf, in.layer);
       bool ok = true, any = false;
       for (int j = i + 1; j < N && ok; j++) {  // (a later all-reduce of the same buffer: its run writes it first)
@@ -824,7 +832,10 @@ void Program::exec(const Plan& P, int part) {
           if (o.coll.kind == PColl::kAllReduce) {
             const Buf& b = bufs_[o.coll.buf];
             uint8_t* q = static_cast<uint8_t*>(b.p) + size_t(x.r0) * b.row;
-            if (x.b) t = comm_->reduce_scatter(reinterpret_cast<bf16*>(q), size_t((x.n + world - 1) / world) * b.row / 2,
+            if (x.b && o.coll.f32)  // P905
+              t = comm_->reduce_scatter_f32(reinterpret_cast<float*>(q), size_t((x.n + world - 1) / world) * b.row / 4,
+                                            main_, async);
+            else if (x.b) t = comm_->reduce_scatter(reinterpret_cast<bf16*>(q), size_t((x.n + world - 1) / world) * b.row / 2,
                                                main_, async);
             else t = comm_->all_reduce(q, size_t(x.n) * b.row / (o.coll.f32 ? 4 : 2), o.coll.f32, main_, async);
           } else if (o.coll.kind == PColl::kGather) {

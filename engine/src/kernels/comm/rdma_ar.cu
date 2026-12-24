@@ -1514,6 +1514,11 @@ void RdmaAR::reduce_scatter_bf16(bf16* buf, size_t n, cudaStream_t s) {  // P261
   const int r = d_->rank;
   ar_run<false>(*d_, buf + size_t(1 - r) * n, buf + size_t(r) * n, n, s);
 }
+void RdmaAR::reduce_scatter_f32(float* buf, size_t n, cudaStream_t s) {  // P905: P261's form, fp32 adds
+  const int r = d_->rank;
+  bf16* b = reinterpret_cast<bf16*>(buf);
+  ar_run<true>(*d_, b + size_t(1 - r) * 2 * n, b + size_t(r) * 2 * n, 2 * n, s);
+}
 void RdmaAR::all_gather(const AgPiece* p, int np, int M, cudaStream_t s, bool bg) { ag_run(*d_, p, np, M, s, bg); }
 // P710 at world 2 (rdma_ar.h): h = ⌈M / 2⌉ rows a part; both ranks send h rows (one call shape on both sides) — rank 1
 // its rows [0, h) (rank 0's part), rank 0 its rows [M − h, M) (rank 1's part [h, M), and row h − 1 too when M is odd)

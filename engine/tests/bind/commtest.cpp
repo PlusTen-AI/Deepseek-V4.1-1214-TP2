@@ -66,6 +66,15 @@ int ar_async(torch::Tensor t) {
                    : C->all_reduce_bf16_async(reinterpret_cast<PLUS_NS::bf16*>(t.data_ptr()), t.numel(), cur());
 }
 void join(int t) { C->join(t, cur()); }
+// P261 / P905 reduce-scatter of t ([world·n], n = numel / world): this rank's part summed (async: a P075 ticket)
+int rs(torch::Tensor t, bool async_) {
+  const size_t n = size_t(t.numel()) / size_t(C->world());
+  if (is_f32(t))
+    return async_ ? C->reduce_scatter_f32_async(t.data_ptr<float>(), n, cur())
+                  : (C->reduce_scatter_f32(t.data_ptr<float>(), n, cur()), -1);
+  auto* b = reinterpret_cast<PLUS_NS::bf16*>(t.data_ptr());
+  return async_ ? C->reduce_scatter_bf16_async(b, n, cur()) : (C->reduce_scatter_bf16(b, n, cur()), -1);
+}
 
 // pieces: src [M, w] (row stride from the tensor), dst (row stride from the tensor), rank r's part at off + r·stride
 std::vector<PLUS_NS::AgPiece> pieces(const std::vector<torch::Tensor>& src, const std::vector<torch::Tensor>& dst,
@@ -259,6 +268,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("ar", &ar);
   m.def("ar_async", &ar_async);
   m.def("join", &join);
+  m.def("rs", &rs);
   m.def("ag", &ag);
   m.def("xg", &xg);
   m.def("ag_flat", &ag_flat);

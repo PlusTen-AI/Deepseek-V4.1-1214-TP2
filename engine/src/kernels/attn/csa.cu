@@ -449,8 +449,10 @@ size_t csa_attn_ws_bytes(int M) { return latent::dec::ws_bytes(std::max(M, 1), k
 void csa_attn(const CsaAttn& a, const CsaRow* rows, int M, bool prefill, float* ws, size_t ws_bytes, cudaStream_t s) {
   if (M <= 0) return;
   const AttnP P{a, rows, M, a.comp ? kList / kWinList : 1};
+  const bool p32 = patch::on(patch::csa_pf32) || patch::on(patch::csa_pf32x);
+  if (a.xh && !(prefill && patch::on(patch::csa_pf) && p32)) qlog::fail("csa", "P4760: xh output needs P4619 / P4620");
   if (prefill && patch::on(patch::csa_pf)) {
-    (patch::on(patch::csa_pf32) || patch::on(patch::csa_pf32x) ? csa_attn_p4619 : csa_attn_p4612)(a, rows, M, s);
+    (p32 ? csa_attn_p4619 : csa_attn_p4612)(a, rows, M, s);
     return;
   }
   if (prefill) {
