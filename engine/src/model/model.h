@@ -127,6 +127,29 @@ class Engine {
   int ckpt_slot(int id) const { return cache_->ckpt_slot(id); }
   size_t ckpt_need(long q) const { return cache_->ckpt_need(q); }
   size_t ckpt_chunks(int id) const { return cache_->ckpt_chunks(id); }
+  // server.checkpoint_inside (the binding's fill_ckpt): the next step — a prompt step of slot's sequence alone (prefill
+  // kind, not a marked fill, no taps) — also saves the slot's state at d = at rounded down to CKPT_ALIGN 2 into buffer
+  // id, when p0 < d < end (a slot a marked fill left open: d ≥ p0 + kOpenRows, so no layer ≥ 20 of d's replay reads
+  // below p0); ckpt_inside_done() after it: d, or −1 (buffer id empty). Every byte the buffer gets is the one the split
+  // path's ckpt_save stores (fill [p0, d), ckpt_save, fill [d, end)), and the slot's state after the step is that path's
+  // too: under P4600 layer 20 + k runs from d's replay row lo_k(d) = d − 128 − (19 − k) · 127 on (the two triangles'
+  // union as one range: rows between them run too and feed only rows no later step reads, their window floor d's), each
+  // ring takes the rows a fill ending at d stores ([d − 192, d), csa_ring_put) and is kept (ck_win_) before the rows the
+  // fill from d stores (from its own first row at that layer, max(d, lo_k(end))); the ratio-2 compressors' records of
+  // even positions [d − 128, d) go into a copy of the slot's records (ck_rec_); the drafter's context rows of a fill
+  // ending at d into its rings, kept (ck_dr_), then the fill from d's. After the step the kept state stands in for the
+  // slot's live state for one ckpt_save at d (the live state copied aside and back: ck_bak_)
+  void ckpt_inside(int slot, long at, int id) { ci_req_ = CiReq{slot, at, id}, ci_done_ = -1; }
+  long ckpt_inside_done() const { return ci_done_; }
+  // server.checkpoint_last (the binding's ckpt_save_at): right after a prompt's last step that read past q (even), the
+  // slot's state at q — the rings' rows a later step from q reads are the ones a step ending at q leaves (each ring, the
+  // drafter's too, keeps kWinRing − kWindow = 64 rows beyond its window: a row past q lands in the slot of position
+  // q − 192, outside every later window; the open-group record of q's group is rewritten before any step reads it).
+  // More rows past q than that, an odd q, an open slot: false, the buffer emptied
+  bool ckpt_save_at(int slot, int id, long q);
+  // tests: FNV-1a 64 of slot's non-positional state — the 40 window rings, the drafter's 3, the 3 open-group record
+  // pages: what a checkpoint copies (a stream sync + D2H copies)
+  std::string slot_hash(int slot);
   // P125: the pool after the warm-up — min over the ranks of (MemAvailable + the pool it holds) − reserve, ≤ max_gib
   size_t kv_pool_init(double reserve_gib, double max_gib);
   // iface kv_pool_init's warm-up (before the pool is sized): prompt_lp's buffer and the decode / verify step graphs of
@@ -288,6 +311,30 @@ class Engine {
   int eset_cur_ = 0;             // the Engram host set of this step
   int rlo_[kLayers] = {};        // P4600: the first step row layer L runs (0: every row)
   int plo_[kLayers] = {};        // … and its window floor (position; −1: none)
+  // server.checkpoint_inside (ckpt_inside): the request for the next step; this step's save — buffer ci_id_ (−1: none)
+  // of slot ci_slot_ at position ci_d_; ci_f2_[L]: the first position the fill from d computes at layer L (its rows the
+  // ring takes); the kept state at d and the live state's place during the save (fixed buffers, made with the pool)
+  struct CiReq {
+    int slot = -1;
+    long at = 0;
+    int id = -1;
+  };
+  CiReq ci_req_;
+  long ci_done_ = -1;
+  int ci_id_ = -1, ci_slot_ = -1;
+  long ci_d_ = 0;
+  long ci_f2_[kLayers] = {};
+  uint8_t* ck_win_ = nullptr;  // [kLayers][kWinRing][kWinRowBytes] the window rings at d
+  uint8_t* ck_dr_ = nullptr;   // [kDrStages][kWinRing][kWinRowBytes] the drafter's rings at d
+  uint8_t* ck_rec_ = nullptr;  // [3][kCsaStateFloats · 4] the open-group records at d
+  uint8_t* ck_bak_ = nullptr;  // the live state during the save: rings 40 + 3, then records 3 (ck_win_'s layout)
+  bool ci_begin(const CiReq& q, const std::vector<int>& pos, const std::vector<int>& slot, bool pf, bool skip,
+                bool replay, long end);
+  void ci_ring(int layer, int a, int n, const CsaRow* rows, const RingView& ring, cudaStream_t s);
+  void ci_rec(int k, int a, int n, const CsaRow* rows, cudaStream_t s);
+  void ci_end(bool replay, long end);
+  uint8_t* ring_at(int kind, int layer, int slot) const;  // slot's ring rows of (kind, layer): kWinRing × 528 B
+  uint8_t* rec_at(int k, int slot) const;                 // slot's live open-group record page of ratio-2 source k
   std::vector<int> tlb_;         // P4618: the tail's lane bounds this step ({0, M − 640, M}; empty: the step's lanes)
   std::vector<int> pos_, slot_, ss_, lmax_;
   std::vector<long> hist_;

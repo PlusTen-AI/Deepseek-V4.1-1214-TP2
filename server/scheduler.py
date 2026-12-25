@@ -449,7 +449,7 @@ class Scheduler:
         self.ck_in = bool(ck_inside) and hasattr(getattr(eng, "eng", eng), "fill_ckpt")
         # server.checkpoint_last: P146's prompt-end checkpoint at len − 1 saved after the prompt's last step, which then
         # reads the last row too (the engine's optional ckpt_save_at), instead of a fill ending at len − 1 and a step of
-        # the last row alone — a prompt read alone, the point len − 1 (ck_back 0)
+        # the last row alone — a prompt read alone, the point len − 1 or the CKPT_ALIGN point below it (ck_back 0)
         self.ck_last = bool(ck_last) and hasattr(getattr(eng, "eng", eng), "ckpt_save_at")
         # MODEL: server/model.py CKPT_ALIGN (default 1: no change) — prompt cuts (chunk ends, decode_chunk pieces, the
         # prompt-end checkpoint before the last rows, planned checkpoint points) at positions that are multiples of it,
@@ -788,8 +788,8 @@ class Scheduler:
         """A checkpoint of slot s at its history: a prompt-end one (before a prompt's last row, a planned point) or,
         mid, a prefill chunk's end — its buffer and chunks as _ck_buf finds them (a prompt-end one gets room as a
         request does; a chunk-end one only from older chunk-end ones); else none. Then s's chunk-end checkpoints below
-        it are thinned (_ck_thin). q (server.checkpoint_last): the point len − 1 of a prompt whose last step just read
-        past it (the engine's ckpt_save_at; s.hist not yet moved on)."""
+        it are thinned (_ck_thin). q (server.checkpoint_last): the prompt-end point (len − 1, or the CKPT_ALIGN point
+        below it) of a prompt whose last step just read past it (the engine's ckpt_save_at; s.hist not yet moved on)."""
         at, q = q, len(s.hist) if q is None else q
         # (any length: a short prompt's end is where its next turn leaves the history — the template drops the
         # reply's reasoning unless thinking is preserved — and the chunks come back first when the pool is short)
@@ -966,13 +966,19 @@ class Scheduler:
         """The next piece of r's prompt → (c0, c1, end1, plan, ins): rows [c0, c1); end1: P146's checkpoint at
         len − 1 after it; plan: the planned checkpoint point it ends at (0: none); ins: the planned point saved inside
         the fill (server.checkpoint_inside, the engine's fill_ckpt; 0: none). last (a piece read alone) with
-        server.checkpoint_last: the prompt's last piece is not cut at len − 1 — r.ck_after = len − 1, the point saved
-        after its step (0: none). Chunks of server.chunk rows from where it
-        starts reading; with server.decode_chunk, while other requests decode, a piece of one (MIN_PIECE ≤ rows, the
-        chunk's rest ≥ MIN_PIECE) — the chunk-end checkpoints only at a chunk's end, so the same steps' worth as reading
-        it whole; a planned checkpoint point (P146) ends the fill there — or, inside (a fill of one prompt), is saved
-        inside it (the fill then ends at the next planned point, if any). *opt* fill_more: the piece after a marked fill
-        reads at least to r.more_to (a decode_chunk cut below it raised; _open checked that nothing else cuts below)."""
+        server.checkpoint_last: the prompt's last piece is not cut at the prompt-end point (len − 1, or the CKPT_ALIGN
+        point below it; ck_back 0) — r.ck_after = that point, saved after its step (0: none) — unless a planned point
+        lies inside it and server.checkpoint_inside saves it (fill_ckpt up to the prompt-end point, then the last rows:
+        one fill instead of a fill ending at the planned point and a last step of ~CKPT_TAIL rows). Chunks of
+        server.chunk rows from where it starts reading; with server.decode_chunk, while other requests decode, a piece
+        of one (MIN_PIECE ≤ rows, the chunk's rest ≥ MIN_PIECE) — the chunk-end checkpoints only at a chunk's end, so the
+        same steps' worth as reading it whole; a planned checkpoint point (P146) ends the fill there — or, inside (a fill
+        of one prompt), is saved inside it (the fill then ends at the next planned point, if any). *opt* fill_more: the
+        piece after a marked fill reads at least to r.more_to (a decode_chunk cut below it raised; _open checked that
+        nothing else cuts below); a decode_chunk piece read alone whose next piece would end at a cut that stays less
+        than R (fill_more_rows) rows on ends R rows before that cut instead (CKPT_ALIGN down; ≥ MIN_PIECE rows, not
+        below more_to) when that end is marked (_open): the next piece reads the R rows, and the engine leaves out of
+        this fill what only that piece reads (DeepSeek-V4.1: its bounded replay's triangle — paid once, not twice)."""
         P = r.prompt
         c0 = r.pf
         A = self.align
@@ -990,6 +996,7 @@ class Scheduler:
                 c1 = r.cend
         if c0 < r.more_to and c1 < r.more_to:  # *opt* fill_more (the cut's rule above, at more_to)
             c1 = r.more_to if r.cend - r.more_to >= MIN_PIECE else r.cend
+        dcut = c1 < r.cend  # (a decode_chunk piece: ends before its chunk's end)
         # P146: the prompt's last row runs as a step of its own, after a checkpoint at len(P) − 1 — the same prompt sent
         # again (and a next turn that leaves the history at this prompt's end) restores there and runs that one row
         # (a checkpoint at the prompt's end can't serve it: its last row must run again for its logits)
@@ -997,7 +1004,10 @@ class Scheduler:
         q = self._end_ck(r)  # (CKPT_ALIGN: the largest aligned point ≤ len(P) − 1 − ck_back; the rows after it run
         # server.checkpoint_last: a lone prompt's last piece reads its last row too, the checkpoint at len − 1 saved
         # after it (ckpt_save_at) — no prompt log-probabilities (their rows are read step by step)
-        r.ck_after = q if last and end1 and self.ck_last and q == len(P) - 1 and q > c0 and r.lp is None else 0
+        # (q = len − 1, or with CKPT_ALIGN > 1 the aligned point below it: the step's last rows past q — ck_back 0)
+        r.ck_after = q if last and end1 and self.ck_last and r.ck_back == 0 and q > c0 and r.lp is None else 0
+        if r.ck_after and inside and self.ck_in and any(c0 < d < q and d < len(P) - 1 for d in r.ck_plan):
+            r.ck_after = 0  # (server.checkpoint_inside first: the planned point saved inside a fill up to q)
         if end1 and q > c0 and not r.ck_after:  # as the last step — A 1, ck_back 0: len(P) − 1)
             c1 = q
         # P146: a planned point inside the chunk or at its end: the fill ends there (a point is before the last row) —
@@ -1009,6 +1019,17 @@ class Scheduler:
             ins, plan = plan, min((d for d in r.ck_plan if plan < d <= c1 and d < len(P) - 1), default=0)
         if plan:
             c1, end1, r.ck_after = plan, False, 0
+        # *opt* fill_more: a decode_chunk piece whose next piece would end at a cut that stays (_cut: a planned point,
+        # the prompt-end point, its chunk's end) less than R rows on ends R rows before it instead, when that end is
+        # marked (_open) — the next piece reads exactly what the mark needs; no other piece moves
+        if last and dcut and not (plan or ins or end1) and self.more is not None and r.lp is None:
+            R = int(self.more())
+            e = self._cut(r, c1) if R > 0 else c1
+            if e - c1 < R:
+                x = e - R
+                x -= x % A
+                if x - c0 >= MIN_PIECE and x >= r.more_to and self._open(r, x, False, 0, 0):
+                    c1 = x
         return c0, c1, end1, plan, ins
 
     def _end_ck(self, r):

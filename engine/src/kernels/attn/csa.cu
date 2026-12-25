@@ -79,6 +79,16 @@ __global__ void __launch_bounds__(32) k_ring_store(const uint8_t* __restrict__ s
   uint4* dst = reinterpret_cast<uint4*>(ring.at(rw.slot, rw.pos));
   for (int i = lane; i < kWinRowBytes / 16; i += 32) dst[i] = src[i];
 }
+// server.checkpoint_inside: every given row (the caller picks them)
+__global__ void __launch_bounds__(32) k_ring_put(const uint8_t* __restrict__ staged, const CsaRow* __restrict__ rows,
+                                                RingView ring) {
+  const int r = blockIdx.x, lane = threadIdx.x;
+  const CsaRow rw = rows[r];
+  if (rw.slot < 0) return;
+  const uint4* src = reinterpret_cast<const uint4*>(staged + (size_t)r * kWinRowBytes);
+  uint4* dst = reinterpret_cast<uint4*>(ring.at(rw.slot, rw.pos));
+  for (int i = lane; i < kWinRowBytes / 16; i += 32) dst[i] = src[i];
+}
 
 // ---- compressor: one CTA (4 warps) a row that closes a group ------------------------------------------------------------
 // thread t: latent dims 4t … 4t + 3; warp w: wk outputs 32w … 32w + 31 (lane: inputs 16l … 16l + 15)
@@ -185,6 +195,16 @@ __global__ void __launch_bounds__(256) k_cmp_state(const float* __restrict__ kvs
   const CsaRow rw = rows[r];
   if (rw.slot < 0 || (rw.pos & 1) || rw.pos <= rw.pend - 2 * kCsaStateRows) return;
   float* dst = c.state + rw.slot * c.state_stride + (size_t)((rw.pos >> 1) & (kCsaStateRows - 1)) * 1024;
+  const float4* src = reinterpret_cast<const float4*>(kvs + (size_t)r * ld);
+  reinterpret_cast<float4*>(dst)[threadIdx.x] = src[threadIdx.x];
+}
+// server.checkpoint_inside: every given even row's record into one page (the caller picks the rows)
+__global__ void __launch_bounds__(256) k_cmp_state_put(const float* __restrict__ kvs, long ld,
+                                                      const CsaRow* __restrict__ rows, float* __restrict__ state) {
+  const int r = blockIdx.x;
+  const CsaRow rw = rows[r];
+  if (rw.slot < 0 || (rw.pos & 1)) return;
+  float* dst = state + (size_t)((rw.pos >> 1) & (kCsaStateRows - 1)) * 1024;
   const float4* src = reinterpret_cast<const float4*>(kvs + (size_t)r * ld);
   reinterpret_cast<float4*>(dst)[threadIdx.x] = src[threadIdx.x];
 }
@@ -428,6 +448,18 @@ void csa_kv_rows(const bf16* kv, long ldkv, const bf16* normw, const CsaRow* row
 void csa_ring_store(const uint8_t* staged, const CsaRow* rows, int M, RingView ring, cudaStream_t s) {
   if (M <= 0) return;
   k_ring_store<<<M, 32, 0, s>>>(staged, rows, ring);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void csa_ring_put(const uint8_t* staged, const CsaRow* rows, int M, RingView ring, cudaStream_t s) {
+  if (M <= 0) return;
+  k_ring_put<<<M, 32, 0, s>>>(staged, rows, ring);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void csa_cmp_state_put(const float* kvs, long ld, const CsaRow* rows, int M, float* state, cudaStream_t s) {
+  if (M <= 0) return;
+  k_cmp_state_put<<<M, 256, 0, s>>>(kvs, ld, rows, state);
   CUDA_CHECK(cudaGetLastError());
 }
 

@@ -2,6 +2,12 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.0.15 — 2026-12-25
+- prompts: the checkpoint 1,024 tokens before a prompt's end is saved inside the prefill step that reads past it (`server.checkpoint_inside` on; the engine call `fill_ckpt`: that point's bounded-replay triangle and the step's own in one step) instead of ending the step there — an 8K cold prompt read in two steps (8,190 + 2 rows) instead of three (sparkmodelbench, served: 8K cold first token 2.72 → 2.52 s; four 16K prompts arriving 1 s apart beside their replies, c4 wall 37.4 → 34.1 s); the checkpoint and the slot's state after the step are the same bytes as before (`engine/tests/ckpt_inside_check.py`, bitwise against the split steps)
+- prompts: a prompt's last step reads its last rows too and the prompt-end checkpoint is saved right after it (`server.checkpoint_last` on; the engine call `ckpt_save_at`) when no planned checkpoint lies in that last piece — short prompts and next turns run no separate 2-row step
+- common: the scheduler takes `checkpoint_last` at the CKPT_ALIGN point below len − 1; with `checkpoint_inside` a last piece holding a planned point is read by `fill_ckpt` and a step of its last rows; a prompt read beside decoding replies ends the piece before a checkpoint point `fill_more_rows` rows early so that piece is marked (the bounded replay's triangle paid once less); other engines' calls unchanged
+- image `dsv41-plus:7cf8afc4` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.0.14 — 2026-12-25
 - common: 12-25: the latent W4A8 expert library's per-neuron w2 path (P2728, used by Mistral 5 Nano; other engines' kernels unchanged, SASS identical)
 - image `dsv41-plus:7cf8afc4` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)

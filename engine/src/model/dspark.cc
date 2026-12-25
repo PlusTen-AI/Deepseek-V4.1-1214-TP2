@@ -494,6 +494,7 @@ class DsparkSeam final : public DraftIface {
   }
   ~DsparkSeam() override { cudaFree(pos_); }
   void kinds(Caches& c) override { kind_ = c.ring_kind("draft ring", kDspRow, kDrStages, kDspRingRows); }
+  int ring_kind() const override { return kind_; }
   void views(Caches& c) override {
     RingView v[kDrStages];
     for (int i = 0; i < kDrStages; i++) v[i] = c.ring(kind_, i);

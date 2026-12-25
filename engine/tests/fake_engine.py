@@ -672,8 +672,9 @@ class FakeEngine:
         return True
 
     def ckpt_save_at(self, slot, k, q):
-        """*opt* server.checkpoint_last: right after a LAST step of slot that read past q (this stand-in: q its last
-        row's position, the step the last call), its state at q into buffer k → False: no pool chunks (buffer k empty)"""
+        """*opt* server.checkpoint_last: right after a LAST step of slot that read past q (this stand-in: q one of its
+        rows' positions — the last, or the CKPT_ALIGN point below it — fewer than VERIFY_ROWS rows from the slot's end,
+        the step the last call), its state at q into buffer k → False: no pool chunks (buffer k empty)"""
         run = ("fill", "fill_ckpt", "step", "run", "spec_begin", "spec_round", "spec_copy", "spec_round_copy", "spec_draft",
                "spec_last")
         last = next((x for x in reversed(self.log) if x[0] in run), None)  # (a reset / ckpt_drop for room between)
@@ -681,7 +682,7 @@ class FakeEngine:
         self._id(k, "ckpt_save_at")
         s = self.slots[slot]
         if (last is None or last[0] not in ("step", "run") or last[1][0] != iface.LAST or last[1][3] != [slot] or
-                q != len(s.toks) - 1 or q < 1):
+                not len(s.toks) - VERIFY_ROWS <= q < len(s.toks) or q < 1 or q <= last[1][2][0] - 1):
             self._bad(f"ckpt_save_at: slot {slot} at {q} (history {len(s.toks)}), after {last and last[0]}")
         need = self.ckpt_need(q)
         old = self.ck[k]

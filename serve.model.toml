@@ -57,6 +57,16 @@ memory_hard_floor_gib = 2.0
 # LAST step; a lone request waits the 40 ms; nothing while anything decodes. Same output (only the calls change)
 prefill_pack = true
 prefill_gather_idle_ms = 40
+# P146's planned checkpoint 1,024 tokens before a prompt's end is saved inside the prefill step that reads past it
+# (serve.toml server.checkpoint_inside; the binding's fill_ckpt, model.h ckpt_inside: d's replay triangle and the
+# step's in one range, every byte of the checkpoint and of the slot's state after the step the split steps' — checked
+# bitwise against them, engine/tests/ckpt_inside_check.py) instead of ending the step there: one step a prompt less (the
+# 8K cold prompt read in 7,168 + 1,022 + 2 rows before). A prompt's last step reads its last rows too and the prompt-end
+# checkpoint (len − 1, or len − 2 at CKPT_ALIGN 2) is saved after it (server.checkpoint_last, the binding's
+# ckpt_save_at: the rings keep 64 rows beyond their window) when no planned point lies in that last piece (one with a
+# planned point inside is read by fill_ckpt and a step of its last rows — the scheduler's choice). Same output
+checkpoint_inside = true
+checkpoint_last = true
 prefill_shortest = 8
 decode_chunk = 4096
 decode_rounds = 1

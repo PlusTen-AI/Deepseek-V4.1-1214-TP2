@@ -73,7 +73,11 @@ step waits for them inside its CUDA graph.
   with the same tokens.
 - **Prefix checkpoints**: a slot keeps copies of its window state at a few points of each prompt, so a prompt that
   leaves the history part-way (an agent dropping the last reasoning, an edited message) restores the longest one and
-  reads only the rest.
+  reads only the rest. The point 1,024 tokens before a prompt's end is saved inside the step that reads past it (the
+  bounded replay's triangle for that point and the step's own run in one step), and the prompt-end one after the
+  prompt's last step when it reads its last rows anyway — the same checkpoint bytes as ending a step at each point, one
+  or two steps fewer a prompt. A prompt read beside running replies is cut so that the piece before a checkpoint point
+  leaves its deep layers to the next piece.
 - Rollback after a verify only shortens the history; every cache row is addressed by its position, nothing is
   recomputed.
 

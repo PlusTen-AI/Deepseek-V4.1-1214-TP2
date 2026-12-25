@@ -57,6 +57,11 @@
 //   P2985) 38.85 → 39.31 ms, the down alone in the P2950 form (P2987) 38.85 → 38.51, L2 bulk prefetch of the down's
 //   weights 4 chunks ahead: the down 10.23 → 10.22 ms. Stages then: rot 7.0 (≈ its byte floor), up 21.5, down 11.0 ms.
 //   Not tried again: 128-row items (Inkling P2715, Ergo P2950's notes, Mistral 5 Flash P2986: slower each time).
+//   12-25 (pf2, retired P4770 / P4771, the same bits): the up / down warp-specialized and persistent (two items of an
+//   expert as a 128-row supertile, a producer warpgroup + mbarrier ring, 8 consumer warps, one CTA an SM) — experts at
+//   best 39.18 → 38.64 ms (consumer decode, pipelined; noise ~0.25), the producers decoding (4 or 8 warps, words 1 or 3 blocks
+//   ahead) no faster than the base; the down slower. Knockouts (consumer-decode form): no MMA −6.8, no decode −3.5, no
+//   epilogue −3.6 (one CTA an SM: nothing beside it), no copies −1.2 ms (results/runs/2026-12-25-dsv41-pf2/result.md).
 #pragma once
 #include <cuda_fp16.h>
 #include <cstddef>

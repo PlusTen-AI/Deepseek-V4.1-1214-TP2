@@ -76,6 +76,8 @@ constexpr int kSides = 3;        // side streams the decode plans use (the Engra
 constexpr int kEngSets = Engine::kEngHostSets;  // the Engram's host sets (model.h: the arrays' size)
 constexpr int kSeg = engram::kCols / kWorld * engram::kRowBytes;  // 3,168 B: one row's segment on one rank
 constexpr size_t kH2 = size_t(kHidden) * 2, kR2 = size_t(kHc) * kHidden * 2;  // a bf16 row · an R row
+constexpr size_t kRingB = size_t(kWinRing) * kWinRowBytes;  // one slot's ring of one layer (the drafter's alike)
+constexpr size_t kRecB = size_t(kCsaStateFloats) * 4;      // one slot's open-group record page of one ratio-2 source
 
 POp op(std::string n, std::vector<int> rd, std::vector<int> wr, Rows rows) {
   POp o;
@@ -352,6 +354,13 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
   }
   cache_->ready(s_);
   if (dr_) dr_->views(*cache_);
+  if (pool_) {  // server.checkpoint_inside (ckpt_inside): the state at d kept during a step, the live state's place during
+                // its save — fixed, ~10 MB a rank
+    const size_t nr = kLayers + (dr_ ? kDrStages : 0);
+    ck_win_ = dzero<uint8_t>(kLayers * kRingB), ck_rec_ = dzero<uint8_t>(3 * kRecB);
+    if (dr_) ck_dr_ = dzero<uint8_t>(kDrStages * kRingB);
+    ck_bak_ = dzero<uint8_t>(nr * kRingB + 3 * kRecB);
+  }
   mark("caches");
   moe_sc_ = moe_scratch(MoeCfg{kExperts, kTopK, split_, c_.rank}, c_.max_rows);
   {  // EXL3 workspaces: one a stream (main + sides) at the largest call on it. The sides run only the decode plans'
@@ -722,6 +731,7 @@ void Engine::build_program() {
       lin_forward_f32(l.cmp_kv, at(x_, v.a, kHidden), at(kvs_, v.a, 2 * kHeadDim), v.n, c.s);
       csa_compress(2, at(kvs_, v.a, 2 * kHeadDim), nullptr, 2 * kHeadDim, l.cmp, v.rows, at(cs_cmp_, v.a, 32),
                    at(cs_grp_, v.a, 32), v.n, cc, c.s);
+      if (ci_id_ >= 0) ci_rec(k, v.a, v.n, v.rows, c.s);  // server.checkpoint_inside: the records of a fill ending at d
     } else {
       bf16* kv1 = reinterpret_cast<bf16*>(kvs_);
       lin_forward(l.cmp_kv, at(x_, v.a, kHidden), at(kv1, v.a, kHeadDim), v.n, c.s);
@@ -792,7 +802,8 @@ void Engine::build_program() {
     }
     if (!pf_ && v.n > dec_rows_) qlog::fail("attn", "a decode-kind call of %d rows (workspace %d)", v.n, dec_rows_);
     csa_attn(a, v.rows, v.n, pf_, reinterpret_cast<float*>(cache_->ws(ws_attn_)), csa_attn_ws_bytes(dec_rows_), c.s);
-    csa_ring_store(at(stg_, v.a, kWinRowBytes), v.rows, v.n, a.ring, c.s);
+    if (ci_id_ >= 0) ci_ring(c.layer, v.a, v.n, v.rows, a.ring, c.s);  // server.checkpoint_inside: the ring at d kept
+    else csa_ring_store(at(stg_, v.a, kWinRowBytes), v.rows, v.n, a.ring, c.s);
   };
   auto ao = [&](bool clip) {
     POp o = op("attn.o", {bO}, {bOA, bAR}, Rows::kCols);
@@ -1013,6 +1024,8 @@ const float* Engine::step(int kind, const std::vector<int>& ids, const std::vect
                           const std::vector<int>& slot, const std::vector<int>& ss, bool all_logits,
                           const std::vector<int>& rows) {
   const int M = int(ids.size()), B = int(slot.size()), S = c_.slots;
+  const CiReq ciq = ci_req_;  // server.checkpoint_inside: this step's only (a throw below leaves none pending — the
+  ci_req_ = CiReq{}, ci_done_ = -1, ci_id_ = -1;  // binding empties its buffer)
   std::vector<int> given;  // set_input_embeds' rows: this step's only (dropped if the step fails)
   given.swap(vgiven_);
   if (!kind_ok(kind) || M == 0 || M > c_.max_rows || int(pos.size()) != M || int(ss.size()) != B + 1 || ss[0] != 0 ||
@@ -1084,6 +1097,7 @@ const float* Engine::step(int kind, const std::vector<int>& ids, const std::vect
     }
   }
   cache_->reserve(slot, end, s_);  // KvFull before anything changed
+  if (ciq.id >= 0) ci_begin(ciq, pos, slot, pf, skip, replay, end[0]);  // (server.checkpoint_inside; refused: buffer empty)
   M_ = M, B_ = B, R_ = R, maxp_ = pf ? mp : pos_bucket(mp, c_.ctx), pf_ = pf, all_ = all_logits, ngiven_ = int(given.size()), img_ = !given.empty();
   {  // the official FP8 precision of the prompt's linears (EngineCfg::pf_fp8; DSV41_PREFILL_8BIT overrides it here)
     const char* e = std::getenv("DSV41_PREFILL_8BIT");
@@ -1102,7 +1116,8 @@ const float* Engine::step(int kind, const std::vector<int>& ids, const std::vect
       rlo_[Lr] = M, plo_[Lr] = int(end[0]);
       continue;
     }
-    const long lo = end[0] - kWindow - long(kLayers - 1 - Lr) * (kWindow - 1);
+    // (server.checkpoint_inside: from d's replay row — the union of d's triangle and the step's as one range)
+    const long lo = (ci_id_ >= 0 ? ci_d_ : end[0]) - kWindow - long(kLayers - 1 - Lr) * (kWindow - 1);
     rlo_[Lr] = int(std::clamp<long>(lo - pos[0], 0, M - 1)), plo_[Lr] = int(std::max<long>(lo, 0));
   }
   // the stall watch's record of this step (plain stores into the ring, the seq last: stall_info reads them racily)
@@ -1166,7 +1181,9 @@ const float* Engine::step(int kind, const std::vector<int>& ids, const std::vect
     open_[slot[b]] = -1;
   }
   if (skip) open_[slot[0]] = end[0];  // P4630: open until its next step (nothing of 37 … 39 for the drafter either)
-  if (dr_ && !skip) {  // the drafter's context rows (its rings): every row the step ran at 37 … 39 (DSpark drafts
+  if (ci_id_ >= 0) {  // server.checkpoint_inside: the drafter's rows of a fill ending at d, then of the fill from d; the save
+    ci_end(replay, end[0]);
+  } else if (dr_ && !skip) {  // the drafter's context rows (its rings): every row the step ran at 37 … 39 (DSpark drafts
                        // from q.last / q.pos and its rings: no per-sequence source row)
     const int r0 = replay ? rlo_[kLayers - 1] : 0;  // (P4600: rows ≥ rlo_[39] ran 37, 38 and 39 — the last ≥ 128)
     // a ring row is pos mod kWinRing: a sequence's rows of one call more than kWinRing apart would share a ring row
@@ -1392,6 +1409,124 @@ bool Engine::ckpt_save(int slot, int id) {
     return false;
   }
   return cache_->ckpt_save(slot, id, history(slot), s_);
+}
+
+bool Engine::ckpt_save_at(int slot, int id, long q) {
+  const long h = slot >= 0 && slot < c_.slots ? hist_[slot] : -1;
+  if (h < 0 || open_[slot] >= 0 || q < 1 || q > h || h - q > kWinRing - kWindow || q % 2) {
+    cache_->ckpt_drop(id);
+    return false;
+  }
+  return cache_->ckpt_save(slot, id, q, s_);
+}
+
+uint8_t* Engine::ring_at(int kind, int layer, int slot) const {
+  const RingView r = cache_->ring(kind, layer);
+  return r.base + size_t(r.stride) * slot;
+}
+uint8_t* Engine::rec_at(int k, int slot) const { return cache_->state(k_st_, k).page(slot, cache_->live(k_st_, slot)); }
+
+// server.checkpoint_inside: this step's save (model.h ckpt_inside) — refused (false, buffer q.id emptied) unless the step
+// is a prompt step of q.slot's sequence alone that is not a marked fill, with P146, d (q.at at CKPT_ALIGN 2) inside its
+// rows (p0 < d < end) and, on a slot a marked fill left open, d's replay not below p0 (d ≥ p0 + kOpenRows)
+bool Engine::ci_begin(const CiReq& q, const std::vector<int>& pos, const std::vector<int>& slot, bool pf, bool skip,
+                      bool replay, long end) {
+  const long d = q.at - q.at % 2;
+  const bool one = slot.size() == 1 && slot[0] == q.slot;
+  const long p0 = one ? pos.front() : 0;
+  const bool open = one && open_[q.slot] >= 0;
+  if (!(one && pf && !skip && taps_.empty() && cache_->ckpt_on() && ck_win_ && d > p0 && d < end &&
+        !(open && replay && d - p0 < kOpenRows))) {
+    cache_->ckpt_drop(q.id);
+    return false;
+  }
+  ci_id_ = q.id, ci_slot_ = q.slot, ci_d_ = d;
+  for (int L = 0; L < kLayers; L++)  // (the fill from d: layer 20 + k from its own replay row; below 20 every row)
+    ci_f2_[L] = replay && L >= kReplayL0 ? std::max<long>(d, end - kWindow - long(kLayers - 1 - L) * (kWindow - 1)) : d;
+  for (int k = 0; k < 3; k++)  // (the records as the step finds them: a fill ending at d rewrites some below)
+    CUDA_CHECK(cudaMemcpyAsync(ck_rec_ + k * kRecB, rec_at(k, q.slot), kRecB, cudaMemcpyDeviceToDevice, s_));
+  return true;
+}
+
+// attn.core of layer L over step rows [a, a + n) (views `rows`), after its attention: the rows a fill ending at d stores
+// into the ring (positions [d − kWinRing, d) — the computed rows among them), the ring kept by the call that holds
+// position d − 1 (every row below d stored by then: an earlier lane's call or this one), then the rows the fill from d
+// stores (from its first row at this layer, csa_ring_store's rule within kWinRing of the step's end)
+void Engine::ci_ring(int L, int a, int n, const CsaRow* rows, const RingView& ring, cudaStream_t s) {
+  const long p0 = pos_[0], d = ci_d_;
+  int lo = int(std::max<long>(a, d - kWinRing - p0)), hi = int(std::min<long>(a + n, d - p0));
+  if (hi > lo) csa_ring_put(stg_ + size_t(lo) * kWinRowBytes, rows + (lo - a), hi - lo, ring, s);
+  if (d - 1 - p0 >= a && d - 1 - p0 < a + n)
+    CUDA_CHECK(cudaMemcpyAsync(ck_win_ + size_t(L) * kRingB, ring_at(k_win_, L, ci_slot_), kRingB,
+                               cudaMemcpyDeviceToDevice, s));
+  lo = int(std::max<long>(a, ci_f2_[L] - p0));
+  if (a + n > lo) csa_ring_store(stg_ + size_t(lo) * kWinRowBytes, rows + (lo - a), a + n - lo, ring, s);
+}
+
+// cmp of ratio-2 source k over step rows [a, a + n): the records a fill ending at d writes (even positions
+// [d − 2 · kCsaStateRows, d)) into the kept copy
+void Engine::ci_rec(int k, int a, int n, const CsaRow* rows, cudaStream_t s) {
+  const long p0 = pos_[0], d = ci_d_;
+  const int lo = int(std::max<long>(a, d - 2 * kCsaStateRows - p0)), hi = int(std::min<long>(a + n, d - p0));
+  if (hi > lo)
+    csa_cmp_state_put(kvs_ + size_t(lo) * 2 * kHeadDim, 2 * kHeadDim, rows + (lo - a), hi - lo,
+                      reinterpret_cast<float*>(ck_rec_ + k * kRecB), s);
+}
+
+// after the step's plan: the drafter's context rows — a fill ending at d's (its rows from its layer-39 replay row, the
+// last kWinRing: step()'s rule), kept, then the fill from d's — and the save: the kept state in the slot's place, one
+// ckpt_save at d (the same copies as after a fill ending at d), the live state back
+void Engine::ci_end(bool replay, long end) {
+  const long p0 = pos_[0], d = ci_d_;
+  const int sl = ci_slot_;
+  const int kdr = dr_ ? dr_->ring_kind() : -1;
+  if (dr_) {
+    const long f1 = replay ? std::max<long>(p0, d - kWindow) : p0;
+    const int r1 = int(std::max<long>(f1, d - kWinRing) - p0), n1 = int(d - p0) - r1;
+    dr_->ctx(mh_ + size_t(r1) * 3 * kHidden, d_rows_ + r1, n1, s_);
+    for (int i = 0; i < kDrStages; i++)
+      CUDA_CHECK(cudaMemcpyAsync(ck_dr_ + i * kRingB, ring_at(kdr, i, sl), kRingB, cudaMemcpyDeviceToDevice, s_));
+    const int r2 = int(std::max<long>(ci_f2_[kLayers - 1], end - kWinRing) - p0);
+    dr_->ctx(mh_ + size_t(r2) * 3 * kHidden, d_rows_ + r2, M_ - r2, s_);
+  }
+  // (live ↔ kept: rings 40, the drafter's 3, records 3 — ck_bak_ in that order)
+  auto swap = [&](bool in) {
+    auto cp = [&](uint8_t* live, uint8_t* kept, uint8_t* bak, size_t n) {
+      if (in) {
+        CUDA_CHECK(cudaMemcpyAsync(bak, live, n, cudaMemcpyDeviceToDevice, s_));
+        CUDA_CHECK(cudaMemcpyAsync(live, kept, n, cudaMemcpyDeviceToDevice, s_));
+      } else {
+        CUDA_CHECK(cudaMemcpyAsync(live, bak, n, cudaMemcpyDeviceToDevice, s_));
+      }
+    };
+    uint8_t* b = ck_bak_;
+    for (int L = 0; L < kLayers; L++, b += kRingB) cp(ring_at(k_win_, L, sl), ck_win_ + L * kRingB, b, kRingB);
+    for (int i = 0; dr_ && i < kDrStages; i++, b += kRingB) cp(ring_at(kdr, i, sl), ck_dr_ + i * kRingB, b, kRingB);
+    for (int k = 0; k < 3; k++, b += kRecB) cp(rec_at(k, sl), ck_rec_ + k * kRecB, b, kRecB);
+  };
+  swap(true);
+  const bool ok = cache_->ckpt_save(sl, ci_id_, d, s_);
+  swap(false);
+  ci_done_ = ok ? d : -1;
+  ci_id_ = -1;
+}
+
+std::string Engine::slot_hash(int sl) {
+  CUDA_CHECK(cudaStreamSynchronize(s_));
+  if (sl < 0 || sl >= c_.slots) qlog::fail("slot_hash", "slot %d", sl);
+  std::vector<uint8_t> h;
+  uint64_t f = 1469598103934665603ull;
+  auto add = [&](const uint8_t* dev, size_t n) {
+    h.resize(n);
+    CUDA_CHECK(cudaMemcpy(h.data(), dev, n, cudaMemcpyDeviceToHost));
+    for (uint8_t b : h) f = (f ^ b) * 1099511628211ull;
+  };
+  for (int L = 0; L < kLayers; L++) add(ring_at(k_win_, L, sl), kRingB);
+  for (int i = 0; dr_ && i < kDrStages; i++) add(ring_at(dr_->ring_kind(), i, sl), kRingB);
+  for (int k = 0; k < 3; k++) add(rec_at(k, sl), kRecB);
+  char s[17];
+  std::snprintf(s, sizeof s, "%016llx", (unsigned long long)f);
+  return s;
 }
 
 int Engine::fill_more_rows() const {
