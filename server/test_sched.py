@@ -118,6 +118,11 @@ Scenes:
            checkpoints P146's thinning drops, each followed by ≥ R rows; checkpoints kept, reuse and tokens = without
            it; decode_chunk pieces raised to R after a mark; a request cancelled after a mark leaves its slot at its
            newest checkpoint (the resent prompt: the same tokens); prefill_pack reads an open slot's next piece alone
+  dsv      DeepSeek-V4.1's prompt settings together (CKPT_ALIGN 2, fill_more, checkpoint_inside + checkpoint_last,
+           decode_chunk): a cold prompt whose last piece holds the planned point read as one fill_ckpt + its 2 last rows,
+           a short even-length prompt as one LAST step + ckpt_save_at at len − 2, a prompt beside a decoding reply whose
+           piece before the planned point ends R before it (marked) and whose next piece is one fill_ckpt — the same
+           tokens, drafts and checkpoints as all off
   engines  the served concurrency settings in the engines' serve.model.toml (the plus tree: GLM-5.3-Flash, ERNIE-5.5-Flash,
            Qwen3.8-Flash-Next, Ergo; an exported engine: its own if it is one of them): decode_chunk 4096 / decode_rounds
            1, prefill_shortest on, the idle floor 40 ms where prompts pack
@@ -2298,6 +2303,84 @@ def scene_more():
     check(got[0] == got[Rm], "pack: tokens differ from R 0")
 
 
+def _pieces(eng, sl):
+    """a slot's prompt calls in order: (name, first position, rows, fill_ckpt point or 0, marked)"""
+    out, mark = [], 0
+    for name, a in eng.log:
+        if name == "fill_more":
+            mark = a[0]
+        elif name in ("fill_ckpt", "fill", "step", "run") and a[0] in (iface.PROMPT, iface.LAST) and a[3] == [sl]:
+            if name == "fill" and out and out[-1][0] == "fill_ckpt" and out[-1][1] == a[2][0]:
+                continue  # (the fill inside the stand-in's fill_ckpt)
+            out.append((name, a[2][0], len(a[1]), a[6] if name == "fill_ckpt" else 0, bool(mark)))
+            mark = 0
+    return out
+
+
+def scene_dsv():
+    """DeepSeek-V4.1's prompt settings together — server/model.py CKPT_ALIGN 2, *opt* fill_more (R 2,541),
+    server.checkpoint_inside + checkpoint_last, chunk 8,192, decode_chunk 4,096 — against all of them off: (1) a cold
+    8,192-token prompt alone, its planned point (7,168) in its last piece: one fill_ckpt up to the prompt-end point
+    (8,190) and a LAST step of its 2 last rows — not a fill ending at the planned point and a 1,024-row LAST step with
+    ckpt_save_at; an edited resend restores 7,168; (2) a short prompt of even length (no planned point): one LAST step
+    and ckpt_save_at at len − 2 (no 2-row step); its resend restores len − 2; (3) a 15,462-token prompt read beside a
+    decoding reply: the decode_chunk piece before the planned point (14,438) ends R before it (11,896, CKPT_ALIGN down),
+    marked, and the next piece is one fill_ckpt to the prompt-end point (the R-row piece and the 1,022-row one of
+    before in one); tokens, drafts and checkpoint points the same as all off"""
+    CH, Rm = 8192, 2541
+    A = chat(8192, 211, msgs=1)
+    A2 = A[:-300] + chat(400, 212, 1)
+    S = chat(300, 213, msgs=1)
+    D, B = chat(120, 214, msgs=1), chat(15462, 215, msgs=1)
+    got = {}
+    for on in (False, True):
+        R = Run(slots=2, ctx=32768, chunk=CH, every=CH, decode_chunk=4096, checkpoints=32, pool_gib=8.0, align=2,
+                block=4, inside=on, eng=FakeEngine("rank0", more=Rm if on else 0, mtp=True))
+        R.s.ck_last = on
+        dr = _drafts_by_slot(R.eng)
+        a = R.ask(A, 20).wait()
+        pa = _pieces(R.eng, a.r.slot.i)
+        a2 = R.ask(A2, 20).wait()
+        n0 = len(R.eng.log)
+        b = R.ask(S, 20).wait()
+        ps = [x for x in _pieces(R.eng, b.r.slot.i)]
+        sv = [x for n, x in R.eng.log[n0:] if n == "ckpt_save_at"]
+        b2 = R.ask(S, 20).wait()
+        R.eng.delay = 0.002  # (D decodes through B's read)
+        d = R.ask(D, 3000)
+        while len(d.out) < 40:
+            time.sleep(0.002)
+        n1 = len(R.eng.log)
+        c = R.ask(B, 8).wait()
+        still = not d.ev.is_set()
+        d.wait()
+        R.stop()
+        sl = c.r.slot.i
+        pb = [x for x in _pieces(types.SimpleNamespace(log=R.eng.log[n1:]), sl)]
+        held = sorted(p for k in R.s.slots for p, _ in k.ck.values())
+        got[on] = ([x.out for x in (a, a2, b, b2, d, c)], dr, held, [x.r.cached for x in (a2, b2)])
+        _out("dsv", f"on {on}: A {pa} · S {ps} ckpt_save_at {[x[2] for x in sv]} · B beside a reply {pb}")
+        check(still, f"on {on}: reply D ended before B's read did")
+        check(a2.r.reuse == "via checkpoint" and a2.r.cached == 7168, f"on {on}: A2 {a2.r.reuse} {a2.r.cached} (7,168)")
+        check(b2.r.reuse == "via checkpoint" and b2.r.cached == 298, f"on {on}: S resent {b2.r.reuse} {b2.r.cached} (298)")
+        if not on:
+            check([(x[0], x[1], x[2]) for x in pa] == [("fill", 0, 7168), ("fill", 7168, 1022), ("step", 8190, 2)],
+                  f"off: A read as {pa}")
+            continue
+        check([(x[0], x[1], x[2], x[3]) for x in pa] == [("fill_ckpt", 0, 8190, 7168), ("step", 8190, 2, 0)],
+              f"on: A read as {pa} (want fill_ckpt [0, 8,190) at 7,168, then its 2 last rows)")
+        check([(x[0], x[1], x[2]) for x in ps] == [("step", 0, 300)] and [x[2] for x in sv] == [298],
+              f"on: S read as {ps}, ckpt_save_at {sv}")
+        want = [("fill", 0, 4096, 0, True), ("fill", 4096, 4096, 0, False), ("fill", 8192, 3704, 0, True),
+                ("fill_ckpt", 11896, 3564, 14438, False), ("step", 15460, 2, 0, False)]
+        check(pb == want, f"on: B beside a reply read as {pb} (want {want})")
+    x, y = got[False], got[True]
+    for i in range(6):
+        check(x[0][i] == y[0][i], f"request {i}: tokens differ at {diff(x[0][i], y[0][i])}")
+    check(x[1] == y[1], "drafts differ")
+    check(x[2] == y[2] and x[3] == y[3], f"checkpoints {y[2]} / reuse {y[3]} (off: {x[2]} / {x[3]})")
+
+
 def scene_idlefloor():
     """server.prefill_gather_idle_ms (with prefill_pack): a burst whose requests reach the server 40 ms apart with no
     arrival pending (a client on a jittery link) — idle, with the floor one fill and one LAST step of all three, on its
@@ -2413,7 +2496,8 @@ SCENES = {"align": scene_align, "big": scene_big, "same": scene_same, "pack": sc
           "world4": lambda: scene_world(4), "ckdraft": scene_ckdraft, "media": scene_media, "mfree": scene_mfree,
           "pred": scene_pred, "sse": scene_sse, "lp": scene_lp, "reclaim": scene_reclaim, "idlerecl": scene_idlerecl, "hard": scene_hard, "mem503": scene_mem503, "norecl": scene_noreclaim, "ckroom": scene_ckroom,
           "stagger4": scene_stagger4, "sharedprefix": scene_sharedprefix, "pool8": scene_pool8,
-          "drounds": scene_drounds, "idlefloor": scene_idlefloor, "engines": scene_engines, "more": scene_more}
+          "drounds": scene_drounds, "idlefloor": scene_idlefloor, "engines": scene_engines, "more": scene_more,
+          "dsv": scene_dsv}
 XFAIL = {}  # scene → the known bug it shows (one line)
 
 

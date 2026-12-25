@@ -73,6 +73,7 @@ class DraftIface {
   virtual ~DraftIface() = default;
   virtual void kinds(Caches& c) = 0;   // its cache kinds, before Caches::ready
   virtual void views(Caches& c) = 0;   // after ready: its views
+  virtual int ring_kind() const = 0;   // its context rings' cache kind (server.checkpoint_inside keeps them at d)
   // after a target step: rows r0 … r0 + n − 1 of the step (device CsaRow, main_hidden [·][15360] at the same rows)
   virtual void ctx(const bf16* main_hidden, const CsaRow* rows, int n, cudaStream_t s) = 0;
   // the drafts at each sequence's anchor (q.pos, q.last); waits once

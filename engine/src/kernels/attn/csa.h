@@ -64,6 +64,9 @@ void csa_kv_rows(const bf16* kv, long ldkv, const bf16* normw, const CsaRow* row
                  uint8_t* staged, cudaStream_t s);
 // the ring takes each sequence's staged rows at positions > pend − kWinRing (after the attention that read them)
 void csa_ring_store(const uint8_t* staged, const CsaRow* rows, int M, RingView ring, cudaStream_t s);
+// server.checkpoint_inside (model.h ckpt_inside): every given row into the ring, no pend rule — the caller gives the rows
+// a step ending at an earlier point d stores there (positions [d − kWinRing, d)); k_ring_store's copy otherwise
+void csa_ring_put(const uint8_t* staged, const CsaRow* rows, int M, RingView ring, cudaStream_t s);
 
 // ---- compressor of a kv source (model.py Compressor 429-485, Indexer 537-547, _compress_kv 740-764) -------------------
 struct CmpW {
@@ -87,6 +90,10 @@ struct CmpCache {
 // (ratio 2) every even row's kv ‖ score into its open-group record. Two launches (the records after every read).
 void csa_compress(int ratio, const float* kvs, const bf16* kv1, long ld, const CmpW& w, const CsaRow* rows,
                   const float2* cs_cmp, const float2* cs_grp, int M, CmpCache c, cudaStream_t s);
+// server.checkpoint_inside (model.h ckpt_inside): every given even row's open-group record (kv ‖ score, k_cmp_state's
+// copy, no pend rule) into one slot's record page `state` [kCsaStateFloats] — the caller gives the rows a step ending at
+// an earlier point d records (positions [d − 2·kCsaStateRows, d))
+void csa_cmp_state_put(const float* kvs, long ld, const CsaRow* rows, int M, float* state, cudaStream_t s);
 
 // ---- attention (model.py Attention.forward 766-783, kernel.py sparse_attn 310-403) ---------------------------------
 // Keys of row r at pos p: the window positions max(wlo, p − 127) … p (chunk 0: entries 0 … 127), then the compressed

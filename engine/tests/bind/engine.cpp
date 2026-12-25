@@ -146,6 +146,24 @@ void fill(int kind, const std::vector<int>& ids, const std::vector<int>& pos, co
   E->step(kind, ids, pos, slot, ss, false);
 }
 
+// *opt* server.checkpoint_inside (docs/iface.md): fill of one sequence (PROMPT) that also saves its state at `at`
+// rounded down to CKPT_ALIGN 2, inside its rows, into checkpoint buffer id (Engine::ckpt_inside: the bytes ckpt_save
+// stores after a fill that ends there) → the position saved, or −1 (buffer id empty — also when the fill throws, e.g.
+// KV pool full: the server's books count it free)
+long fill_ckpt(int kind, const std::vector<int>& ids, const std::vector<int>& pos, const std::vector<int>& slot,
+               const std::vector<int>& ss, const std::vector<int>& nxt, long at, int id) {
+  ifb::check_kind(kind, ifb::kFillKinds, "fill_ckpt");
+  E->ckpt_inside(slot.size() == 1 && kind == kPrompt ? slot[0] : -1, at, id);
+  try {
+    fill(kind, ids, pos, slot, ss, nxt);
+  } catch (...) {
+    E->ckpt_inside(-1, 0, -1);  // (a throw before the step took it: no request left for a later one)
+    E->ckpt_drop(id);
+    throw;
+  }
+  return E->ckpt_inside_done();
+}
+
 torch::Tensor step(int kind, const std::vector<int>& ids, const std::vector<int>& pos, const std::vector<int>& slot,
                    const std::vector<int>& ss, bool all_logits, const std::vector<int>& rows) {
   ifb::check_kind(kind, ifb::kStepKinds, "step");
@@ -393,6 +411,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("next") = std::vector<int>{}, nogil());
   m.def("step", &step, py::arg("kind"), py::arg("ids"), py::arg("pos"), py::arg("slot"), py::arg("seq_start"),
         py::arg("all_logits"), py::arg("rows") = std::vector<int>{});
+  m.def("fill_ckpt", &fill_ckpt, nogil());  // *opt* server.checkpoint_inside
   m.def("run", &run);
   m.def("verify", [](const std::vector<int>& ids, const std::vector<int>& pos, const std::vector<int>& slot,
                      const std::vector<int>& ss) {
@@ -465,6 +484,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("ckpt_on", [] { return E->ckpt_on(); });
   m.def("ckpt_init", [](int n) { E->ckpt_init(n); }, nogil());
   m.def("ckpt_save", [](int s, int id) { return E->ckpt_save(s, id); }, nogil());
+  // *opt* server.checkpoint_last: right after a prompt's last step that read past q (≤ 64 rows), its state at q
+  m.def("ckpt_save_at", [](int s, int id, long q) { return E->ckpt_save_at(s, id, q); }, nogil());
+  // tests: FNV-1a 64 of a slot's rings (40 + the drafter's 3) and open-group records — what a checkpoint copies
+  m.def("slot_hash", [](int s) { return E->slot_hash(s); }, nogil());
   m.def("ckpt_restore", [](int s, int id) {
     const long q = E->ckpt_restore(s, id);
     if (q >= 0) g_sq.erase(s);
