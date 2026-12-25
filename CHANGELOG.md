@@ -2,6 +2,10 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.0.17 — 2026-12-25
+- common: public text: no references to the project owner in comments and docs; check_public rejects them
+- image `dsv41-plus:7cf8afc4` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.0.16 — 2026-12-25
 - common: drafter library: DFlash-2 selector top 32 and 128 query rows a kv head (Mistral 5 Nano's second drafter); other engines bit-identical
 - image `dsv41-plus:7cf8afc4` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)

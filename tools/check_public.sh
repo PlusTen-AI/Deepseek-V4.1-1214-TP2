@@ -3,7 +3,7 @@
 # searched for tools/site.local.sh's PRIVATE pattern (addresses, host and user names), and the private files must not
 # be tracked (CLAUDE.md, results/, serve.local.toml, tools/site.local.sh). The history's commit messages and authors are
 # searched too (the same pattern, e-mail addresses, session links); the only addresses let through are the author's
-# GitHub noreply address (git config user.email) and the co-author line's noreply@anthropic.com. Any hit fails. Korean text is counted (info).
+# GitHub noreply address (git config user.email) and the co-author line's noreply@anthropic.com. Any hit fails. Tracked files must not name the project owner (the word for him, English or Korean; CLAUDE.md and results/ aside). Korean text is counted (info).
 set -uo pipefail
 cd "$(dirname "$0")/.." && . tools/qlog.sh && . tools/names.sh
 [ -f tools/site.local.sh ] || bad public "tools/site.local.sh missing — its PRIVATE pattern is what this checks"
@@ -18,6 +18,9 @@ p=$(grep -E '^(CLAUDE\.md|serve\.local\.toml|tools/site\.local\.sh)$|^(results|\
 [ -z "$p" ] || bad public "private files are tracked: $p"
 hits=$(git ls-files -z | xargs -0 grep -niIE "$PRIVATE" 2>/dev/null | cut -c1-160 | head -20)
 [ -z "$hits" ] || { echo "$hits"; bad public "this site's values in tracked files (above)"; }
+# the project owner is not named in public text (pattern spelled with a bracket so this file does not match itself)
+own=$(git ls-files -z | grep -zvE '(^|/)CLAUDE\.md$|^(results|\.work)/' | xargs -0 grep -nIiE '\bbo[s]s\b|보[스]' 2>/dev/null | cut -c1-160 | head -20)
+[ -z "$own" ] || { echo "$own"; bad public "the project owner is named in tracked files (above)"; }
 msg=$(git log --format='%an <%ae> · %cn <%ce>%n%B' HEAD \
   | sed -E "s/<($NOREPLY|noreply@anthropic\\.com)>/<>/g" \
   | grep -niE "$PRIVATE|claude\.ai/|session_[A-Za-z0-9]{8,}|[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+\.[A-Za-z.]{2,}" | cut -c1-160 | head -20)
