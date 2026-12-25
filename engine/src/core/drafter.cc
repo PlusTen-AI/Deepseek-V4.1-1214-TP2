@@ -354,10 +354,11 @@ void Drafter::load(const Init& in, const Source& src, const Hooks& hooks, cudaSt
   const bool sel = c.markov == Markov::kSelector;
   const bool mz = c.muse_round;  // every NVFP4 Lin below in muse-inference's 16-bit decode (nvfp4_of)
   if (c.kind != Backbone::kQwen3 || (c.markov != Markov::kVanilla && !sel)) qlog::fail("drafter", "kind not built");
-  if (sel && (c.sel_topk != kSelTop || c.mrank < 16 || c.mrank > kSelRank || c.mrank % 16 || c.anchor_first ||
+  if (sel && (!sel_top_ok(c.sel_topk) || c.mrank < 16 || c.mrank > kSelRank || c.mrank % 16 || c.anchor_first ||
               c.confidence || c.draw_trunc || c.vocab_real != c.vocab))
-    qlog::fail("drafter", "selector: top %d (built: %d), rank %d (≤ %d); anchor_first / confidence / draw_trunc off",
-               c.sel_topk, kSelTop, c.mrank, kSelRank);
+    qlog::fail("drafter", "selector: top %d (built: 16, 32), rank %d (≤ %d); anchor_first / confidence / draw_trunc off",
+               c.sel_topk, c.mrank, kSelRank);
+  top_ = sel ? c.sel_topk : kSelTop;
   if (c.conv_group && (c.conv_group % 8 || c.hidden % c.conv_group || (4 * c.hidden / c.conv_group) % 64))
     qlog::fail("drafter", "conv: hidden %d, group %d", c.hidden, c.conv_group);
   pre_ = in.pre_cut;
@@ -376,8 +377,11 @@ void Drafter::load(const Init& in, const Source& src, const Hooks& hooks, cudaSt
   if (c.layers < 1 || c.layers > kMaxLayers || c.block < 2 || c.block > kMaxBlock || in.max_rows < 64 ||
       c.block * slots_ > in.max_rows)
     qlog::fail("drafter", "layers %d, block %d × slots %d (rows a call ≤ %d)", c.layers, c.block, slots_, in.max_rows);
-  if (c.block * (c.qheads / c.kvheads) % 16 || c.block * (c.qheads / c.kvheads) > 64)
-    qlog::fail("drafter", "attention: block %d × %d q heads a kv head", c.block, c.qheads / c.kvheads);
+  {  // the block attention's rows a kv head: ≤ 64 (one CTA), or 128 (two CTAs of 64 rows — kernels/dsk attn)
+    const int R = c.block * (c.qheads / c.kvheads);
+    if (R % 16 || R > 128 || (R > 64 && R % 64))
+      qlog::fail("drafter", "attention: block %d × %d q heads a kv head", c.block, c.qheads / c.kvheads);
+  }
   if (!hk_.embed || !hk_.head) qlog::fail("drafter", "hooks: embed and head needed");
   qh_ = c.qheads / W_, kvh_ = c.kvheads / W_, I_ = c.inter / W_, Vp_ = c.vocab / W_, Hp_ = c.hidden / W_;
   nd_ = c.anchor_first ? c.block : c.block - 1;
@@ -518,16 +522,17 @@ void Drafter::load(const Init& in, const Source& src, const Hooks& hooks, cudaSt
     apart_ = dbuf<float2>(size_t(S) * logit_blocks(Vp_)), cand_ = dbuf<float2>(S);
     cands_ = dbuf<float2>(size_t(S) * W_);
   } else {  // the selector's: candidates by block row, the codebook rows and scores of slots × drafts positions
-    const size_t ne = size_t(S) * nd_ * kSelTop;
-    rec_ = dbuf<SparseCand>(size_t(M) * kSparseRec), cpk_ = dbuf<Cand>(size_t(M) * kSelTop);
-    call_ = W_ > 1 ? dbuf<Cand>(size_t(M) * kSelTop * W_) : cpk_;
-    ids_ = dbuf<int>(size_t(M) * kSelTop), ux_ = dbuf<float>(size_t(M) * kSelTop);
+    const int T = top_;  // (Config::sel_topk: 16 or 32 candidates a draft position)
+    const size_t ne = size_t(S) * nd_ * T;
+    rec_ = dbuf<SparseCand>(size_t(M) * kSparseRec), cpk_ = dbuf<Cand>(size_t(M) * T);
+    call_ = W_ > 1 ? dbuf<Cand>(size_t(M) * T * W_) : cpk_;
+    ids_ = dbuf<int>(size_t(M) * T), ux_ = dbuf<float>(size_t(M) * T);
     hpr_ = dbuf<bf16>(size_t(M) * c.mrank);
     pidx_ = dbuf<int>(ne), sidx_ = dbuf<int>(ne);
     prow_ = dbuf<bf16>(ne * c.mrank), srow_ = dbuf<bf16>(ne * c.mrank);
-    S_ = dbuf<float>(ne * kSelTop);
-    old_ = dbuf<int>(size_t(S) * kSelTop);
-    CUDA_CHECK(cudaMemset(old_, 0xFF, size_t(S) * kSelTop * 4));  // −1: nothing written yet
+    S_ = dbuf<float>(ne * T);
+    old_ = dbuf<int>(size_t(S) * T);
+    CUDA_CHECK(cudaMemset(old_, 0xFF, size_t(S) * T * 4));  // −1: nothing written yet
   }
   if (c.conv_group) cv_ = dbuf<bf16>(size_t(M) * H), coef_ = dbuf<bf16>(size_t(M) * (4 * H / c.conv_group));
   zf_ = dbuf<float>(size_t(S) * c.vocab), qp_ = dbuf<float>(size_t(S) * nd_), prob_ = dbuf<float>(S);
@@ -652,35 +657,37 @@ void Drafter::ctx_dev(const bf16* taps, const CtxRow* meta, int M, cudaStream_t 
 
 // DFlash2's draft chain (Markov::kSelector; drafter.h): the candidates of every block row, the scores of every
 // (predecessor, candidate) pair of the drafts, then the walk — a pick or a draw a draft
-void Drafter::selector(int B, bool drawn, bool gc, bool pdl, Spec* sp, cudaStream_t s) {
+void Drafter::selector(int B, bool drawn, bool gc, bool c32, bool pdl, Spec* sp, cudaStream_t s) {
   const Config& c = C_;
-  const int M = c.block * B, row0 = 1, N = nd_, n = B * N * kSelTop;
+  const int T = top_, M = c.block * B, row0 = 1, N = nd_, n = B * N * T;
   sample_cands(base_, M, Vp_, R_ * Vp_, rec_, s);  // this rank's vocabulary part: its candidates from the top
-  cand_pack(rec_, M, cpk_, s, pdl, c.muse_round);  // (muse: the top 16 of the bf16 values)
+  cand_pack(rec_, M, cpk_, s, pdl, c.muse_round, T);  // (muse: the top T of the bf16 values)
   if (W_ > 1) {
-    const long long w = (long long)sizeof(Cand) * kSelTop;
+    const long long w = (long long)sizeof(Cand) * T;
     const AgPiece pc{cpk_, call_, w, w * W_, 0, w, int(w)};
     comm_->gather_rows(&pc, 1, M, s, false);
   }
-  cand_merge(call_, W_, M, ids_, ux_, s, pdl);
+  cand_merge(call_, W_, M, ids_, ux_, s, pdl, T);
   lin(hp_, h_, hpr_, M, s);
-  sel_index(ids_, prev_, B, c.block, row0, N, pidx_, sidx_, s, pdl);  // (prev_: the anchors until the first pick)
+  sel_index(ids_, prev_, B, c.block, row0, N, pidx_, sidx_, s, pdl, T);  // (prev_: the anchors until the first pick)
   if (pcb_) take_rows(pcb_, c.mrank, pidx_, n, prow_, s, pdl);  // (bf16 tables as stored)
   else nvfp4_rows(pcc_, pcs_, pcg_, c.mrank, pidx_, n, prow_, nullptr, s, pdl);
   if (scb_) take_rows(scb_, c.mrank, sidx_, n, srow_, s, pdl);
   else nvfp4_rows(scc_, scs_, scg_, c.mrank, sidx_, n, srow_, nullptr, s, pdl);
-  sel_edges(prow_, srow_, ux_, hpr_, B, c.block, row0, N, c.mrank, S_, s, pdl, c.muse_round);
+  sel_edges(prow_, srow_, ux_, hpr_, B, c.block, row0, N, c.mrank, S_, s, pdl, c.muse_round, T);
   for (int t = 0; t < N; t++) {
     if (!drawn) {
-      // P809: the walk row (from the predecessor, before the pick moves prev_) → its softmax at the pick, T 1
-      if (gc) sel_row(S_, ids_, prev_, B, c.block, row0, N, t, zf_, c.vocab, old_, s, pdl);
-      sel_pick(S_, ids_, B, c.block, row0, N, t, nd_, prev_, drafts_, qp_, s, pdl);
+      // P809: the walk row (from the predecessor, before the pick moves prev_) → its softmax at the pick, T 1 —
+      // Switches::conf32: over the top candidates (sel_conf) instead of the full-vocabulary row
+      if (gc && c32) sel_conf(S_, ids_, prev_, B, c.block, row0, N, t, prob_, s, pdl, T);
+      else if (gc) sel_row(S_, ids_, prev_, B, c.block, row0, N, t, zf_, c.vocab, old_, s, pdl, T);
+      sel_pick(S_, ids_, B, c.block, row0, N, t, nd_, prev_, drafts_, qp_, s, pdl, T);
       if (gc) {
-        greedy_conf_rows(zf_, B, c.vocab, p_temp_, prev_, prob_, s);
+        if (!c32) greedy_conf_rows(zf_, B, c.vocab, p_temp_, prev_, prob_, s);
         put_qp(prob_, B, t, nd_, qp_, s, false);
       }
     } else {  // the q row (−inf off the candidates), the draw at the temperature, the row kept for the accept
-      sel_row(S_, ids_, prev_, B, c.block, row0, N, t, zf_, c.vocab, old_, s, pdl);
+      sel_row(S_, ids_, prev_, B, c.block, row0, N, t, zf_, c.vocab, old_, s, pdl, T);
       sample_rows(zf_, B, c.vocab, p_temp_, p_topk_, p_topp_, p_minp_, p_seed_, p_ctr_ + size_t(t) * B, tok_, prob_, s);
       if (gc) greedy_conf_rows(zf_, B, c.vocab, p_temp_, tok_, prob_, s);  // P809: the call's greedy rows (T 0)
       put(tok_, prob_, B, t, nd_, prev_, drafts_, qp_, zf_, c.vocab, seq_, p_temp_, sp->qs, s, false);
@@ -688,7 +695,7 @@ void Drafter::selector(int B, bool drawn, bool gc, bool pdl, Spec* sp, cudaStrea
   }
 }
 
-void Drafter::forward(int B, int hmax, bool drawn, bool gc, bool pdl, bool agree, Spec* sp, cudaStream_t s) {
+void Drafter::forward(int B, int hmax, bool drawn, bool gc, bool c32, bool pdl, bool agree, Spec* sp, cudaStream_t s) {
   const Config& c = C_;
   const int M = c.block * B, H = c.hidden, grp = c.qheads / c.kvheads;
   const size_t HB = size_t(M) * H;
@@ -735,7 +742,7 @@ void Drafter::forward(int B, int hmax, bool drawn, bool gc, bool pdl, bool agree
   const int row0 = c.anchor_first ? 0 : 1, nb = logit_blocks(Vp_);
   const bool st = sp && sp->strict.on();  // P807
   const bool sel = c.markov == Markov::kSelector;
-  if (sel) selector(B, drawn, gc, pdl, sp, s);  // (P807's mask is not applied to its drafts: the q rows are what was drawn)
+  if (sel) selector(B, drawn, gc, c32, pdl, sp, s);  // (P807's mask is not applied to its drafts: the q rows are what was drawn)
   for (int i = 0; i < (sel ? 0 : nd_); i++) {
     // vanilla Markov: e = w1[prev] (also kept for the confidence head), bias = e · w2ᵀ (this rank's part)
     nvfp4_rows(w1c_, w1s_, w1g_, c.mrank, prev_, B, lat_, mem_ + size_t(i) * B * c.mrank, s, pdl);
@@ -815,6 +822,7 @@ void Drafter::draft(const std::vector<SpecSeq*>& seqs, Spec* sp, long max_pos, c
   // computed at any call size
   const bool cut = sw.adapt && sp && B <= rule->solo && !sw.lengths;
   const bool gc = ((cut && sw.greedy) || sw.lengths) && greedy;
+  const bool c32 = sw.conf32 && C_.markov == Markov::kSelector;  // (Switches::conf32: the all-greedy call's q there)
   const bool st = sp && sp->strict.on();  // P807: each sequence's block open after `last` (its first step's mode)
   std::vector<int> hf(st ? B : 0);
   for (int b = 0; b < int(hf.size()); b++) hf[b] = sp->strict.after(sp->strict.state(go[b]->slot), go[b]->last);
@@ -878,17 +886,18 @@ void Drafter::draft(const std::vector<SpecSeq*>& seqs, Spec* sp, long max_pos, c
       while (wb < c.window + c.block) wb *= 2;
       hb = std::min(hb, wb);
     }
-    auto run = [&] { forward(B, hb, drawn, gc, pdl, agree, sp, s); };
+    auto run = [&] { forward(B, hb, drawn, gc, c32, pdl, agree, sp, s); };
     const long qs = drawn ? long(reinterpret_cast<intptr_t>(sp->qs)) : 0L;
     // (+ the patch state, as the step graphs' key: a test that switches a kernel patch in-process — the linears' P900 /
     // P2924 picks — gets graphs of that state; serving never switches)
-    const size_t nodes = graphs_.run({B, long(drawn), hb, long(pdl) | long(agree) << 1 | long(st) << 2 | long(gc) << 3, qs,
+    const size_t nodes = graphs_.run({B, long(drawn), hb, long(pdl) | long(agree) << 1 | long(st) << 2 | long(gc) << 3 |
+                                      long(c32) << 4, qs,
                                       long(std::hash<std::string>{}(patch::active()))},
                                      1, 32, s, run, [&](int) { run(); });
     if (nodes && (++gn_ & (gn_ - 1)) == 0)
       qlog::info("graph", "rank%d · draft graph %ld (B %d%s): %zu nodes", R_, gn_, B, drawn ? ", drawn" : "", nodes);
   } else {
-    forward(B, hmax, drawn, gc, pdl, agree, sp, s);
+    forward(B, hmax, drawn, gc, c32, pdl, agree, sp, s);
   }
   // read back: drafts, q probabilities, conf (rank 0's under agree) — one wait
   std::vector<int> dr(size_t(B) * nd_);

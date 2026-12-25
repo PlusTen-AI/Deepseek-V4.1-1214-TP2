@@ -203,10 +203,14 @@ __global__ void k_ctx_kv(const bf16* __restrict__ k, const bf16* __restrict__ v,
   put_kv(c, h, k + o, v + o, kn + layer * 128, eps, inv, m.pos, c.row(layer, m.slot, m.pos));
 }
 
-// ---- block attention: one CTA = (chunk, kv head, sequence), R / 16 warps × 16 query rows (row i: position i / grp,
-// head h · grp + i % grp) -------------------------------------------------------------------------------------------
+// ---- block attention: one CTA = (chunk, kv head × part, sequence), Rc / 16 warps × 16 query rows (row i of the kv
+// head's R = block · grp: position i / grp, head h · grp + i % grp). R ≤ 64: one part (Rc = R — the kernel before parts
+// existed); R 128 (e.g. block 16 × GQA 8): two parts of Rc = 64 rows, each CTA its own rows over the same keys (a row's
+// chain is its own: the same bits as in one CTA) ------------------------------------------------------------------------
 constexpr int kTile = 64, kLdS = 136;  // keys a tile; smem row stride (bf16): 272 B, conflict-free fragments
-constexpr int kMaxRows = 64;
+constexpr int kMaxRows = 64;           // query rows a CTA
+constexpr int kMaxKvRows = 128;        // query rows a kv head (parts of kMaxRows)
+__host__ __device__ inline int attn_parts(int R) { return R > kMaxRows ? R / kMaxRows : 1; }
 // shared memory: a region for K, then one for V; a bf16 part: two tiles (the stages); an e4m3 part: two stages of its
 // bytes + one bf16 tile (converted exactly before the tile's MMAs)
 constexpr int kTileB = kTile * kLdS * 2, kStg8 = kTile * 128, kRegion = 2 * kTileB;
@@ -284,7 +288,9 @@ __global__ void __launch_bounds__(128) k_attn(const bf16* __restrict__ q, int ld
                                               float* __restrict__ ws) {
   if constexpr (PDL) p380::enter();
   extern __shared__ __align__(16) bf16 smem[];
-  const int ch = blockIdx.x, h = blockIdx.y, b = blockIdx.z, kvh = c.kvh, R = block * grp, nt_ = blockDim.x;
+  const int np = attn_parts(block * grp), R = block * grp / np;  // parts of the kv head's rows, this CTA's rows
+  const int ch = blockIdx.x, h = blockIdx.y / np, part = blockIdx.y % np, b = blockIdx.z, kvh = c.kvh, nt_ = blockDim.x;
+  const int rb = part * R;  // the part's first row of the kv head's block · grp
   const Seq sq = seq[b];
   const Span sp = span(sq.pos, block, window);
   if (ch >= sp.nch) return;
@@ -296,15 +302,16 @@ __global__ void __launch_bounds__(128) k_attn(const bf16* __restrict__ q, int ld
   long long lo[2], hi[2];
 #pragma unroll
   for (int e = 0; e < 2; e++) {
-    const int j = (e ? r1 : r0) / grp;
+    const int j = (rb + (e ? r1 : r0)) / grp;
     const long long me = sq.pos + (causal ? j : 0);  // causal 2 (non-causal, row window): the row's own position
     hi[e] = causal == 1 ? sq.pos + j : sq.pos + block - 1;
     lo[e] = window ? (me - window + 1 > 0 ? me - window + 1 : 0) : 0;
   }
   uint32_t qa[8][4];
   {
-    const bf16* q0 = q + (long long)(b * block + r0 / grp) * ldq + (h * grp + r0 % grp) * 128;
-    const bf16* q1 = q + (long long)(b * block + r1 / grp) * ldq + (h * grp + r1 % grp) * 128;
+    const int g0 = rb + r0, g1 = rb + r1;
+    const bf16* q0 = q + (long long)(b * block + g0 / grp) * ldq + (h * grp + g0 % grp) * 128;
+    const bf16* q1 = q + (long long)(b * block + g1 / grp) * ldq + (h * grp + g1 % grp) * 128;
 #pragma unroll
     for (int ks = 0; ks < 8; ks++) {
       qa[ks][0] = *reinterpret_cast<const uint32_t*>(q0 + ks * 16 + 2 * t);
@@ -409,7 +416,7 @@ __global__ void __launch_bounds__(128) k_attn(const bf16* __restrict__ q, int ld
     lrow[r] += __shfl_xor_sync(0xffffffffu, lrow[r], 1);
     lrow[r] += __shfl_xor_sync(0xffffffffu, lrow[r], 2);
   }
-  float* P = ws + ((size_t(b) * kvh + h) * kMaxChunks + ch) * part_floats(R);
+  float* P = ws + (((size_t(b) * kvh + h) * np + part) * kMaxChunks + ch) * part_floats(R);
   if (t == 0) P[r0] = mrow[0], P[r1] = mrow[1], P[R + r0] = lrow[0], P[R + r1] = lrow[1];
   float* O = P + 2 * R;
 #pragma unroll
@@ -423,10 +430,11 @@ template <bool PDL>
 __global__ void k_attn_merge(const float* __restrict__ ws, const Seq* __restrict__ seq, int block, int grp, int kvh,
                              int nqh, int window, bf16* o) {
   if constexpr (PDL) p380::enter();
-  const int i = blockIdx.x, h = blockIdx.y, b = blockIdx.z, d = threadIdx.x, R = block * grp;
+  const int np = attn_parts(block * grp), R = block * grp / np;  // (k_attn's parts: row ri of the kv head in part
+  const int ri = blockIdx.x, h = blockIdx.y, b = blockIdx.z, d = threadIdx.x, part = ri / R, i = ri % R;  // ri / R)
   const Span sp = span(seq[b].pos, block, window);
   const size_t pf = part_floats(R);
-  const float* P0 = ws + (size_t(b) * kvh + h) * kMaxChunks * pf;
+  const float* P0 = ws + ((size_t(b) * kvh + h) * np + part) * kMaxChunks * pf;
   float M = -INFINITY;
   for (int c = 0; c < sp.nch; c++) M = fmaxf(M, P0[c * pf + i]);
   float L = 0.f, A = 0.f;
@@ -436,7 +444,7 @@ __global__ void k_attn_merge(const float* __restrict__ ws, const Seq* __restrict
     L = fmaf(f, P[R + i], L);
     A = fmaf(f, P[2 * R + i * 128 + d], A);
   }
-  o[(size_t(b) * block + i / grp) * (nqh * 128) + (h * grp + i % grp) * 128 + d] = __float2bfloat16_rn(A / L);
+  o[(size_t(b) * block + ri / grp) * (nqh * 128) + (h * grp + ri % grp) * 128 + d] = __float2bfloat16_rn(A / L);
 }
 
 template <bool PDL>
@@ -625,8 +633,9 @@ int attn_chunks(int hmax, int block, int window) {
 }
 void attn(const bf16* q, int ldq, const Seq* seq, int B, int block, int grp, Caches c, int layer, bool causal,
           int window, int hmax, void* ws, bf16* o, cudaStream_t s, bool pdl, bool row_window) {
-  const int R = block * grp;
-  if (R % 16 || R > kMaxRows) qlog::fail("dsk", "attention: %d query rows a kv head (block %d × %d)", R, block, grp);
+  const int R = block * grp, np = attn_parts(R), Rc = R / np;  // (Rc: a CTA's rows)
+  if (R % 16 || R > kMaxKvRows || (R > kMaxRows && R % kMaxRows))
+    qlog::fail("dsk", "attention: %d query rows a kv head (block %d × %d)", R, block, grp);
   static bool attr = false;
   if (!attr) {
     for (auto k : {k_attn<false, false, false>, k_attn<true, false, false>, k_attn<false, true, false>,
@@ -636,7 +645,7 @@ void attn(const bf16* q, int ldq, const Seq* seq, int B, int block, int grp, Cac
     attr = true;
   }
   float* w = static_cast<float*>(ws);
-  const dim3 grid(attn_chunks(hmax, block, window), c.kvh, B), thr(2 * R);
+  const dim3 grid(attn_chunks(hmax, block, window), c.kvh * np, B), thr(2 * Rc);
   const int cz = causal ? 1 : (row_window && window ? 2 : 0);  // 2: non-causal, each row's own window bound
   using K = void (*)(const bf16*, int, const Seq*, int, int, Caches, int, int, int, float*);
   const K ks[2][2][2] = {{{k_attn<false, false, false>, k_attn<false, false, true>},

@@ -126,7 +126,8 @@ struct Config {
   // DFlash2 (all off: the drafter above)
   int conv_group = 0;        // > 0: two-tap grouped dynamic convs around every layer's attention and MLP — channels a
                              // group (kernel_projection: hidden → 4 · hidden / conv_group = [side][tap][group])
-  int sel_topk = 0;          // kSelector: candidates a draft position (kernels/dsk/dfl2.h kSelTop); mrank = its rank
+  int sel_topk = 0;          // kSelector: candidates a draft position, 16 (kernels/dsk/dfl2.h kSelTop) or 32; mrank =
+                             // its rank
   bool row_window = false;   // non-causal + window: row j's first key is p + j − window + 1 (the maker's mask |kp −
                              // (p + j)| < window), in place of the anchor's p − window + 1
   // DFlash2 at Meta muse-inference's rounding points (kernels/dsk/dfl2.h conv2 / sel_edges muse): the convs' fp32
@@ -180,6 +181,11 @@ struct Switches {
   // ignored) and every greedy sequence's q probabilities computed at any call size (greedy_conf_rows: P809's value).
   // A block drafter makes all its drafts in one forward, so only the verify rows are a choice
   bool lengths = false;
+  // a call of greedy sequences only, with their q probabilities (lengths / P809): each one the walk row's softmax at
+  // T 1 at its pick over the top candidates (kernels/dsk sel_conf) instead of greedy_conf_rows on sel_row's full-vocabulary
+  // row (−inf off the candidates: the same value but for the summation order) — the drafts are the same; a length rule's
+  // input only (default off: as before; Mistral 5 Nano's DFlash-2 turns it on: −0.8 ms a greedy round at B 1, 12-25)
+  bool conf32 = false;
 };
 
 class Drafter {
@@ -246,8 +252,9 @@ class Drafter {
   const bf16* dbg_h() const { return h_; }
   const float* dbg_base() const { return base_; }
   // tests (kSelector), the last draft call, by block row m = b · block + j (draft t of b: j = 1 + t): the merged
-  // candidates' ids / unary [block · B][kSelTop] · the hidden_projection rows [block · B][mrank] · the scores
-  // [B · drafts][kSelTop][kSelTop] (row p: the predecessor's slot among draft t − 1's candidates; t = 0: any p)
+  // candidates' ids / unary [block · B][top] · the hidden_projection rows [block · B][mrank] · the scores
+  // [B · drafts][top][top] (row p: the predecessor's slot among draft t − 1's candidates; t = 0: any p) — top =
+  // Config::sel_topk
   const int* dbg_ids() const { return ids_; }
   const float* dbg_x() const { return ux_; }
   const bf16* dbg_hp() const { return hpr_; }
@@ -272,6 +279,7 @@ class Drafter {
   Hooks hk_;
   PComm* comm_ = nullptr;
   int R_ = 0, W_ = 1, qh_ = 0, kvh_ = 0, I_ = 0, Vp_ = 0, Hp_ = 0, nd_ = 0, slots_ = 1, crows_ = 0, B_ = 0;
+  int top_ = kSelTop;  // kSelector: Config::sel_topk (16 or 32)
   bool kf8_ = true, vf8_ = false, cache_ok_ = false;
   double wbytes_ = 0;
   std::vector<Layer> L_;
@@ -317,10 +325,10 @@ class Drafter {
   int *ids_ = nullptr, *pidx_ = nullptr, *sidx_ = nullptr, *old_ = nullptr;
   float *ux_ = nullptr, *S_ = nullptr;
   // gc (P809): greedy rows' q probabilities = greedy_conf_rows of their draft rows (else pick's 1 / the draw's value)
-  void selector(int B, bool drawn, bool gc, bool pdl, Spec* sp, cudaStream_t s);
+  void selector(int B, bool drawn, bool gc, bool c32, bool pdl, Spec* sp, cudaStream_t s);
   void ar(bf16* x, size_t n, cudaStream_t s);
   void lin(const Lin& L, const bf16* x, bf16* y, int M, cudaStream_t s);  // ≤ 64-row passes (whole_m: one call)
-  void forward(int B, int hmax, bool drawn, bool gc, bool pdl, bool agree, Spec* sp, cudaStream_t s);
+  void forward(int B, int hmax, bool drawn, bool gc, bool c32, bool pdl, bool agree, Spec* sp, cudaStream_t s);
 };
 
 }  // namespace dsk
