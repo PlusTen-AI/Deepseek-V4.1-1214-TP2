@@ -17,8 +17,12 @@
 namespace PLUS_NS {
 namespace dsk {
 
-constexpr int kSelTop = 16;    // candidates a draft position (selector_top_k; the kernels' CTA shapes are built for 16)
-constexpr int kSelRank = 256;  // selector rank at most (rank % 8 == 0)
+constexpr int kSelTop = 16;     // candidates a draft position (selector_top_k): the default — every call below takes
+                                // `top` = 16 (the kernels as before) or 32 (Mistral 5 Nano's tlwu drafter: the same
+                                // kernels at that width — every operation per candidate pair unchanged)
+constexpr int kSelTopMax = 32;  // `top` at most (a warp's lanes; sel_edges: top² threads)
+constexpr int kSelRank = 256;   // selector rank at most (rank % 8 == 0)
+inline bool sel_top_ok(int top) { return top == 16 || top == 32; }
 
 // a candidate (kernels/sample SparseCand's layout: 8 bytes)
 struct Cand {
@@ -42,6 +46,7 @@ struct Cand {
 void conv2(const bf16* x, const bf16* coef, int side, const bf16* base, int M, int block, int H, int group, bf16* y,
            cudaStream_t s, bool pdl = false, bool muse = false);
 
+// Every call below: `top` (16 = kSelTop, the default, or 32) candidates a row — kSelTop in the shapes stands for it.
 // A rank's records (kernels/sample sample_cands: [M][kSparseRec], the vocabulary part's candidates from the top —
 // larger logit first, ties to the lower id) → its first kSelTop: out [M][kSelTop]
 // muse (Config::muse_round): Meta muse-inference's candidates — the top kSelTop of the bf16 head values (ET muse-glimmer
@@ -49,16 +54,17 @@ void conv2(const bf16* x, const bf16* coef, int side, const bf16* base, int M, i
 // cuda.py:497-535 dflash2_top_candidates: a tied cutoff keeps the lowest token ids): the record's
 // kSparseK entries re-ranked by (bf16 of the logit, larger first; ties to the lower id), x = that bf16 value. Exact
 // unless the bf16 value of the record's last entry equals the kSelTop-th's (a tie group past kSparseK fp32 places)
-void cand_pack(const SparseCand* rec, int M, Cand* out, cudaStream_t s, bool pdl = false, bool muse = false);
+void cand_pack(const SparseCand* rec, int M, Cand* out, cudaStream_t s, bool pdl = false, bool muse = false,
+               int top = kSelTop);
 // The W ranks' lists all [M][W][kSelTop] (ids distinct) → the row's kSelTop best in the same order: ids [M][kSelTop],
 // x [M][kSelTop] = bf16 of the logit as fp32 (the maker's unary is a bf16 tensor). NaN ranks as −inf.
-void cand_merge(const Cand* all, int W, int M, int* ids, float* x, cudaStream_t s, bool pdl = false);
+void cand_merge(const Cand* all, int W, int M, int* ids, float* x, cudaStream_t s, bool pdl = false, int top = kSelTop);
 
 // The codebook rows the edges read, as row indices for dsk nvfp4_rows: for sequence b, draft t, slot k
 //   pidx[(b · N + t) · kSelTop + k] = t == 0 ? anchor[b] : ids[b · block + row0 + t − 1][k]     (predecessors)
 //   sidx[(b · N + t) · kSelTop + k] = ids[b · block + row0 + t][k]                              (candidates)
 void sel_index(const int* ids, const int* anchor, int B, int block, int row0, int N, int* pidx, int* sidx,
-               cudaStream_t s, bool pdl = false);
+               cudaStream_t s, bool pdl = false, int top = kSelTop);
 // Selector scores (CandidateSelector.select, every predecessor at once as vLLM's edge kernel): prow / srow
 // [B · N · kSelTop][rank] bf16 (the predecessor / successor codebook rows of pidx / sidx), hp [M][rank] bf16
 // (hidden_projection of the block rows), x [M][kSelTop]:
@@ -67,17 +73,23 @@ void sel_index(const int* ids, const int* anchor, int B, int block, int row0, in
 // muse (Config::muse_round): Meta muse-inference's CandidateSelector.forward — unary.float() + pair.float(), S kept fp32
 // (no last bf16 rounding): S = x[row][c] + bf16(Σ_r …) (the pair term as above). bf16(S muse) == S off, bitwise.
 void sel_edges(const bf16* prow, const bf16* srow, const float* x, const bf16* hp, int B, int block, int row0, int N,
-               int rank, float* S, cudaStream_t s, bool pdl = false, bool muse = false);
+               int rank, float* S, cudaStream_t s, bool pdl = false, bool muse = false, int top = kSelTop);
 // The walk. p = the slot of prev[b] among draft t − 1's candidates (0 at t = 0: prev is the anchor).
 // greedy step t: the candidate with the largest S[b · N + t][p][·] (ties: the lower token id; NaN as −inf) →
 //   prev[b] = drafts[b · nd + t] = its id, qp[b · nd + t] = 1
 void sel_pick(const float* S, const int* ids, int B, int block, int row0, int N, int t, int nd, int* prev, int* drafts,
-              float* qp, cudaStream_t s, bool pdl = false);
+              float* qp, cudaStream_t s, bool pdl = false, int top = kSelTop);
 // drawn step t: sequence b's q row (q + b · ldq floats, a full-vocabulary logit row kept at −inf elsewhere) = −inf at
 // the ids it wrote last time (old [B][kSelTop], −1 = none; replaced), then S[b · N + t][p][c] at the candidates' ids —
 // the row kernels/sample sample_rows draws from and the accept reads
 void sel_row(const float* S, const int* ids, const int* prev, int B, int block, int row0, int N, int t, float* q,
-             long long ldq, int* old, cudaStream_t s, bool pdl = false);
+             long long ldq, int* old, cudaStream_t s, bool pdl = false, int top = kSelTop);
+// greedy step t's confidence (core/drafter.h Switches::conf32, before sel_pick moves prev): the walk row S[b · N + t][p]
+// (p as sel_pick's) at temperature 1, the probability of its largest entry — prob[b] = 1 / Σ_c exp(S_c − max) over the
+// top candidates (fp32, one warp, lanes in order: a fixed tree) — the value kernels/sample greedy_conf_rows gives on
+// sel_row's full-vocabulary row (−inf off the candidates) but for the summation order: a length rule's input only
+void sel_conf(const float* S, const int* ids, const int* prev, int B, int block, int row0, int N, int t, float* prob,
+              cudaStream_t s, bool pdl = false, int top = kSelTop);
 // n floats set to −inf (a q buffer's first use)
 void fill_ninf(float* q, size_t n, cudaStream_t s);
 

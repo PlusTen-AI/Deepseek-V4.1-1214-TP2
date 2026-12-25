@@ -2,6 +2,10 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.0.16 — 2026-12-25
+- common: drafter library: DFlash-2 selector top 32 and 128 query rows a kv head (Mistral 5 Nano's second drafter); other engines bit-identical
+- image `dsv41-plus:7cf8afc4` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.0.15 — 2026-12-25
 - prompts: the checkpoint 1,024 tokens before a prompt's end is saved inside the prefill step that reads past it (`server.checkpoint_inside` on; the engine call `fill_ckpt`: that point's bounded-replay triangle and the step's own in one step) instead of ending the step there — an 8K cold prompt read in two steps (8,190 + 2 rows) instead of three (sparkmodelbench, served: 8K cold first token 2.72 → 2.52 s; four 16K prompts arriving 1 s apart beside their replies, c4 wall 37.4 → 34.1 s); the checkpoint and the slot's state after the step are the same bytes as before (`engine/tests/ckpt_inside_check.py`, bitwise against the split steps)
 - prompts: a prompt's last step reads its last rows too and the prompt-end checkpoint is saved right after it (`server.checkpoint_last` on; the engine call `ckpt_save_at`) when no planned checkpoint lies in that last piece — short prompts and next turns run no separate 2-row step

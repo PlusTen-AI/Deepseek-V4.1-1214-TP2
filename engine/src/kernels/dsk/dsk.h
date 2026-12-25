@@ -74,7 +74,8 @@ void add_norm(bf16* res, const bf16* x, const bf16* w, int M, int n, float eps, 
 void qk_block(bf16* q, const bf16* k, const bf16* v, const Seq* seq, int B, int block, int nqh, const bf16* qn,
               const bf16* kn, float eps, const float* inv, Caches c, int layer, cudaStream_t s, bool pdl = false);
 // attention of the block rows: q [block · B][ldq] (q head h at h · 128), the layer's cache rows of the sequence;
-// grp = q heads a kv head (block · grp ≤ 64, a multiple of 16). Row j (position p + j) sees keys kp with
+// grp = q heads a kv head (block · grp ≤ 64, a multiple of 16; or 128: two CTAs of 64 rows a kv head — e.g. block 16 ×
+// GQA 8, the same bits a row). Row j (position p + j) sees keys kp with
 // lo ≤ kp ≤ hi: hi = causal ? p + j : p + block − 1; lo = window ? max(0, (causal ? p + j : p) − window + 1) : 0 (vLLM's
 // sliding window: the row's own position and window − 1 before it). Scale 128^-0.5, fp32 softmax, o [block · B][nqh · 128]
 // bf16. ws: attn_ws bytes; hmax: the call's largest p + block (host; the grid) — chunking depends only on a sequence's

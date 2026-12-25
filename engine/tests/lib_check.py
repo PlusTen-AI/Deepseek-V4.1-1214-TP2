@@ -47,6 +47,13 @@ Cases (each in both patch states):
           pf2 NB 2 / 4 (+ discard, row ranges) at M 37 / 300, each schedule also in its cpa form (P2417's argument);
           dsv41 also pre in place, the tail (post + collapse + ol, post alone, collapse alone) and stream_mean. Called
           directly (no patch switch)
+  dsk     kernels/dsk dsk.cu + dfl2.cu (tests/bind/dsklib.cpp): the drafter library's kernels at the shapes the engines
+          before Mistral 5 Nano's DFlash-2 run (the selector's top 16, ≤ 64 query rows a kv head) — cand_pack (both
+          forms) + cand_merge (W 1 / 2), the selector (sel_index, take_rows, sel_edges both forms, the walk sel_row /
+          sel_pick at every draft) at block 16 / 8, B 1 / 3, the block attention (block 16 × GQA 4 and 2, block 8 × GQA 8;
+          K / V bf16 and K e4m3; causal, non-causal, the row window; ring and positional rows; anchors past the window),
+          the conv (both forms; unchanged, a control) — each with PDL off and on. Its new shapes (top 32, 128 rows a kv
+          head) are checked against the reference: Mistral 5 Nano's test_dfl2.py
   gqa     kernels/gqa core.cuh (tests/bind/gqalib.cpp + gqalib_k.cu, gqalib_{ergo,ink,glim}.cu): core_k decode-kind
           (+ fold_k) and prefill-kind under the three engines' policy shapes — Ergo (kvh 2, G 8: sliding bf16 / full
           e4m3 rows), Inkling-2-Small (kvh 4, G 6: bf16 / e4m3 / INT4 rows, the relative bias with REL off / on, L2
@@ -71,7 +78,7 @@ import zlib
 HERE = os.path.dirname(os.path.abspath(__file__))
 ENG = os.path.dirname(HERE)          # engine/
 TREE = os.path.dirname(ENG)          # the export (repo root)
-FAMS = ("linear", "gemm", "idxsel", "exl3", "exl3d", "fitqd", "ihc", "mhc", "gqa")
+FAMS = ("linear", "gemm", "idxsel", "exl3", "exl3d", "fitqd", "ihc", "mhc", "gqa", "dsk")
 BUILD = {  # family → (binding, engine-relative sources): the same lists as the family's own test / tools/tune.py
     "linear": ("tune", ["src/kernels/linear/linear.cu", "src/core/weights.cc", "src/model/patches.cc"]),
     "gemm": ("gemmlib", ["tests/bind/gemmlib_inst.cu", "src/core/weights.cc"]),
@@ -83,6 +90,7 @@ BUILD = {  # family → (binding, engine-relative sources): the same lists as th
     "mhc": ("mhcfam", ["tests/bind/mhcfam_k.cu"]),
     "gqa": ("gqalib", ["tests/bind/gqalib_k.cu", "tests/bind/gqalib_ergo.cu", "tests/bind/gqalib_ink.cu",
                        "tests/bind/gqalib_glim.cu"]),
+    "dsk": ("dsklib", ["src/kernels/dsk/dsk.cu", "src/kernels/dsk/dfl2.cu"]),
 }
 LIB = {"exl3d": "kernels/exl3/exl3_dense.h", "fitqd": "kernels/fitq/fitq_dense.h", "ihc": "kernels/mhc/ihc_lib.cuh"}  # a family whose library a base may not have yet (then: skipped there)
 # library paths this tool does not run, and where they are checked (printed with every run)
@@ -768,12 +776,88 @@ def side():
                 pool = table = ring = e  # (the next shape's caches)
                 torch.cuda.empty_cache()
 
+    # ---- dsk ----
+    def dsk():
+        m = load("dsk")
+        I32, BF = torch.int32, torch.bfloat16
+        RL = m.rec_len()
+
+        def recs(g, M, V):  # sample_cands' records: distinct ids, larger x first, ties to the lower id (bf16 ties)
+            r = torch.zeros(M, RL, 2, dtype=I32)
+            for i in range(M):
+                ids = torch.randperm(V, generator=g)[:RL - 1]
+                x = (torch.randn(RL - 1, generator=g) * 3).bfloat16().float()
+                o = sorted(range(RL - 1), key=lambda j: (-float(x[j]), int(ids[j])))
+                r[i, :RL - 1, 0] = ids[o].to(I32)
+                r[i, :RL - 1, 1] = x[o].view(I32)
+            return r.to(dev)
+
+        def lists(g, M, W, V):  # W ranks' first 16: distinct ids across the ranks
+            a = torch.zeros(M, W, 16, 2, dtype=I32)
+            for i in range(M):
+                ids = torch.randperm(V, generator=g)[:16 * W].view(W, 16)
+                for w in range(W):
+                    x = (torch.randn(16, generator=g) * 3).bfloat16().float().sort(descending=True).values
+                    a[i, w, :, 0], a[i, w, :, 1] = ids[w].to(I32), x.view(I32)
+            return a.to(dev)
+
+        for pdl in (False, True):
+            for M, W in ((16, 1), (48, 2)):
+                g = seed(f"dsk cands {M} {W}")
+                r, al = recs(g, M, 4096), lists(g, M, W, 4096)
+                for muse in (False, True):
+                    put(f"dsk cands M {M} W {W} muse {int(muse)} pdl {int(pdl)}", m.cands(r, al, W, muse, pdl))
+            for B, block in ((1, 16), (3, 16), (3, 8)):
+                g = seed(f"dsk sel {B} {block}")
+                V, rank, MR = 4096, 256, B * block
+                ids = torch.stack([torch.randperm(V, generator=g)[:16] for _ in range(MR)]).to(I32).to(dev)
+                anc = torch.randint(0, V, (B,), generator=g, dtype=I32).to(dev)
+                x = (torch.randn(MR, 16, generator=g) * 3).bfloat16().float().to(dev)
+                hp = torch.randn(MR, rank, generator=g).to(BF).to(dev)
+                pc, sc = (torch.randn(V, rank, generator=g) * 0.3).to(BF).to(dev), (torch.randn(V, rank, generator=g) * 0.3).to(BF).to(dev)
+                for muse in (False, True):
+                    put(f"dsk selector B {B} block {block} muse {int(muse)} pdl {int(pdl)}",
+                        m.selector(ids, anc, x, hp, pc, sc, B, block, muse, pdl))
+            # attention: (block, grp, kvh) × (kf8, vf8) × (causal: 0 off, 1 on, 2 row window) × (ring rows, window)
+            for block, grp, kvh in ((16, 4, 2), (16, 2, 2), (8, 8, 1)):
+                for kf8, vf8 in ((False, False), (True, False)):
+                    rb = m.row_bytes(kvh, kf8, vf8)
+                    for ring, window in ((2176, 2048), (0, 0)):
+                        g = seed(f"dsk attn {block} {grp} {kvh} {int(kf8)} {ring}")
+                        pos = [37, 2500, 3100]
+                        B, rows = len(pos), (ring or 3200)
+                        kb = kvh * 128 * (1 if kf8 else 2)
+                        if kf8:  # K e4m3 (no NaN code), V bf16
+                            kpart = (torch.randint(0, 256, (B, rows, kb), dtype=torch.uint8, generator=g) & 0xB7)
+                        else:
+                            kpart = torch.randn(B, rows, kb // 2, generator=g).to(BF).view(torch.uint8)
+                        vpart = torch.randn(B, rows, kvh * 128, generator=g).to(BF).view(torch.uint8)
+                        cache = torch.cat([kpart, vpart], 2).contiguous().to(dev)
+                        seq = torch.tensor([[b, p] for b, p in enumerate(pos)], dtype=I32, device=dev)
+                        q = torch.randn(B * block, kvh * grp * 128, generator=g).to(BF).to(dev)
+                        hmax = max(pos) + block
+                        for causal in (0, 1, 2):
+                            if causal == 2 and not window:
+                                continue
+                            put(f"dsk attn block {block} grp {grp} kvh {kvh} kf8 {int(kf8)} ring {ring} causal {causal} "
+                                f"pdl {int(pdl)}", m.attn(q, seq, cache, block, grp, kvh, kf8, vf8, ring, int(causal == 1),
+                                                         window, causal == 2, hmax, pdl))
+            for H in (3072, 6656):
+                g = seed(f"dsk conv {H}")
+                M, G = 32, H // 16
+                xx, cf = torch.randn(M, H, generator=g).to(BF).to(dev), (torch.randn(M, 4 * G, generator=g) * 0.1).to(BF).to(dev)
+                base = (torch.randn(2, 2, H, generator=g) * 0.5 + 0.5).to(BF).to(dev)
+                for side in (0, 1):
+                    for muse in (False, True):
+                        put(f"dsk conv H {H} side {side} muse {int(muse)} pdl {int(pdl)}",
+                            m.conv(xx, cf, side, base, 16, 16, muse, pdl))
+
     t = time.time()
     for fam in ONLY:
         if fam in absent:
             continue
         {"linear": linear, "gemm": gemm, "idxsel": idxsel, "exl3": exl3, "exl3d": exl3d, "fitqd": fitqd, "ihc": ihc,
-         "mhc": mhc, "gqa": gqa}[fam]()
+         "mhc": mhc, "gqa": gqa, "dsk": dsk}[fam]()
     torch.cuda.synchronize()
     res["_s"] = round(time.time() - t, 1)
     with open(a.out, "w") as f:
