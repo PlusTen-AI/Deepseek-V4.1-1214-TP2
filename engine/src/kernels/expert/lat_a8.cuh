@@ -43,6 +43,15 @@
 // ordered chains a (row, 64-column segment), running sums in L2 with evict_last, a pair whose turn has not come parked
 // in the base's y buffer) instead of y written whole and k_combine reading it back — the same MMA chains (tile_mma),
 // every row's sum k_combine's fma chain over the slots in slot order from 0, rounded once: same bits.
+// Per-neuron w2 (KL — chosen at upload, Experts::dk; MODEL: Mistral 5 Nano P2728): w2's codes as [L/128 blocks d][I
+// neurons k][64 B], byte 32·(T >> 2) + 4g + (T & 3) of unit (d, k) = row 128d + 16T + g (low nibble) | row 128d + 16T + g
+// + 8 (high nibble) at column k (T < 8 the block's 16-row tiles) — one 64-B unit a (128 latent rows, neuron): GB10's DRAM
+// reads 64 B at a time (a 32-B unit read costs its neighbour's too: sector probe, 12-25); the same bytes as dn
+// (kDnWords · 8), the same 256-row block offsets, the scales dns / dnc unchanged. The decode up (k_up MK) also writes each used expert's live mask (lm: bit k
+// set when h byte k of some pair of the expert is not ±0); the decode down (k_down_k) reads only the live neurons'
+// units (cp.async into a stage) and builds the base's A operands from them — a dead neuron's weight bytes are not read
+// and whatever its operand bytes hold (finite e2m1 codes) meet h = 0 in every pair column: products ±0, the same MMA
+// chain, the same output bits. The prefill tiles read the KL layout (tile_mma KL) with the base's chains.
 #pragma once
 #include <algorithm>
 #include <cstdint>
@@ -135,6 +144,7 @@ struct Experts {  // device, this rank's E experts in the layouts above
   uint8_t* dns = nullptr;
   uint8_t* upc = nullptr;  // CS: [E][kUpCs] w1's compact scales (set: the kernels read these, ups unused)
   uint8_t* dnc = nullptr;  // [E][kDnCs] w2's (set: dns unused)
+  bool dk = false;         // KL: dn holds w2 in the per-neuron layout (pack_dn_k)
 };
 // CS: nt tiles of byte scales [tile][KB][16] (pack_expert's ups / dns) → [tile][16 B bases | KB × 4 B offset words];
 // returns the rows whose scales span more than 3 values (not representable: the caller keeps the byte form)
@@ -190,6 +200,21 @@ void pack_expert(const uint8_t* w1, const uint8_t* s1, const uint8_t* w2, const 
       detail::put_tile(dn + i * 32, dns + i * 16, w2, s2, S::I, 16 * T, kb);
     }
 }
+// KL: w2 [L][I/2] codes (row-major, this rank's slice) → the per-neuron layout [L/128][I][64] (kDnWords · 8 bytes)
+template <class S>
+void pack_dn_k(const uint8_t* w2, uint8_t* dk) {
+  static_assert(S::L % 128 == 0, "128-row blocks");
+  auto code = [&](int r, int k) { return (w2[size_t(r) * (S::I / 2) + k / 2] >> (4 * (k & 1))) & 15; };
+  for (int d = 0; d < S::L / 128; d++)
+    for (int k = 0; k < S::I; k++) {
+      uint8_t* u = dk + (size_t(d) * S::I + k) * 64;
+      for (int T = 0; T < 8; T++)
+        for (int g = 0; g < 8; g++) {
+          const int r = 128 * d + 16 * T + g;
+          u[32 * (T >> 2) + 4 * g + (T & 3)] = uint8_t(code(r, k) | code(r + 8, k) << 4);
+        }
+    }
+}
 
 // ---- scratch ----------------------------------------------------------------------------------------------------------
 template <class S>
@@ -227,6 +252,14 @@ struct Scratch {  // device; sized for max_rows by bytes()
     hs = take(P * S::kIs);
     y = reinterpret_cast<float*>(take(4 * P * S::L));
   }
+};
+// KL: the used experts' live masks [E][I/32] (the decode up k_up_lm writes a used expert's words, k_down_k reads them;
+// any row count — the owner allocates bytes())
+template <class S>
+struct KScratch {
+  uint32_t* lm;
+  static size_t bytes() { return (4 * size_t(S::E) * (S::I / 32) + 255) / 256 * 256; }
+  void carve(void* base) { lm = static_cast<uint32_t*>(base); }
 };
 
 // ---- kernels ----------------------------------------------------------------------------------------------------------
@@ -381,6 +414,120 @@ __global__ void __launch_bounds__(128) k_up(const uint2* __restrict__ W, const u
   }
 }
 
+// KL up: k_up and the expert's live mask of the CTA's 64 neurons → lm (words 2c, 2c + 1: bit k set when h byte k of some
+// pair of the expert is not ±0 — an OR over all its pairs, each warp's 32-group by ballots, the CTA's by a shared word)
+template <class S, class Act, int MT, bool CS = false>
+__global__ void __launch_bounds__(128) k_up_lm(const uint2* __restrict__ W, const uint8_t* __restrict__ WS,
+                                            const uint8_t* __restrict__ zq, const uint8_t* __restrict__ zs,
+                                            const int* __restrict__ cnt, const int* __restrict__ off,
+                                            const int* __restrict__ act, const int* __restrict__ nact,
+                                            const int* __restrict__ prow, uint8_t* hq, uint8_t* hs, uint32_t* lm) {
+  if (blockIdx.y >= *nact) return;
+  constexpr int SK = S::kUpStage, NB = SK / 32, RB = SK + 16, nst = S::L / SK;
+  const int e = act[blockIdx.y], c = blockIdx.x;
+  const int p0 = off[e], np = cnt[e];
+  extern __shared__ __align__(16) uint8_t smem[];
+  uint8_t* sx = smem;                                                    // [2][MT][RB]
+  uint8_t* ssc = smem + 2 * MT * RB;                                     // [MT][kLs]
+  float* hu = reinterpret_cast<float*>(smem + 2 * MT * RB + MT * S::kLs);  // [64][MT]
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+  const int tile = 4 * c + warp, rho = g + 8 * (lane & 1);
+  const uint2* wt = W + size_t(e) * S::kUpWords + size_t(tile) * S::kUpKB * 32 + lane;
+  const uint8_t* wst;
+  uint32_t bse = 0;
+  if constexpr (CS) {
+    const uint8_t* tp = WS + size_t(e) * S::kUpCs + size_t(tile) * S::kUpCT;
+    bse = __ldg(tp + rho), wst = tp + 16;
+  } else {
+    wst = WS + size_t(e) * S::kUpScales + size_t(tile) * S::kUpKB * 16 + rho;
+  }
+  uint32_t lv = 0;  // this warp's 32-group (gi = warp & 1, every item it takes) live on some pair
+  for (int q0 = 0; q0 < np; q0 += MT) {
+    auto load = [&](int st, int buf) {
+      uint8_t* d = sx + buf * MT * RB;
+      for (int i = threadIdx.x; i < MT * (SK / 16); i += 128) {
+        const int r = i / (SK / 16), ch = i % (SK / 16);
+        const bool ok = q0 + r < np;
+        const int row = ok ? prow[p0 + q0 + r] : 0;
+        gk::cp16(d + r * RB + ch * 16, zq + size_t(row) * S::L + st * SK + ch * 16, ok);
+      }
+      if (st == 0)
+        for (int i = threadIdx.x; i < MT * (S::kLs / 16); i += 128) {
+          const int r = i / (S::kLs / 16), ch = i % (S::kLs / 16);
+          const bool ok = q0 + r < np;
+          const int row = ok ? prow[p0 + q0 + r] : 0;
+          gk::cp16(ssc + r * S::kLs + ch * 16, zs + size_t(row) * S::kLs + ch * 16, ok);
+        }
+      gk::cp_commit();
+    };
+    float acc[MT / 8][4];
+#pragma unroll
+    for (int i = 0; i < MT / 8; i++) acc[i][0] = acc[i][1] = acc[i][2] = acc[i][3] = 0.f;
+    load(0, 0);
+    for (int st = 0; st < nst; st++) {
+      const int buf = st & 1;
+      uint2 wf[NB];
+      uint32_t sf[NB];
+#pragma unroll
+      for (int kb = 0; kb < NB; kb++) {
+        wf[kb] = __ldg(wt + size_t(st * NB + kb) * 32);
+        if constexpr (CS)  // the k32 block's offset word (expanded at the MMA: the load stays in flight)
+          sf[kb] = __ldg(reinterpret_cast<const uint32_t*>(wst) + st * NB + kb);
+        else
+          sf[kb] = __ldg(wst + size_t(st * NB + kb) * 16);
+      }
+      if (st + 1 < nst) {
+        load(st + 1, buf ^ 1);
+        gk::cp_wait<1>();
+      } else {
+        gk::cp_wait<0>();
+      }
+      __syncthreads();
+      const uint8_t* bx = sx + buf * MT * RB;
+#pragma unroll
+      for (int kb = 0; kb < NB; kb++) {
+        const uint32_t a0 = gk::e2m1x4_expand(wf[kb].x & 0xFFFF), a1 = gk::e2m1x4_expand(wf[kb].x >> 16);
+        const uint32_t a2 = gk::e2m1x4_expand(wf[kb].y & 0xFFFF), a3 = gk::e2m1x4_expand(wf[kb].y >> 16);
+        const uint32_t sa = CS ? cs_d(sf[kb], rho, bse) : sf[kb];
+#pragma unroll
+        for (int nt = 0; nt < MT / 8; nt++) {
+          const uint8_t* p = bx + (nt * 8 + g) * RB + kb * 32 + 4 * t;
+          gk::mma_e2m1_e4m3(acc[nt], a0, a1, a2, a3, *reinterpret_cast<const uint32_t*>(p),
+                            *reinterpret_cast<const uint32_t*>(p + 16), sa,
+                            ssc[(nt * 8 + g) * S::kLs + st * NB + kb]);
+        }
+      }
+      __syncthreads();
+    }
+    // u of hidden rows 16·warp + g (+ 8) → shared [64][MT]
+    const int ra = 16 * warp + g;
+#pragma unroll
+    for (int nt = 0; nt < MT / 8; nt++) {
+      const int tk = nt * 8 + 2 * t;
+      hu[ra * MT + tk] = acc[nt][0], hu[ra * MT + tk + 1] = acc[nt][1];
+      hu[(ra + 8) * MT + tk] = acc[nt][2], hu[(ra + 8) * MT + tk + 1] = acc[nt][3];
+    }
+    __syncthreads();
+    // h = act(u), MXFP8 per (pair, 32-group): a warp an item, lane = the row within the group
+    for (int it = warp; it < 2 * MT; it += 4) {
+      const int r = it >> 1, gi = it & 1;
+      if (q0 + r >= np) continue;
+      const float h = Act::f(hu[(32 * gi + lane) * MT + r]);
+      const uint32_t sfh = fi_ue8m0(gk::warp_max(fabsf(h)));
+      const size_t p = size_t(p0 + q0 + r);
+      const uint32_t qb = fi_q(h, fi_inv(sfh));
+      hq[p * S::I + 64 * c + 32 * gi + lane] = uint8_t(qb);
+      lv |= __ballot_sync(0xffffffffu, (qb & 0x7Fu) != 0u);
+      if (lane == 0) hs[p * S::kIs + 2 * c + gi] = uint8_t(sfh);
+    }
+    __syncthreads();
+  }
+  __shared__ uint32_t slv[4];
+  if (lane == 0) slv[warp] = lv;
+  __syncthreads();
+  if (threadIdx.x < 2) lm[size_t(e) * (S::I / 32) + 2 * c + threadIdx.x] = slv[threadIdx.x] | slv[threadIdx.x + 2];
+}
+
 // down: grid (kDnCta, expert slots), 128 threads → y [pair][L] fp32. CS: WS = Experts::dnc.
 template <class S, int MT, bool CS = false>
 __global__ void __launch_bounds__(128) k_down(const uint2* __restrict__ W, const uint8_t* __restrict__ WS,
@@ -473,6 +620,160 @@ __global__ void __launch_bounds__(128) k_down(const uint2* __restrict__ W, const
   }
 }
 
+// ---- KL helpers and the decode down on the per-neuron layout -------------------------------------------------------
+// byte b of unit u (64 B) in a stage of units: slot u with bit 0 flipped by bit 2, 16-B piece b >> 4 with bit 1 flipped by
+// bit 3 of u — the lanes t = 0 … 3 of one j read units 4t + j (and 16 + 4t + j) at 32 distinct banks: a warp's 8 words
+// of a unit (32h + 4g, g < 8) in four different (bank half, piece pair) places
+__device__ __forceinline__ int kuoff(int u, int b) {
+  return (u ^ ((u >> 2) & 1)) * 64 + (((b >> 4) ^ (((u >> 3) & 1) << 1)) << 4) + (b & 15);
+}
+// x[w] = {v0 byte w, v1 byte w, v2 byte w, v3 byte w}
+__device__ __forceinline__ void tr4(const uint32_t (&v)[4], uint32_t (&x)[4]) {
+  const uint32_t a = __byte_perm(v[0], v[1], 0x5140), b = __byte_perm(v[0], v[1], 0x7362);
+  const uint32_t c = __byte_perm(v[2], v[3], 0x5140), d = __byte_perm(v[2], v[3], 0x7362);
+  x[0] = __byte_perm(a, c, 0x5410), x[1] = __byte_perm(a, c, 0x7632);
+  x[2] = __byte_perm(b, d, 0x5410), x[3] = __byte_perm(b, d, 0x7632);
+}
+// a word of 4 KL bytes (neurons k … k + 3 of one row pair) → the byte-per-code operand of row g (low nibbles: klo) /
+// row g + 8 (high nibbles: khi) — e2m1x4_expand's bytes (code at bits 2–5)
+__device__ __forceinline__ uint32_t klo(uint32_t x) { return (x << 2) & 0x3C3C3C3Cu; }
+__device__ __forceinline__ uint32_t khi(uint32_t x) { return (x >> 2) & 0x3C3C3C3Cu; }
+constexpr int kKS = 128, kKN = 4;  // KL decode down: neurons a stage, stages in the ring
+
+// KL down: grid (L/128, expert slots), 128 threads (warp w: tiles 2w, 2w + 1 of the CTA's block — global tiles T0 =
+// 8·blockIdx.x + 2w, T0 + 1) → y as k_down. A stage = 128 neurons in one cp.async group: the live ones' units of the
+// block (the expert's live mask in shared memory; 4 lanes a unit's 16-B pieces, a warp's copies whole units), the 8
+// tiles' scales of the stage (byte form: 64 B a tile; CS: 16 B of offset words a tile, the row bases read once) and the
+// pairs' h as k_down; kKN stages in a ring. A warp's operands from bytes 32·(w >> 1) + 4g + 2·(w & 1) (+ 1) of units
+// 32·kb + 4t + j (j < 4) and + 16 — k_down's operands, scales and MMA chain for each of its two tiles.
+template <class S, int MT, bool CS = false>
+__global__ void __launch_bounds__(128) k_down_k(const uint8_t* __restrict__ W, const uint8_t* __restrict__ WS,
+                                                const uint8_t* __restrict__ hq, const uint8_t* __restrict__ hs,
+                                                const int* __restrict__ cnt, const int* __restrict__ off,
+                                                const int* __restrict__ act, const int* __restrict__ nact,
+                                                const uint32_t* __restrict__ lm, float* y) {
+  if (blockIdx.y >= *nact) return;
+  constexpr int SK = kKS, KN = kKN, NB = SK / 32, RB = SK + 16, nst = S::I / SK, MW = S::I / 32;
+  constexpr int SSB = CS ? 8 * NB * 4 : 8 * NB * 16;  // a stage's scale bytes (8 tiles)
+  static_assert(S::I % SK == 0 && SK == 128 && nst <= 32 && S::L % 128 == 0, "whole stages, a unit a thread");
+  const int e = act[blockIdx.y];
+  const int p0 = off[e], np = cnt[e];
+  extern __shared__ __align__(16) uint8_t smem[];
+  uint8_t* swt = smem;                // [KN][SK][64] weight units
+  uint8_t* sx = smem + KN * SK * 64;  // [KN][MT][RB]
+  uint8_t* ssc = sx + KN * MT * RB;   // [MT][kIs]
+  uint8_t* ssw = ssc + MT * S::kIs;   // [KN][SSB] the tiles' scales of a stage
+  uint32_t* slm = reinterpret_cast<uint32_t*>(ssw + KN * SSB);  // [MW] the expert's live mask
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+  const int T0 = blockIdx.x * 8 + 2 * warp, rho = g + 8 * (lane & 1);
+  const uint8_t* wk = W + (size_t(e) * (S::L / 128) + blockIdx.x) * S::I * 64;  // the CTA's 128 rows: [I][64]
+  // the CTA's 8 tiles' scales: byte form [8][KB][16] contiguous; CS [8][kDnCT] (16 B bases + 4 B a k32 block)
+  const uint8_t* wsb = CS ? WS + size_t(e) * S::kDnCs + size_t(8 * blockIdx.x) * S::kDnCT
+                          : WS + size_t(e) * S::kDnScales + size_t(8 * blockIdx.x) * S::kDnKB * 16;
+  const uint32_t bse0 = CS ? __ldg(wsb + size_t(2 * warp) * S::kDnCT + rho) : 0u;
+  const uint32_t bse1 = CS ? __ldg(wsb + size_t(2 * warp + 1) * S::kDnCT + rho) : 0u;
+  for (int i = tid; i < MW; i += 128) slm[i] = __ldg(lm + size_t(e) * MW + i);
+  __syncthreads();
+  const int boff = 32 * (warp >> 1) + 4 * g + 2 * (warp & 1);  // the warp's two bytes in a unit
+  for (int q0 = 0; q0 < np; q0 += MT) {
+    auto load = [&](int st, int buf) {
+      uint8_t* d = sx + buf * MT * RB;
+      for (int i = tid; i < MT * (SK / 16); i += 128) {
+        const int r = i / (SK / 16), ch = i % (SK / 16);
+        const bool ok = q0 + r < np;
+        const size_t p = ok ? size_t(p0 + q0 + r) : 0;
+        gk::cp16(d + r * RB + ch * 16, hq + p * S::I + st * SK + ch * 16, ok);
+      }
+      if (st == 0)
+        for (int i = tid; i < MT * (S::kIs / 16); i += 128) {
+          const int r = i / (S::kIs / 16), ch = i % (S::kIs / 16);
+          const bool ok = q0 + r < np;
+          const size_t p = ok ? size_t(p0 + q0 + r) : 0;
+          gk::cp16(ssc + r * S::kIs + ch * 16, hs + p * S::kIs + ch * 16, ok);
+        }
+      if (tid < SSB / 16) {  // tile tid / PT, piece tid % PT
+        constexpr int PT = SSB / 128;
+        const int w = tid / PT, pc = tid % PT;
+        const uint8_t* src = CS ? wsb + size_t(w) * S::kDnCT + 16 + st * NB * 4 + pc * 16
+                                : wsb + (size_t(w) * S::kDnKB + st * NB) * 16 + pc * 16;
+        gk::cp16(ssw + buf * SSB + w * (SSB / 8) + pc * 16, src, true);
+      }
+      {  // round r: units 32r + tid / 4, piece tid % 4 — a warp's copies whole units (coalesced)
+        const uint8_t* src = wk + size_t(st * SK) * 64;
+        uint8_t* dw = swt + buf * SK * 64;
+        const int c = tid & 3;
+#pragma unroll
+        for (int r = 0; r < SK / 32; r++) {
+          const int u = 32 * r + (tid >> 2);
+          if (slm[st * (SK / 32) + r] >> (tid >> 2) & 1u) gk::cp16(dw + kuoff(u, 16 * c), src + size_t(u) * 64 + 16 * c, true);
+        }
+      }
+      gk::cp_commit();
+    };
+    float acc[2][MT / 8][4];
+#pragma unroll
+    for (int a = 0; a < 2; a++)
+#pragma unroll
+      for (int i = 0; i < MT / 8; i++) acc[a][i][0] = acc[a][i][1] = acc[a][i][2] = acc[a][i][3] = 0.f;
+#pragma unroll
+    for (int st = 0; st < KN - 1; st++) {
+      if (st < nst) load(st, st);
+      else gk::cp_commit();
+    }
+    for (int st = 0; st < nst; st++) {
+      const int buf = st % KN;
+      gk::cp_wait<KN - 2>();
+      __syncthreads();
+      if (st + KN - 1 < nst) load(st + KN - 1, (st + KN - 1) % KN);
+      else gk::cp_commit();
+      const uint8_t* bx = sx + buf * MT * RB;
+      const uint8_t* bw = swt + buf * SK * 64;
+      const uint8_t* bs = ssw + buf * SSB + 2 * warp * (SSB / 8);
+#pragma unroll
+      for (int kb = 0; kb < NB; kb++) {
+        const int u0 = kb * 32 + 4 * t;
+        uint32_t v[8];
+#pragma unroll
+        for (int j = 0; j < 4; j++)
+          v[j] = *reinterpret_cast<const uint16_t*>(bw + kuoff(u0 + j, boff)),
+          v[4 + j] = *reinterpret_cast<const uint16_t*>(bw + kuoff(u0 + 16 + j, boff));
+        const uint32_t p01 = __byte_perm(v[0], v[1], 0x5140), p23 = __byte_perm(v[2], v[3], 0x5140);
+        const uint32_t q01 = __byte_perm(v[4], v[5], 0x5140), q23 = __byte_perm(v[6], v[7], 0x5140);
+        const uint32_t xa = __byte_perm(p01, p23, 0x5410), xb = __byte_perm(p01, p23, 0x7632);
+        const uint32_t za = __byte_perm(q01, q23, 0x5410), zb = __byte_perm(q01, q23, 0x7632);
+        uint32_t sa0, sa1;
+        if constexpr (CS) {
+          sa0 = cs_d(*reinterpret_cast<const uint32_t*>(bs + 4 * kb), rho, bse0);
+          sa1 = cs_d(*reinterpret_cast<const uint32_t*>(bs + SSB / 8 + 4 * kb), rho, bse1);
+        } else {
+          sa0 = bs[16 * kb + rho], sa1 = bs[SSB / 8 + 16 * kb + rho];
+        }
+#pragma unroll
+        for (int nt = 0; nt < MT / 8; nt++) {
+          const uint8_t* p = bx + (nt * 8 + g) * RB + kb * 32 + 4 * t;
+          const uint32_t b0 = *reinterpret_cast<const uint32_t*>(p), b1 = *reinterpret_cast<const uint32_t*>(p + 16);
+          const uint32_t sb = ssc[(nt * 8 + g) * S::kIs + st * NB + kb];
+          gk::mma_e2m1_e4m3(acc[0][nt], klo(xa), khi(xa), klo(za), khi(za), b0, b1, sa0, sb);
+          gk::mma_e2m1_e4m3(acc[1][nt], klo(xb), khi(xb), klo(zb), khi(zb), b0, b1, sa1, sb);
+        }
+      }
+    }
+    gk::cp_wait<0>();
+    __syncthreads();  // (the next pair tile's first loads reuse the ring)
+#pragma unroll
+    for (int a = 0; a < 2; a++) {
+      const int ra = 16 * (T0 + a) + g;
+#pragma unroll
+      for (int nt = 0; nt < MT / 8; nt++)
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+          const int q = q0 + nt * 8 + 2 * t + (i & 1), r = i < 2 ? ra : ra + 8;
+          if (q < np) y[size_t(p0 + q) * S::L + r] = acc[a][nt][i];
+        }
+    }
+  }
+}
+
 // out[row][n] = fma chain of w[row][k] · y[pidx[row·K + k]][n] over k = 0 … K − 1 from 0 (fp32; bf16: rounded once)
 __device__ __forceinline__ void put_out(float* p, float v) { *p = v; }
 __device__ __forceinline__ void put_out(bf16* p, float v) { *p = __float2bfloat16_rn(v); }
@@ -539,6 +840,38 @@ void gemms_cs(const Experts<S>& E, const Scratch<S>& sc, const uint8_t* zq, cons
     else gemms<S, Act, MT>(E, sc, zq, zs, slots, s);
   }
 }
+// KL: the decode up with the live masks (k_up_lm) and the decode down on the per-neuron w2 (k_down_k)
+template <class S, class Act, int MT, bool CSU, bool CSD>
+void gemms_k(const Experts<S>& E, const Scratch<S>& sc, uint32_t* lm, const uint8_t* zq, const uint8_t* zs, int slots,
+             cudaStream_t s) {
+  constexpr int RU = S::kUpStage + 16;
+  constexpr size_t sm_up = 2 * MT * RU + MT * S::kLs + 64 * MT * 4;
+  constexpr size_t sm_dk = kKN * kKS * 64 + kKN * MT * (kKS + 16) + MT * S::kIs + kKN * 8 * (kKS / 32) * (CSD ? 4 : 16) +
+                           4 * (S::I / 32);
+  static_assert(sm_up <= size_t(kSmemBlock) && sm_dk <= size_t(kSmemBlock), "GB10 shared memory");
+  static bool attr = false;
+  if (!attr) {
+    cudaFuncSetAttribute(k_up_lm<S, Act, MT, CSU>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(sm_up));
+    cudaFuncSetAttribute(k_down_k<S, MT, CSD>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(sm_dk));
+    attr = true;
+  }
+  k_up_lm<S, Act, MT, CSU><<<dim3(S::kUpCta, slots), 128, sm_up, s>>>(E.up, CSU ? E.upc : E.ups, zq, zs, sc.cnt, sc.off,
+                                                                      sc.act, sc.nact, sc.prow, sc.hq, sc.hs, lm);
+  k_down_k<S, MT, CSD><<<dim3(S::L / 128, slots), 128, sm_dk, s>>>(reinterpret_cast<const uint8_t*>(E.dn),
+                                                                   CSD ? E.dnc : E.dns, sc.hq, sc.hs, sc.cnt, sc.off,
+                                                                   sc.act, sc.nact, lm, sc.y);
+}
+template <class S, class Act, int MT>
+void gemms_cs_k(const Experts<S>& E, const Scratch<S>& sc, uint32_t* lm, const uint8_t* zq, const uint8_t* zs, int slots,
+                cudaStream_t s) {
+  if (E.upc) {
+    if (E.dnc) gemms_k<S, Act, MT, true, true>(E, sc, lm, zq, zs, slots, s);
+    else gemms_k<S, Act, MT, true, false>(E, sc, lm, zq, zs, slots, s);
+  } else {
+    if (E.dnc) gemms_k<S, Act, MT, false, true>(E, sc, lm, zq, zs, slots, s);
+    else gemms_k<S, Act, MT, false, false>(E, sc, lm, zq, zs, slots, s);
+  }
+}
 // The routed experts of M rows (M ≤ sc.max_rows): zq / zs from act_rows, ids / w [M][K] (slot order) → out [M][ld]
 // (first L; fp32 or bf16). Pairs a tile by M (the tile changes no output: every output is its own chain). The scale
 // forms are the ones the experts hold (E.upc / E.dnc set: the compact ones).
@@ -551,6 +884,18 @@ void run(const Experts<S>& E, const Scratch<S>& sc, const uint8_t* zq, const uin
   if (M <= 4) gemms_cs<S, Act, 8>(E, sc, zq, zs, slots, s);
   else if (M <= 64) gemms_cs<S, Act, 16>(E, sc, zq, zs, slots, s);
   else gemms_cs<S, Act, 64>(E, sc, zq, zs, slots, s);
+  k_combine<S, OutT><<<M, 256, 0, s>>>(sc.y, sc.pidx, w, out, ld);
+}
+// run's contract (the same outputs, bit for bit) for experts whose w2 is per neuron (E.dk): the KL decode up / down
+template <class S, class Act, class OutT>
+void run_k(const Experts<S>& E, const Scratch<S>& sc, const KScratch<S>& ks, const uint8_t* zq, const uint8_t* zs,
+           const int* ids, const float* w, int M, OutT* out, int ld, cudaStream_t s) {
+  if (M <= 0) return;
+  plan<S>(sc, ids, M, s);
+  const int slots = std::min(S::E, M * S::K);
+  if (M <= 4) gemms_cs_k<S, Act, 8>(E, sc, ks.lm, zq, zs, slots, s);
+  else if (M <= 64) gemms_cs_k<S, Act, 16>(E, sc, ks.lm, zq, zs, slots, s);
+  else gemms_cs_k<S, Act, 64>(E, sc, ks.lm, zq, zs, slots, s);
   k_combine<S, OutT><<<M, 256, 0, s>>>(sc.y, sc.pidx, w, out, ld);
 }
 
@@ -624,8 +969,10 @@ void plan(const lata8::Scratch<S>& sc, const Scratch<S>& ps, const int* ids, int
 // (xrow(q): row q's bytes — a gathered latent row or a pair's h — and its scale row), into acc of warp (rq, ph): weight
 // tiles 4rq … 4rq + 3 × pairs 32ph … 32ph + 31. Per (16-row tile, pair) the base's operands into the same MMA, k32
 // blocks ascending into one fp32 accumulator from 0. smem: smem_bytes<SROW, CS>() bytes; on return every stage
-// read is done and the stages are free (cp_wait<0> + barrier).
-template <int KB, int SROW, int TB, bool CS, class XF>
+// read is done and the stages are free (cp_wait<0> + barrier). KL (w2 per-neuron, down only): a stage's weights = the
+// 2 blocks' 64 units [2][64][64] (place kuoff), warp rq's operands from block rq >> 1's units (the word at 32·(rq & 1) +
+// 4g: its 4 tiles).
+template <int KB, int SROW, int TB, bool CS, class XF, bool KL = false>
 __device__ __forceinline__ void tile_mma(uint8_t* smem, const uint8_t* __restrict__ wbase,
                                          const uint8_t* __restrict__ wsbase, XF xrow, int nq, float (&acc)[4][4][4]) {
   static_assert(KB % kKC == 0 && SROW % 16 == 0, "stages, scale rows");
@@ -640,10 +987,19 @@ __device__ __forceinline__ void tile_mma(uint8_t* smem, const uint8_t* __restric
   auto load = [&](int st, int buf) {
     uint8_t* sw = smem + buf * kStageB;
     const int kb0 = st * kKC;
+    if constexpr (KL) {
+      static_assert(kKC * 32 * 2 * 64 == kWB, "KL: 2 blocks × the stage's units");
 #pragma unroll
-    for (int i = tid; i < kWB / 16; i += 256) {  // tile i / (KC·16): KC·256 contiguous bytes
-      const int tl = i / (kKC * 16), pc = i % (kKC * 16);
-      gk::cp16(sw + i * 16, wbase + (size_t(tl) * KB + kb0) * 256 + pc * 16, true);
+      for (int i = tid; i < kWB / 16; i += 256) {  // block i / 256, unit (i / 4) % 64, piece i % 4
+        const int dl = i >> 8, u = (i >> 2) & 63, c = i & 3;
+        gk::cp16(sw + dl * 4096 + kuoff(u, 16 * c), wbase + (size_t(dl) * KB * 32 + kb0 * 32 + u) * 64 + c * 16, true);
+      }
+    } else {
+#pragma unroll
+      for (int i = tid; i < kWB / 16; i += 256) {  // tile i / (KC·16): KC·256 contiguous bytes
+        const int tl = i / (kKC * 16), pc = i % (kKC * 16);
+        gk::cp16(sw + i * 16, wbase + (size_t(tl) * KB + kb0) * 256 + pc * 16, true);
+      }
     }
     if constexpr (CS) {  // tile tid's offset words of blocks kb0, kb0 + 1
       if (tid < 16) cp8(sw + kWB + tid * 8, wsbase + size_t(tid) * CT + 16 + kb0 * 4);
@@ -690,12 +1046,26 @@ __device__ __forceinline__ void tile_mma(uint8_t* smem, const uint8_t* __restric
     for (int kbl = 0; kbl < kKC; kbl++) {
       const int kb = st * kKC + kbl;
       uint32_t A[4][4], sa[4];
+      if constexpr (KL) {  // warp rq: block rq >> 1, its tiles 4·(rq & 1) … + 3 at bytes 32·(rq & 1) + 4g … + 3
+        const uint8_t* bw = sw + (rq >> 1) * 4096;
+        const int u0 = kbl * 32 + 4 * t, bo = 32 * (rq & 1) + 4 * g;
+        uint32_t V[4], U[4], X[4], Z[4];
+#pragma unroll
+        for (int j = 0; j < 4; j++)
+          V[j] = *reinterpret_cast<const uint32_t*>(bw + kuoff(u0 + j, bo)),
+          U[j] = *reinterpret_cast<const uint32_t*>(bw + kuoff(u0 + 16 + j, bo));
+        tr4(V, X), tr4(U, Z);
+#pragma unroll
+        for (int mt = 0; mt < 4; mt++) A[mt][0] = klo(X[mt]), A[mt][1] = khi(X[mt]), A[mt][2] = klo(Z[mt]), A[mt][3] = khi(Z[mt]);
+      }
 #pragma unroll
       for (int mt = 0; mt < 4; mt++) {
         const int tl = 4 * rq + mt;
-        const uint2 w = *reinterpret_cast<const uint2*>(sw + ((tl * kKC + kbl) * 32 + lane) * 8);
-        A[mt][0] = gk::e2m1x4_expand(w.x & 0xFFFF), A[mt][1] = gk::e2m1x4_expand(w.x >> 16);
-        A[mt][2] = gk::e2m1x4_expand(w.y & 0xFFFF), A[mt][3] = gk::e2m1x4_expand(w.y >> 16);
+        if constexpr (!KL) {
+          const uint2 w = *reinterpret_cast<const uint2*>(sw + ((tl * kKC + kbl) * 32 + lane) * 8);
+          A[mt][0] = gk::e2m1x4_expand(w.x & 0xFFFF), A[mt][1] = gk::e2m1x4_expand(w.x >> 16);
+          A[mt][2] = gk::e2m1x4_expand(w.y & 0xFFFF), A[mt][3] = gk::e2m1x4_expand(w.y >> 16);
+        }
         if constexpr (CS)
           sa[mt] = cs_d(*reinterpret_cast<const uint32_t*>(sw + kWB + tl * 8 + kbl * 4), rho, bse[mt]);
         else
@@ -790,7 +1160,7 @@ __global__ void __launch_bounds__(256, 2) k_up(const uint2* __restrict__ W, cons
 
 // down: grid (L / 256, tile bound), 256 threads, 2 CTAs an SM. CTA (by, tile): latent rows [256·by, +256) × the tile's
 // pairs (h rows p0 + q0 …) → y fp32, staged a warp's 16 pairs × 64 rows at a time and stored in 16-B pieces.
-template <class S, bool CS>
+template <class S, bool CS, bool KL = false>
 __global__ void __launch_bounds__(256, 2) k_down(const uint2* __restrict__ W, const uint8_t* __restrict__ WS,
                                                  const uint8_t* __restrict__ hq, const uint8_t* __restrict__ hs,
                                                  const int* __restrict__ cnt, const int* __restrict__ off,
@@ -810,7 +1180,7 @@ __global__ void __launch_bounds__(256, 2) k_down(const uint2* __restrict__ W, co
     return XRow{hq + (pb + q) * S::I, hs + (pb + q) * S::kIs};
   };
   float acc[4][4][4];
-  tile_mma<S::kDnKB, S::kIs, S::kDnCT, CS>(smem, wbase, wsbase, xrow, nq, acc);
+  tile_mma<S::kDnKB, S::kIs, S::kDnCT, CS, decltype(xrow), KL>(smem, wbase, wsbase, xrow, nq, acc);
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tq = lane & 3;
   const int rq = warp >> 1, ph = warp & 1, half = lane >> 4, c4 = lane & 15;
   float* ysw = reinterpret_cast<float*>(smem) + warp * 16 * kYS;
@@ -909,7 +1279,7 @@ struct DnChain {
 // down + combine: grid tiles × L/256 latent blocks (1-D), 256 threads, 2 CTAs an SM; CTA t → pass t / (tiles·BPP),
 // inside it tile-major (the plan's tile order), BPP blocks of a tile adjacent (BPP = L/256: one pass, k_down's order).
 // The tile as k_down (tile_mma), then a warp's 16 pairs × 64 rows staged at a time and applied to their rows' chains.
-template <class S, int BPP, class OutT, bool CS>
+template <class S, int BPP, class OutT, bool CS, bool KL = false>
 __global__ void __launch_bounds__(256, 2) k_down_cb(const uint2* __restrict__ W, const uint8_t* __restrict__ WS,
                                                     const uint8_t* __restrict__ hq, const uint8_t* __restrict__ hs,
                                                     const int* __restrict__ cnt, const int* __restrict__ off,
@@ -934,7 +1304,7 @@ __global__ void __launch_bounds__(256, 2) k_down_cb(const uint2* __restrict__ W,
     return XRow{hq + (pb + q) * S::I, hs + (pb + q) * S::kIs};
   };
   float acc[4][4][4];
-  tile_mma<S::kDnKB, S::kIs, S::kDnCT, CS>(smem, wbase, wsbase, xrow, nq, acc);
+  tile_mma<S::kDnKB, S::kIs, S::kDnCT, CS, decltype(xrow), KL>(smem, wbase, wsbase, xrow, nq, acc);
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tq = lane & 3;
   const int rq = warp >> 1, ph = warp & 1;
   float* ysw = reinterpret_cast<float*>(smem) + warp * 16 * kYS;
@@ -984,17 +1354,17 @@ void up(const Experts<S>& E, const lata8::Scratch<S>& sc, const Scratch<S>& ps, 
   k_up<S, Act, CS><<<dim3(S::I / 256, bound), 256, sm, s>>>(E.up, CS ? E.upc : E.ups, zq, zs, sc.cnt, sc.off, ps.tiles,
                                                              ps.ntiles, sc.prow, sc.hq, sc.hs);
 }
-template <class S, bool CS>
+template <class S, bool CS, bool KL = false>
 void down(const Experts<S>& E, const lata8::Scratch<S>& sc, const Scratch<S>& ps, int bound, cudaStream_t s) {
   constexpr int sm = smem_bytes<S::kIs, CS>();
   static_assert(sm <= kSmemBlock, "GB10 shared memory");
   static bool attr = [] {
-    cudaFuncSetAttribute(k_down<S, CS>, cudaFuncAttributeMaxDynamicSharedMemorySize, sm);
+    cudaFuncSetAttribute(k_down<S, CS, KL>, cudaFuncAttributeMaxDynamicSharedMemorySize, sm);
     return true;
   }();
   (void)attr;
-  k_down<S, CS><<<dim3(S::L / 256, bound), 256, sm, s>>>(E.dn, CS ? E.dnc : E.dns, sc.hq, sc.hs, sc.cnt, sc.off,
-                                                         ps.tiles, ps.ntiles, sc.y);
+  k_down<S, CS, KL><<<dim3(S::L / 256, bound), 256, sm, s>>>(E.dn, CS ? E.dnc : E.dns, sc.hq, sc.hs, sc.cnt, sc.off,
+                                                             ps.tiles, ps.ntiles, sc.y);
 }
 // run's contract (the same outputs, bit for bit) on the prefill tiles: plan + tiles, up, down, the base's k_combine
 template <class S, class Act, class OutT>
@@ -1005,21 +1375,26 @@ void run(const Experts<S>& E, const lata8::Scratch<S>& sc, const Scratch<S>& ps,
   const int bound = int(Scratch<S>::bound(M));
   if (E.upc) up<S, Act, true>(E, sc, ps, zq, zs, bound, s);
   else up<S, Act, false>(E, sc, ps, zq, zs, bound, s);
-  if (E.dnc) down<S, true>(E, sc, ps, bound, s);
-  else down<S, false>(E, sc, ps, bound, s);
+  if (E.dk) {
+    if (E.dnc) down<S, true, true>(E, sc, ps, bound, s);
+    else down<S, false, true>(E, sc, ps, bound, s);
+  } else {
+    if (E.dnc) down<S, true>(E, sc, ps, bound, s);
+    else down<S, false>(E, sc, ps, bound, s);
+  }
   k_combine<S, OutT><<<M, 256, 0, s>>>(sc.y, sc.pidx, w, out, ld);
 }
-template <class S, int BPP, class OutT, bool CS>
+template <class S, int BPP, class OutT, bool CS, bool KL = false>
 void down_cb(const Experts<S>& E, const lata8::Scratch<S>& sc, const Scratch<S>& ps, const DnScratch<S>& ds,
              const float* w, int bound, OutT* out, int ld, cudaStream_t s) {
   constexpr int sm = smem_bytes<S::kIs, CS>();
   static_assert(sm <= kSmemBlock, "GB10 shared memory");
   static bool attr = [] {
-    cudaFuncSetAttribute(k_down_cb<S, BPP, OutT, CS>, cudaFuncAttributeMaxDynamicSharedMemorySize, sm);
+    cudaFuncSetAttribute(k_down_cb<S, BPP, OutT, CS, KL>, cudaFuncAttributeMaxDynamicSharedMemorySize, sm);
     return true;
   }();
   (void)attr;
-  k_down_cb<S, BPP, OutT, CS><<<bound * (S::L / 256), 256, sm, s>>>(E.dn, CS ? E.dnc : E.dns, sc.hq, sc.hs, sc.cnt,
+  k_down_cb<S, BPP, OutT, CS, KL><<<bound * (S::L / 256), 256, sm, s>>>(E.dn, CS ? E.dnc : E.dns, sc.hq, sc.hs, sc.cnt,
                                                                     sc.off, ps.tiles, ps.ntiles, ds.pfl, sc.pidx, w,
                                                                     ds.run, sc.y, ds.cst, out, ld);
 }
@@ -1034,8 +1409,13 @@ void run_dn(const Experts<S>& E, const lata8::Scratch<S>& sc, const Scratch<S>& 
   const int bound = int(Scratch<S>::bound(M));
   if (E.upc) up<S, Act, true>(E, sc, ps, zq, zs, bound, s);
   else up<S, Act, false>(E, sc, ps, zq, zs, bound, s);
-  if (E.dnc) down_cb<S, BPP, OutT, true>(E, sc, ps, ds, w, bound, out, ld, s);
-  else down_cb<S, BPP, OutT, false>(E, sc, ps, ds, w, bound, out, ld, s);
+  if (E.dk) {
+    if (E.dnc) down_cb<S, BPP, OutT, true, true>(E, sc, ps, ds, w, bound, out, ld, s);
+    else down_cb<S, BPP, OutT, false, true>(E, sc, ps, ds, w, bound, out, ld, s);
+  } else {
+    if (E.dnc) down_cb<S, BPP, OutT, true>(E, sc, ps, ds, w, bound, out, ld, s);
+    else down_cb<S, BPP, OutT, false>(E, sc, ps, ds, w, bound, out, ld, s);
+  }
 }
 }  // namespace pf
 
