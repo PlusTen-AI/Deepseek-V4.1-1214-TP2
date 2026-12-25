@@ -23,7 +23,7 @@
     },
     {
       "id": "std-length-cut-in-second-call",
-      "src": "std.md #2, cut.md (boss 12-23): muse-inference atem.py detect_and_parse",
+      "src": "std.md #2, cut.md: muse-inference atem.py detect_and_parse",
       "what": "max_tokens cuts the reply inside the second call's value",
       "why": "rule 2: finish length, every call of the reply dropped (the closed first one too), the text before kept",
       "tools": [{"name": "get_weather", "params": {"city": "string", "days": "integer"}}],

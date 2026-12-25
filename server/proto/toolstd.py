@@ -1,5 +1,4 @@
-"""toolstd.py — helpers for a tool call's edge cases, off unless an engine uses them. The order an engine follows (boss
-12-23): the model maker's official server parser where it has a behaviour; else the open servers' common rule below
+"""toolstd.py — helpers for a tool call's edge cases, off unless an engine uses them. The order an engine follows: the model maker's official server parser where it has a behaviour; else the open servers' common rule below
 (vLLM, SGLang, llama.cpp, Ollama, the OpenAI API — results/…/std.md); ours only where neither has one or following it
 would run a call with broken or cut arguments or kill the request (a 500, a cut stream, a history refused):
   1 a call to a tool the request did not declare → dropped, one warning (declared) — SGLang's default, llama.cpp's and

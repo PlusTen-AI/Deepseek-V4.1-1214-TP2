@@ -25,7 +25,7 @@ offered, "\\n\\n<｜DSML｜ calls" starts the tool block, parsed at "</｜DSML�
 block only the end token may follow (the rest is dropped, as vLLM). A block that does not parse is returned as content
 text. <｜end▁of▁sentence｜> (config eos 1) ends the reply. A reply cut by max_tokens (finish "length") inside the block
 gives no calls (those already closed in it too) and only the content before the block, the finish staying "length" —
-Meta's muse-inference rule (serving/tool_parsers/atem.py detect_and_parse; boss 12-23), also the engines' for Mistral 5
+Meta's muse-inference rule (serving/tool_parsers/atem.py detect_and_parse), also the engines' for Mistral 5
 Nano and Muse Glimmer here.
 
 Delimiters by provenance: </think>, <｜end▁of▁sentence｜>, <think> and every ｜DSML｜ of a call block count only when
@@ -38,7 +38,7 @@ thinking, a DSML block written in BPE is content. Parser.feed turns each such id
 surrogate — decoded text is valid UTF-8 and never holds one) and back into its letters when text is emitted; a block is
 parsed by the encoder's parse_tool_calls on its text with the markers as the tags and a value's written ｜DSML｜ kept
 out of its way (parse_block).
-Edge cases (boss 12-23: the maker's server parser first, then the open servers' common rule, ours only where neither
+Edge cases (the maker's server parser first, then the open servers' common rule, ours only where neither
 has one or following it would run a broken call or kill the request). DeepSeek's production parser is deepseek-recipe
 (the card: "parses model output back into … tool calls"; deepseek-recipe/src/stream/output_parser.rs @ 935817c), the
 encoder's parse_tool_calls the reference. Taken as deepseek-recipe takes them: unspaced invoke / parameter tags (it
@@ -52,7 +52,7 @@ string="false" value that is not strict JSON → that parameter read as string="
 SGLang's DeepSeek parsers: json.loads, else the literal text). A history call's arguments that are not a JSON object:
 the encoder's {"arguments": <the text>}, as deepseek-recipe, with a warning. Each fallback logs one qlog warning.
 A call block opened inside the thinking (no </think> before it) ends the thinking and is the reply's calls, as
-deepseek-recipe reads it (boss 12-23; encoding.py would refuse the reply). Anything else the official parser refuses
+deepseek-recipe reads it (encoding.py would refuse the reply). Anything else the official parser refuses
 stays text as before.
 
 P808 tool_grammar (common server/grammar.py, xgrammar in the image): Chat.call_grammar / grammar_vocab give the call

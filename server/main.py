@@ -149,7 +149,7 @@ MEM_FIELD = getattr(model, "MEM_FIELD", "MemAvailable")
 # model's own — RANK0_GIB, rank 0's HTTP process (its Python heap: requests, rendering, tokenizing, the slots' token
 # histories; DeepSeek-V4.1 on ZGX 12-18: rank 0's RSS above rank 1's by 0.08 GiB at start, 0.18 after a 27-request agent
 # run, kept), and DIP_GIB, a dip any rank may take for a moment (the rank 0 side's per-request work, the page cache's
-# churn — not measured: the boss's figure, 12-18)
+# churn — not measured: a set figure)
 HARD = float(sv["memory_hard_floor_gib"])
 # (MODEL, optional: server/model.py RANK0_GIB — the model's measured rank 0 growth after start; default DeepSeek-V4.1's)
 RANK0_GIB, DIP_GIB = float(getattr(model, "RANK0_GIB", 0.2)), 0.5

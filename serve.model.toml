@@ -40,7 +40,7 @@ chunk = 8192
 # requests wait, then 503), memory_hard_floor_gib 2 (503 at once, no new step graphs; and the start's post-load check:
 # MemAvailable after the pool − the step graphs up to model.graph_cap − 0.2 rank 0's HTTP process − 0.5 dip ≥ 2, each
 # rank). The steady state then (graphs at the cap 128: (128 − 24) × ~15 MiB ≈ 1.55 GiB; rank 0 + 0.2): A–B ~5.1 / 5.3,
-# C–D ~3.5 / 3.8 GiB — above the admission floor (Mia's shape: admission 3.5, hard 2.0 — boss 12-18: 3 / 2)
+# C–D ~3.5 / 3.8 GiB — above the admission floor (Mia's shape: admission 3.5, hard 2.0 — ours: 3 / 2)
 kv_pool_gib = 1.74
 memory_free_gib = 4
 memory_floor_gib = 3
@@ -127,7 +127,7 @@ idx_ws_mib = 512
 # step graphs kept (P531 graph_cache, least recently used out; at least 32): each ~15 MiB of a rank's memory (the
 # warm-up's 24 graphs took 0.34–0.38 GiB) and kept until evicted — a key per step shape and 16K position bucket, so
 # long conversations add graphs as they grow (ZGX 12-18: +28 MiB device a rank for each new bucket at one stream, short
-# replies). 128 (boss 12-18): Mia's measured cap (0033: decode as fast as uncapped, the cache's growth stopped) —
+# replies). 128: Mia's measured cap (0033: decode as fast as uncapped, the cache's growth stopped) —
 # ≈ 1.55 GiB a rank beyond the warm-up's, which the start's post-load check reserves; was 256 (≈ 3.8 GiB, more than the
 # room between the pool and the floor). To be confirmed in a long serving session (kept ≤ 128, memory above the floor)
 graph_cap = 128

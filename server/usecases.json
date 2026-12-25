@@ -553,7 +553,7 @@
     "ncalls": 0,
     "content": ""
    },
-   "why": "no half call runs: no calls and only the text before the block, finish length (muse-inference atem.py detect_and_parse; boss 12-23 — was: the block back as text)"
+   "why": "no half call runs: no calls and only the text before the block, finish length (muse-inference atem.py detect_and_parse — was: the block back as text)"
   },
   {
    "id": "think-mentions-think-end",
@@ -812,7 +812,7 @@
     "content": "",
     "reasoning_has": "Draft:"
    },
-   "why": "official (rank 1, boss 12-23): DeepSeek's production parser deepseek-recipe opens the tool calls from its reasoning stage (935817c src/stream/output_parser.rs Stage::Reasoning add_tool_calls_open_branch) and drops what follows the block (Stage::Finished); encoding.py would refuse the reply (missing </think>), Mia 2x 0048 kept it reasoning"
+   "why": "official (rank 1): DeepSeek's production parser deepseek-recipe opens the tool calls from its reasoning stage (935817c src/stream/output_parser.rs Stage::Reasoning add_tool_calls_open_branch) and drops what follows the block (Stage::Finished); encoding.py would refuse the reply (missing </think>), Mia 2x 0048 kept it reasoning"
   },
   {
    "id": "bad-string-flag-sibling",

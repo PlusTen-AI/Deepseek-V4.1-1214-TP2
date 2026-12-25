@@ -22,7 +22,7 @@ sent (server defaults), seed 1 (1..n at once), answers run to their natural end 
   agent                 — the bench's One agent order (bench §5): a cold --read prompt written to its natural end
                           (read = prompt tokens / time to first token, solo decode tok/s at that context), then right
                           after the answer the next turn (same conversation + ≈7K new tokens, max_tokens 1)
---std = the standard run (boss 12-18), about 5 min: decode by task with thinking at max — code, prose, structured
+--std = the standard run, about 5 min: decode by task with thinking at max — code, prose, structured
 (JSON), 1 and 4 at once, an 8K context, each reply measured up to 2048 tokens — and prefill at 16K (3 times) / 32K /
 64K / 128K (--std sets --ctx 8192 --only items,prefill --item-ids coding,prose,json --streams 1,4 --effort max
 --cap 2048 --prefill 16384x3,32768,65536,131072; --items is still needed).
@@ -59,7 +59,7 @@ ap.add_argument("--window", type=float, default=90.0, help="together: seconds fr
 ap.add_argument("--key-env", default="", help="the environment variable holding the server's API key (default: "
                                               "<XX>_SERVER_API_KEY, else serve.local.toml server.api_key)")
 a = ap.parse_args()
-if a.std:  # the standard run (boss 12-18): decode by task at thinking max, prefill by length
+if a.std:  # the standard run: decode by task at thinking max, prefill by length
     a.ctx, a.only, a.item_ids, a.streams, a.effort, a.cap = 8192, "items,prefill", "coding,prose,json", "1,4", "max", 2048
     a.prefill = "16384x3,32768,65536,131072"
 BASE = a.url
