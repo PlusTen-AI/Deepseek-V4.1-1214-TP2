@@ -1,13 +1,14 @@
 // exl3_dense.h — the EXL3 dense linear library: y = x · W for one rank's slice of a linear stored the exllamav3 way
-// (trellis, suh, svh; mul1 codebook; integer K 4 … 8 bits a weight; activations bf16 / fp32: A16). Taken from HY4's
-// kernels/exl3 (models/hy4-flash, frozen on common-1.5.1 with its own copy) with HY4's defaults as the library's
-// defaults: every switch below on (HY4 patches P1300–P1312, numbers kept; docs/patches.tsv). Bits: equal to HY4's
-// kernels at its defaults on the same inputs (tests/test_exl3d.py).
+// (trellis, suh, svh; mul1 codebook; integer K 4 … 8 bits a weight; activations bf16 / fp32: A16). Taken from the HY4
+// engine's kernels/exl3 (its repo's branch HY4; it kept its own copy on common-1.5.1) with HY4's defaults as the
+// library's defaults: every switch below on (HY4 patches P1300–P1312, numbers kept; docs/patches.tsv). Bits: equal to
+// HY4's kernels at its defaults when taken; since then held to the library at the previous common tag on the same
+// inputs (tests/test_exl3d.py, lib_check.py family exl3d).
 // Header + impl: the model's kernels/exl3/exl3.cu includes "kernels/exl3/exl3_impl.cuh" once and defines exl3_model()
 // (its switches, from its patches). The format's decode, MMA and rotations are kernels/expert/fmt_exl3.cuh (shared
 // with the expert library: lane_frag, tile_vload / tile_words, rot128, finish_store).
 //
-// Math, per 128-block of k / of n (exllamav3; HY4 tools/ref/exl3_ref.py rotate_in / wprime / linear):
+// Math, per 128-block of k / of n (exllamav3; tools/ref/exl3_ref.py rotate_in / wprime / linear, Ergo's copy):
 //   xh = fp16( H128(fp32(x) · fp32(suh)) · 0.088388347648 )
 //   y  = H128( xh @ W' ) · 0.088388347648 · fp32(svh)          W' fp16 [in, out] decoded from the trellis in registers
 // MMA mma.m16n8k16 f16 × f16 → f32; butterflies fp32, strides 1, 2, … 64 ascending. Output: fp32 y, bf16(y) (one

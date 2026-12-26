@@ -1,7 +1,7 @@
 // p2711_moe_dec_q.cuh — P2711 moe_dec_q on DSV41 (included by moe.cu inside its anonymous namespace, after the decode
 // kernels): the decode-kind experts (dec, kTMin ≤ T ≤ kTMax: 8 … 48 rows) as one persistent launch instead of k_rot + k_up_dec +
-// k_dn_dec, the work cut into warp-sized units pulled from one integer counter. HY4's P2711 (hy4-flash kernels/moe/
-// p410_moe_dec_q.cuh) in this engine's form: the plan stays k_plan_dec (the router's top-K is inside it, so no unit can
+// k_dn_dec, the work cut into warp-sized units pulled from one integer counter. HY4's P2711 (HY4.1-Flash-TP2 branch HY4:
+// kernels/moe/p410_moe_dec_q.cuh) in this engine's form: the plan stays k_plan_dec (the router's top-K is inside it, so no unit can
 // run under it), the combine stays k_comb (moe_combine adds the shared expert there), every expert its own width (a
 // unit's body is with_k2's, warp-uniform), Grp pairs of column tiles.
 //   k_dq   persistent warps (2 CTAs an SM), units in this order:

@@ -1,8 +1,9 @@
 // Test binding for the EXL3 dense linear library (kernels/exl3/exl3_dense.h; kernels: tests/bind/exl3d_k.cu), for
 // engine/tests/test_exl3d.py and lib_check.py (family exl3d): the calls by kind and output mode, the pair / epilogue
 // entries, W' and xh, the 8-bit kinds' operand (the workspace's layout and the rows layout) and their GEMM over given
-// operand rows, the switches, and the call into an allocated-before workspace (graph capture for timing). HY4's kernels (test_exl3d.py --prep stages them; their TU defines exl3d_hy4::*) are reached
-// through weak symbols: absent in builds without that TU (hy4_has() false).
+// operand rows, the switches, and the call into an allocated-before workspace (graph capture for timing). The library at
+// the base revision (test_exl3d.py --prep stages it; its TU defines exl3d_base::*) is reached through weak symbols:
+// absent in builds without that TU (base_has() false).
 #include <c10/cuda/CUDAStream.h>
 #include <torch/extension.h>
 
@@ -20,7 +21,7 @@ std::vector<int> exl3d_kinfo(int which);
 void exl3d_rot_ahead(const Exl3Lin& w, const bf16* x, int M, int ldx, half* xh, int* cnt, cudaStream_t st);
 #endif
 }
-namespace exl3d_hy4 {  // the staged HY4 TU (tests/test_exl3d.py): mode 0 fp32 · 1 bf16 · 2 acc; dec = exl3_dec_step
+namespace exl3d_base {  // the staged base library's TU (tests/test_exl3d.py): mode 0 fp32 · 1 bf16 · 2 acc; dec = kExl3Dec
 void init() __attribute__((weak));
 size_t ws_bytes(int in, int out, int K, int M) __attribute__((weak));
 void linear(const uint16_t* tr, const half* suh, const half* svh, int in, int out, int K, const void* x, bool xf32, int M,
@@ -29,7 +30,7 @@ void linear(const uint16_t* tr, const half* suh, const half* svh, int in, int ou
 bool pair(int op, const uint16_t* const* tr, const half* const* suh, const half* const* svh, const int* in,
           const int* out, int K, const void* x, int M, int ldx, void* ya, void* yb, bool dec, void* ws,
           cudaStream_t s) __attribute__((weak));
-}  // namespace exl3d_hy4
+}  // namespace exl3d_base
 
 namespace {
 namespace P = PLUS_NS;
@@ -334,41 +335,41 @@ torch::Tensor reconstruct(torch::Tensor tr, torch::Tensor suh, torch::Tensor svh
   return wp;
 }
 
-// ---- HY4 (weak) ----
-bool hy4_has() { return &exl3d_hy4::linear != nullptr && &exl3d_hy4::pair != nullptr; }
-torch::Tensor hy4_linear(torch::Tensor tr, torch::Tensor suh, torch::Tensor svh, torch::Tensor x, bool dec, int mode,
+// ---- the base library (weak) ----
+bool base_has() { return &exl3d_base::linear != nullptr && &exl3d_base::pair != nullptr; }
+torch::Tensor base_linear(torch::Tensor tr, torch::Tensor suh, torch::Tensor svh, torch::Tensor x, bool dec, int mode,
                          c10::optional<torch::Tensor> y0) {
-  TORCH_CHECK(hy4_has(), "built without HY4's TU (test_exl3d.py --prep)");
+  TORCH_CHECK(base_has(), "built without the base library's TU (test_exl3d.py --prep)");
   const auto w = lin(tr, suh, svh);
   const int M = int(x.size(0));
-  exl3d_hy4::init();
+  exl3d_base::init();
   torch::Tensor y = mode == 2 ? y0.value().clone()
                               : torch::full({M, w.out}, -1e30, x.options().dtype(mode == 1 ? torch::kBFloat16 : torch::kFloat32));
-  auto ws = ws_for(exl3d_hy4::ws_bytes(w.in, w.out, w.bits, M), x).fill_(0xFF);
-  exl3d_hy4::linear(w.trellis, w.suh, w.svh, w.in, w.out, w.bits, x.data_ptr(), x.scalar_type() == torch::kFloat32, M,
+  auto ws = ws_for(exl3d_base::ws_bytes(w.in, w.out, w.bits, M), x).fill_(0xFF);
+  exl3d_base::linear(w.trellis, w.suh, w.svh, w.in, w.out, w.bits, x.data_ptr(), x.scalar_type() == torch::kFloat32, M,
                     int(x.stride(0)), mode, y.data_ptr(), dec, ws.data_ptr(), cur());
   return y;
 }
-std::vector<torch::Tensor> hy4_pair(int op, std::vector<torch::Tensor> ta, std::vector<torch::Tensor> tb,
+std::vector<torch::Tensor> base_pair(int op, std::vector<torch::Tensor> ta, std::vector<torch::Tensor> tb,
                                     torch::Tensor x, bool dec, c10::optional<torch::Tensor> y0) {
-  TORCH_CHECK(hy4_has(), "built without HY4's TU");
+  TORCH_CHECK(base_has(), "built without the base library's TU");
   const auto a = lin(ta[0], ta[1], ta[2]);
   const auto b = op <= 1 ? lin(tb[0], tb[1], tb[2]) : a;
   const int M = int(x.size(0));
-  exl3d_hy4::init();
+  exl3d_base::init();
   const uint16_t* tr[2] = {a.trellis, b.trellis};
   const half* su[2] = {a.suh, b.suh};
   const half* sv[2] = {a.svh, b.svh};
   const int in[2] = {a.in, b.in}, out[2] = {a.out, b.out};
   auto bo = x.options().dtype(torch::kBFloat16), fo = x.options().dtype(torch::kFloat32);
-  const size_t wsb = op <= 1 ? P::exl3_ws_bytes2(a, b, M) : P::exl3_ws_bytes(a, M);  // ≥ HY4's (same rules, + xh)
+  const size_t wsb = op <= 1 ? P::exl3_ws_bytes2(a, b, M) : P::exl3_ws_bytes(a, M);  // the base's (the same library)
   auto ws = ws_for(wsb, x).fill_(0xFF);
   torch::Tensor ya, yb;
   if (op == 0) ya = torch::full({M, a.out}, -1e30, bo), yb = torch::full({M, b.out}, -1e30, bo);
   else if (op == 1) ya = torch::full({M, a.out}, -1e30, bo);
   else if (op == 2) ya = torch::full({M, a.out}, -1e30, fo);
   else ya = y0.value().clone(), yb = torch::full({M, a.out}, -1e30, bo);
-  if (!exl3d_hy4::pair(op, tr, su, sv, in, out, a.bits, x.data_ptr(), M, int(x.stride(0)), ya.data_ptr(),
+  if (!exl3d_base::pair(op, tr, su, sv, in, out, a.bits, x.data_ptr(), M, int(x.stride(0)), ya.data_ptr(),
                        yb.defined() ? yb.data_ptr() : nullptr, dec, ws.data_ptr(), cur()))
     return {};
   if (op == 1 || op == 2) return {ya};
@@ -415,9 +416,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("into_q8", &into_q8);
 #endif
   m.def("reconstruct", &reconstruct);
-  m.def("hy4_has", &hy4_has);
-  m.def("hy4_linear", &hy4_linear, py::arg("tr"), py::arg("suh"), py::arg("svh"), py::arg("x"), py::arg("dec"),
+  m.def("base_has", &base_has);
+  m.def("base_linear", &base_linear, py::arg("tr"), py::arg("suh"), py::arg("svh"), py::arg("x"), py::arg("dec"),
         py::arg("mode"), py::arg("y0") = py::none());
-  m.def("hy4_pair", &hy4_pair, py::arg("op"), py::arg("ta"), py::arg("tb"), py::arg("x"), py::arg("dec"),
+  m.def("base_pair", &base_pair, py::arg("op"), py::arg("ta"), py::arg("tb"), py::arg("x"), py::arg("dec"),
         py::arg("y0") = py::none());
 }
