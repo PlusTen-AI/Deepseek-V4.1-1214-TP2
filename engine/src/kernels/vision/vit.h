@@ -2,8 +2,9 @@
 // shapes as arguments. First member: the bidirectional per-sequence attention of GLM-5.3-Flash's tower (its
 // kernels/vision k_attn, moved here unchanged in arithmetic; GLM-5.3-Flash calls this one now), also
 // Inkling-2-Small's (16 heads × 64, TP2: 8 a rank), DeepSeek-V4.1-Flash's (16 × 64), Mistral 5 Nano's Pixtral
-// tower (16 heads × 128: AttnShape::head_dim 128, the same kernel with the head dimension as a template constant) and
-// Muse Glimmer 1.5's perception tower (16 heads × 96: head_dim 96).
+// tower (16 heads × 128: AttnShape::head_dim 128, the same kernel with the head dimension as a template constant),
+// Muse Glimmer 1.5's perception tower (16 heads × 96: head_dim 96) and Hy4.1-flash's SigLIP2-based tower (16 heads × 72:
+// head_dim 72).
 //
 //   attn   per sequence (one image / one video temporal group: rows [start, start + len) of the call), per head h:
 //          o = softmax(q kᵀ / √d) v over the sequence's own rows, no mask, d = head_dim (64, 96 or 128) — S fp32 (one
@@ -19,6 +20,12 @@
 //          head_dim 96: the same tile loop with 12 chunks of 16 B a row kept in 128's 256-B shared-memory rows (the
 //          swizzle unchanged; chunks 12 … 15 of a row unused), 6 k-steps for S, 12 output n-tiles; scale
 //          fp32(fp32(96^-½) · log2 e) (FlashAttention's softmax_scale_log2, as 128); 80 KiB a CTA.
+//          head_dim 72: 80 dims a shared-memory row (9 chunks of data, the 10th zero-filled by the loads: dims 72 … 79
+//          are 0 in q, k and v) in 128's 256-B rows, 5 k-steps for S (the zero dims add exact zeros, as FlashAttention's
+//          padding of 72 to 96), 10 output n-tiles of which the 9 with data are stored; scale fp32(fp32(72^-½) · log2
+//          e) (FlashAttention's softmax_scale_log2); 80 KiB a CTA (q_rows 128: 96). The base kernel only (forms 0–2,
+//          q_rows 64 / 128) — no turns form, no q8 output. Added for Hy4.1-flash; the other head dims' code unchanged
+//          (every 72-only term is a compile-time constant there).
 //          q_rows 128 (P2934 vit_q128, default 64): 8 warps × 16 query rows a CTA on the same K / V tiles (the tiles
 //          attn_tiles makes at that step) — each warp's loads, MMAs and float operations on its rows exactly as at 64:
 //          the same bits for every head_dim; a K / V tile staged once for twice the rows (64 / 96 / 128: 48 / 96 /
@@ -39,8 +46,8 @@
 namespace PLUS_NS {
 namespace vit {
 
-constexpr int kHeadDim = 64;  // the attention's default head dimension (q, k, v, o); AttnShape::head_dim picks 64, 96
-                              // or 128
+constexpr int kHeadDim = 64;  // the attention's default head dimension (q, k, v, o); AttnShape::head_dim picks 64, 72,
+                              // 96 or 128
 constexpr int kQTile = 64;    // query rows a tile (attn_tiles' default; AttnShape::q_rows 128: 128)
 #define PLUS_VIT_QROWS 1      // (this contract has AttnShape::q_rows and attn_tiles' q_rows)
 
@@ -60,7 +67,7 @@ struct AttnShape {
   // P902 vit_p16 (default off; wins over p32): P in fp16 (11 bits) and V converted bf16 → fp16 in registers (exact for
   // |v| < 65,520 above fp16's subnormal range), one PV MMA — P901's precision class at the base's MMA count
   bool p16 = false;
-  int head_dim = kHeadDim;  // 64 (the default: every caller before 128 existed), 96 or 128
+  int head_dim = kHeadDim;  // 64 (the default: every caller before 128 existed), 72 (no turns / q8), 96 or 128
   // P2934 vit_q128 (default 64; the model turns it on): query rows a CTA — 64 (4 warps) or 128 (8 warps: the K / V
   // tiles staged once for 128 rows); the tiles must be attn_tiles' at the same q_rows. Same bits either way.
   int q_rows = kQTile;

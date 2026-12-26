@@ -99,6 +99,9 @@ ap.add_argument("--variants", default="base=", help="--seqs: 'name[@B,…,conten
 ap.add_argument("--staged-variant", default="", help="--seqs: also the staged parts under this variant at the largest B")
 ap.add_argument("--content", default="", help="--seqs: the contents in turn, 'code' or name=FILE.json (request, filler), "
                 "e.g. prose=engine/tests/prose_prompt.json,code (default: the code request on doc_long; conc_prof.py)")
+ap.add_argument("--distinct", action="store_true", help="--seqs: each slot a request of its own of the content's kind "
+                "(the 4 code requests; a content FILE's \"distinct\" list) — default off: one request, rotated fillers "
+                "(conc_prof.py)")
 ap.add_argument("--turns", type=int, default=0, help="--seqs: a B's variants in turns of this many rounds, round robin "
                 "(default 0: one variant after the other; conc_prof.py)")
 ap.add_argument("--reply-dump", default="", help="--replies: a folder — rank 0 writes each counted reply's tokens and "
@@ -144,8 +147,8 @@ def say(*x):
 
 
 a.ctxs = [int(x) for x in a.ctx.split(",") if x]
-if (a.content or a.turns or a.replies) and not a.seqs:
-    raise SystemExit("--content / --turns / --replies: the concurrency profile's (with --seqs)")
+if (a.content or a.turns or a.replies or a.distinct) and not a.seqs:
+    raise SystemExit("--content / --turns / --replies / --distinct: the concurrency profile's (with --seqs)")
 if a.steps is not None or a.verify or a.prefill_at or a.nsys:  # the group profile
     if a.rows is not None or a.ab or a.ab_env or a.pf or a.pf_ab or a.seqs:
         raise SystemExit("the group profile (--steps / --verify / --prefill-at / --nsys) takes --verify N, --pf-rows R, "

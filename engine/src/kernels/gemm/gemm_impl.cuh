@@ -19,6 +19,7 @@
 #include "core/log.h"
 #include "core/tune.h"
 // clang-format off
+#include "kernels/gemm/gemm_e8rq.h"
 #include "kernels/gemm/gemm_fmt.cuh"
 #include "kernels/gemm/gemm_dec.cuh"
 #include "kernels/gemm/gemm_pf.cuh"
@@ -816,6 +817,8 @@ GemmLin gemm_upload(const Weights& W, const std::vector<std::string>& names, int
 #endif
     }
   }
+  const bool rq = fp8 == kGemmFp8e8Rq;  // the official UE8M0 re-rounding at load (gemm_e8rq.h)
+  if (rq) fp8 = kGemmFp8e8;
   if (fp8 != kGemmFp8b && fp8 != kGemmFp8e8) qlog::fail("gemm", "FP8 block format %d", fp8);
   std::vector<uint8_t> wb, sm;  // weights; ue8m0 scales (concatenated)
   std::vector<std::vector<uint8_t>> sp;  // fp8 block scales per part
@@ -882,6 +885,14 @@ GemmLin gemm_upload(const Weights& W, const std::vector<std::string>& names, int
       sp.push_back(std::move(f32));
     } else {
       sp.push_back(std::move(sc));
+    }
+  }
+  if (rq && fmt == kGemmFp8e8) {  // each part's blocks on this rank (its rows from 0), in place
+    size_t r0 = 0;
+    for (size_t i = 0; i < parts.size(); i++) {
+      gk::e8rq::requant(wb.data() + r0 * k, reinterpret_cast<const float*>(sp[i].data()), parts[i], k,
+                        wb.data() + r0 * k, reinterpret_cast<float*>(sp[i].data()));
+      r0 += size_t(parts[i]);
     }
   }
   std::vector<const void*> s;

@@ -96,6 +96,14 @@ __device__ __forceinline__ void bulk_row(void* dst, const void* src, uint64_t* b
                ::"r"(sm(dst)), "l"(src), "n"(BYTES), "r"(sm(bar)), "l"(pol)
                : "memory");
 }
+// bulk_row with a .shared::cta destination (PTX 8.6+): the hardware copy (UBLKCP), no driver routine and no stack
+// growth: the .shared::cluster form above is linked as a CALL on sm_121 (12-23: SASS UBLKCP, no CALL; same bytes)
+template <int BYTES>
+__device__ __forceinline__ void bulk_row_cta(void* dst, const void* src, uint64_t* bar, uint64_t pol) {
+  asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes.L2::cache_hint [%0], [%1], %2, [%3], %4;\n"
+               ::"r"(sm(dst)), "l"(src), "n"(BYTES), "r"(sm(bar)), "l"(pol)
+               : "memory");
+}
 // 16 B global → shared by cp.async with an L2 policy (pol_last): the piece-wise form of bulk_row — a thread's pieces
 // complete on an mbarrier through cp_arrive (count = the arriving threads). No driver routine: on sm_121 the bulk copy
 // above is linked as __cuda_syscall_cp_async_bulk_unicast, and the first launch of a kernel that has it raises the

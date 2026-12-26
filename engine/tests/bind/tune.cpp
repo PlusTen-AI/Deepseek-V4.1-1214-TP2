@@ -61,6 +61,7 @@ void nv_muse(int h, double scale, bool div) { lin_nvfp4_muse(g_lin.at(h), float(
 void free_lin(int h) { lin_free(g_lin.at(h)); }
 void patch_set(const std::string& name, bool on) { patch::set(name, on); }
 void p004_tile(int t) { lin_p004_tile(t); }
+void p098_tile(int t) { lin_p098_tile(t); }  // tests: P098's tile forced (−1 = pick, 0 = Row, 1 = Small)
 std::vector<int64_t> info(int h) {
   const Lin& L = g_lin.at(h);
   return {L.n, L.k, L.split, L.npad, L.w ? 1 : 0, L.pk ? 1 : 0};
@@ -156,6 +157,101 @@ double bench(std::vector<std::vector<int64_t>> groups, torch::Tensor x, int M, b
   cudaEventDestroy(e0), cudaEventDestroy(e1);
   return ms / iters;
 }
+#ifdef PLUS_LIN_ADD  // P776 lin12_add (tests/test_lin12lib.py): y = bf16(fp32(add) + x · Wᵀ) through lin_forward_add
+bool add_takes(int64_t h, int M) { return lin_add_takes(g_lin.at(h), M); }
+// add bf16 [≥ M, n] (cuda); every output byte 0xFF before the call
+torch::Tensor run_add(int64_t h, torch::Tensor x, torch::Tensor add, int M) {
+  TORCH_CHECK(x.is_cuda() && x.dtype() == torch::kBFloat16 && x.is_contiguous());
+  TORCH_CHECK(add.is_cuda() && add.dtype() == torch::kBFloat16 && add.is_contiguous() && add.size(1) == g_lin.at(h).n);
+  auto y = outs({h}, x, M, false)[0];
+  C10_CUDA_CHECK(cudaMemsetAsync(y.data_ptr(), 0xFF, y.numel() * y.element_size(), cur()));
+  lin_forward_add(g_lin.at(h), reinterpret_cast<const bf16*>(x.data_ptr()), reinterpret_cast<const bf16*>(add.data_ptr()),
+                  static_cast<bf16*>(y.data_ptr()), M, cur());
+  return y;
+}
+// ms per lin_forward_add call (bench's form: back-to-back calls between two events, weight copy i % copies)
+double bench_add(std::vector<int64_t> hs, torch::Tensor x, torch::Tensor add, int M, int iters) {
+  auto st = cur();
+  auto y = outs({hs.at(0)}, x, M, false)[0];
+  const bf16 *xp = reinterpret_cast<const bf16*>(x.data_ptr()), *ap = reinterpret_cast<const bf16*>(add.data_ptr());
+  bf16* yp = static_cast<bf16*>(y.data_ptr());
+  const int ng = int(hs.size());
+  for (int i = 0; i < std::max(ng, 3); i++) lin_forward_add(g_lin.at(hs[i % ng]), xp, ap, yp, M, st);
+  cudaEvent_t e0, e1;
+  C10_CUDA_CHECK(cudaEventCreate(&e0));
+  C10_CUDA_CHECK(cudaEventCreate(&e1));
+  C10_CUDA_CHECK(cudaStreamSynchronize(st));
+  C10_CUDA_CHECK(cudaEventRecord(e0, st));
+  for (int i = 0; i < iters; i++) lin_forward_add(g_lin.at(hs[(i + 1) % ng]), xp, ap, yp, M, st);
+  C10_CUDA_CHECK(cudaEventRecord(e1, st));
+  C10_CUDA_CHECK(cudaEventSynchronize(e1));
+  float ms = 0;
+  C10_CUDA_CHECK(cudaEventElapsedTime(&ms, e0, e1));
+  cudaEventDestroy(e0), cudaEventDestroy(e1);
+  return ms / iters;
+}
+#endif
+#ifdef PLUS_LIN_BIAS  // lin_forward_bias (tests/test_lin12lib.py): bias bf16 [n] or empty (none)
+torch::Tensor run_bias(int64_t h, torch::Tensor x, torch::Tensor bias, int M) {
+  TORCH_CHECK(x.is_cuda() && x.dtype() == torch::kBFloat16 && x.is_contiguous());
+  auto y = outs({h}, x, M, false)[0];
+  C10_CUDA_CHECK(cudaMemsetAsync(y.data_ptr(), 0xFF, y.numel() * y.element_size(), cur()));
+  lin_forward_bias(g_lin.at(h), reinterpret_cast<const bf16*>(x.data_ptr()),
+                   bias.numel() ? reinterpret_cast<const bf16*>(bias.data_ptr()) : nullptr,
+                   static_cast<bf16*>(y.data_ptr()), M, cur());
+  return y;
+}
+double bench_bias(int64_t h, torch::Tensor x, torch::Tensor bias, int M, int iters) {
+  auto st = cur();
+  auto y = outs({h}, x, M, false)[0];
+  const bf16 *xp = reinterpret_cast<const bf16*>(x.data_ptr()), *bp = reinterpret_cast<const bf16*>(bias.data_ptr());
+  bf16* yp = static_cast<bf16*>(y.data_ptr());
+  for (int i = 0; i < 3; i++) lin_forward_bias(g_lin.at(h), xp, bp, yp, M, st);
+  cudaEvent_t e0, e1;
+  C10_CUDA_CHECK(cudaEventCreate(&e0));
+  C10_CUDA_CHECK(cudaEventCreate(&e1));
+  C10_CUDA_CHECK(cudaStreamSynchronize(st));
+  C10_CUDA_CHECK(cudaEventRecord(e0, st));
+  for (int i = 0; i < iters; i++) lin_forward_bias(g_lin.at(h), xp, bp, yp, M, st);
+  C10_CUDA_CHECK(cudaEventRecord(e1, st));
+  C10_CUDA_CHECK(cudaEventSynchronize(e1));
+  float ms = 0;
+  C10_CUDA_CHECK(cudaEventElapsedTime(&ms, e0, e1));
+  cudaEventDestroy(e0), cudaEventDestroy(e1);
+  return ms / iters;
+}
+#endif
+#ifdef PLUS_LIN_GLU  // P778 lin12_glu (tests/test_lin12lib.py): silu_mul(x · Gᵀ, x · Uᵀ) through lin_forward_glu
+bool glu_takes(int64_t g, int64_t u, int M) { return lin_glu_takes(g_lin.at(g), g_lin.at(u), M); }
+torch::Tensor run_glu(int64_t g, int64_t u, torch::Tensor x, int M) {
+  TORCH_CHECK(x.is_cuda() && x.dtype() == torch::kBFloat16 && x.is_contiguous());
+  auto y = outs({g}, x, M, false)[0];
+  C10_CUDA_CHECK(cudaMemsetAsync(y.data_ptr(), 0xFF, y.numel() * y.element_size(), cur()));
+  lin_forward_glu(g_lin.at(g), g_lin.at(u), reinterpret_cast<const bf16*>(x.data_ptr()), static_cast<bf16*>(y.data_ptr()),
+                  M, cur());
+  return y;
+}
+// ms per lin_forward_glu call (bench's form)
+double bench_glu(int64_t g, int64_t u, torch::Tensor x, int M, int iters) {
+  auto st = cur();
+  auto y = outs({g}, x, M, false)[0];
+  const bf16* xp = reinterpret_cast<const bf16*>(x.data_ptr());
+  bf16* yp = static_cast<bf16*>(y.data_ptr());
+  for (int i = 0; i < 3; i++) lin_forward_glu(g_lin.at(g), g_lin.at(u), xp, yp, M, st);
+  cudaEvent_t e0, e1;
+  C10_CUDA_CHECK(cudaEventCreate(&e0));
+  C10_CUDA_CHECK(cudaEventCreate(&e1));
+  C10_CUDA_CHECK(cudaStreamSynchronize(st));
+  C10_CUDA_CHECK(cudaEventRecord(e0, st));
+  for (int i = 0; i < iters; i++) lin_forward_glu(g_lin.at(g), g_lin.at(u), xp, yp, M, st);
+  C10_CUDA_CHECK(cudaEventRecord(e1, st));
+  C10_CUDA_CHECK(cudaEventSynchronize(e1));
+  float ms = 0;
+  C10_CUDA_CHECK(cudaEventElapsedTime(&ms, e0, e1));
+  cudaEventDestroy(e0), cudaEventDestroy(e1);
+  return ms / iters;
+}
+#endif
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -175,10 +271,25 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("free_lin", &free_lin);
   m.def("patch_set", &patch_set);
   m.def("p004_tile", &p004_tile);
+  m.def("p098_tile", &p098_tile);
   m.def("info", &info);
   m.def("force", &force);
   m.def("run", &run);
   m.def("run_q8", &run_q8);
   m.def("q8_tile", &q8_tile);
   m.def("bench", &bench);
+#ifdef PLUS_LIN_ADD
+  m.def("add_takes", &add_takes);
+  m.def("run_add", &run_add);
+  m.def("bench_add", &bench_add);
+#endif
+#ifdef PLUS_LIN_BIAS
+  m.def("run_bias", &run_bias);
+  m.def("bench_bias", &bench_bias);
+#endif
+#ifdef PLUS_LIN_GLU
+  m.def("glu_takes", &glu_takes);
+  m.def("run_glu", &run_glu);
+  m.def("bench_glu", &bench_glu);
+#endif
 }

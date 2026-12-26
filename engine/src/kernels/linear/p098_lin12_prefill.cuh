@@ -15,6 +15,24 @@
 // of the current one, its step-0 half unpacked after the current step 0, its step-1 half after step 1, B fragment j
 // reloaded right after its last use. Each warp walks its two tiles' exception lists with p013::Exc (one cursor per
 // tile: the blocks come in ascending order across the splits).
+// P775 lin12_split_pf: K-split Lins with bf16 outputs (before: 64-row passes of the decode kernel, e.g. a shared expert's
+// 768 × 3072 gate / up at split 2 — ~3 ms a call at 8192 rows) as the Small tile in a cluster of S CTAs along x, CTA s
+// running split s's k32 blocks only (its own exception cursors from that block): each CTA leaves its fp32 chain in its
+// own shared memory (thread-owned slots), and after a cluster barrier CTA r rounds every S-th of its tile's outputs,
+// v = P0 + P1 + … + P(S−1) read through distributed shared memory in that order — the decode cluster's sum, then the one
+// bf16 rounding: the same bits as the 64-row passes. fp32 outputs of a K split take it too (y written once, not read
+// back a split). CTA r rounds the n8 row tiles j ≡ r (mod S) and stores them through the staged epilogue. Tile: Row at
+// split 2 with bf16 outputs (GB10 keeps 48 clusters of 2 resident — 2 CTAs an SM, Row's own residency), else Small.
+// 768 × 3072 split 2 at 8192 rows (test_lin12lib): passes 2.88 ms → Small 0.95 (slot-interleaved shares, fragment stores)
+// → Row 0.74 ms; 144 × 3072 split 8 fp32 at 2048 rows: through y 0.168 → 0.151–0.172 ms. Not kept: a register fold
+// (v = P0, v += P1 in a second accumulator set, Small at 2 CTAs / SM: spills 360 B, 3.51 ms).
+// P776 lin12_add (lin_forward_add): bf16 outputs y = bf16(fp32(add) + v) — the bf16 rounding of add_round(add,
+// lin_forward_f32's output): one IEEE fp32 sum, commutative — with add read in the store (split 1, or P775's epilogue).
+// P775 / P776 store through shared memory as P004's epilogue (C fragments → [activation row][weight row], then 16-B
+// coalesced stores; the addend read 16 B at a time): latent up + addend at 2048 rows 0.377 → 0.319 ms. Tried on the
+// split-1 outputs and not kept: that epilogue (slower than the stores from the fragments, 12-26 test_lin12lib: dense gate
+// 6912 × 3072 at 8192 rows Row 4.32 → 4.57 ms, latent down at 2048 0.254 → 0.269), and the first stages requested before
+// the row bases / exception cursors with 3-register cursors (within ±2 % except shared down Row −5 %).
 #pragma once
 
 namespace p098 {
@@ -29,6 +47,12 @@ struct Args {
   void* y;                   // [M, N]
   int M, N, K, KB, kb_split, tiles;  // tiles = npad / 16
   int MT, NT;                        // CTA tiles along activation rows / weight rows
+  const bf16* add = nullptr;         // P776: [M, N] added before the bf16 rounding (bf16 outputs; may be y itself)
+  // P778 GLU: the up Lin beside the gate (w / pb / xo / xe), same shape and split; N = their rows, NT = ⌈npad / 64⌉
+  const uint8_t* w2 = nullptr;
+  const uint8_t* pb2 = nullptr;
+  const uint32_t *xo2 = nullptr, *xe2 = nullptr;
+  long add_ld = -1;  // the addend's row stride: −1 = N (lin_forward_add), 0 = one row for every output row (a bias)
 };
 
 template <int BM_, int ST_, int MINB_>
@@ -36,6 +60,34 @@ struct Cfg {
   static constexpr int BN = 128, BM = BM_, ST = ST_, MINB = MINB_, WN = 4;
   static constexpr int TB = p013::TB, MI = 2, NJ = BM / 8, NTH = WN * 32, TILES = BN / 16;
   static constexpr int WST = TILES * TB, XST = BM * 64, STAGE = WST + XST, SMEM = ST * STAGE;
+  // P775: the chains a CTA hands to the others (slots i ≢ its rank mod S, thread-owned) — shared memory of a launch at
+  // S (Small: ≤ 60 slots = 30 KB = SMEM, so 3 CTAs an SM stay), and its maximum
+  static constexpr int cl_pos(int S) {  // n8 row tiles a CTA hands over at most (positions; see the kernel)
+    int mx = 0;
+    for (int q = 0; q < S; q++)
+      for (int j = 0; j < NJ; j++)
+        if (j % S != q) {
+          const int c = j % S, pos = j / S * (S - 1) + c - (c > q ? 1 : 0);
+          mx = pos + 1 > mx ? pos + 1 : mx;
+        }
+    return mx;
+  }
+  static constexpr int smem_cl(int S) {
+    const int part = cl_pos(S) * MI * 4 * NTH * 4;
+    return SMEM > part ? SMEM : part;
+  }
+  // P775 / P776 epilogue: activation-row passes so a pass's staged rows fit the stage buffers (W: fp32 staging)
+  template <bool W> static constexpr int epi_passes() {
+    int np = 1;
+    while (BM / np > 8 && (BM / np) * (W ? BN + 4 : BN + 8) * (W ? 4 : 2) > SMEM) np *= 2;
+    return np;
+  }
+  static constexpr int max_smem_cl() {
+    int mx = 0;
+    for (int S = 2; S <= 8; S++) mx = smem_cl(S) > mx ? smem_cl(S) : mx;
+    return mx;
+  }
+  static constexpr int SMEM_CL = max_smem_cl();
 };
 // Small: 128 × 64 activation rows, 3 stages (30 KB), 3 CTAs / SM (168 registers) — the rule's tile (pick() without a
 // P900 row); Row: 128 × 128, 3 stages (42 KB), 2 CTAs / SM (255 registers + 8 B stack), slower on GB10 by the rule's
@@ -50,25 +102,38 @@ __device__ __forceinline__ void half4(uint32_t lo, uint32_t x, uint32_t bb, uint
   p0 = __byte_perm(lo, h, 0x5140), p1 = __byte_perm(lo, h, 0x7362);
 }
 
-template <class C, bool F32>
+// CL (P775): a cluster of S = KB / kb_split CTAs along x — CTA s runs split s, the sums meet in shared memory.
+// ADD (P776): bf16 outputs bf16(fadd(float(a.add), v)) through the staged coalesced epilogue (as CL). GLU (P778): a
+// CTA's 128 weight rows are 64 of the gate (tiles 0–3: warps 0, 1) and the same 64 of the up Lin (tiles 4–7: warps 2,
+// 3); the staged epilogue writes silu_mul's out = bf16(bf16(x / (1 + e^-x)) · u), x = bf16(gate row), u = bf16(up row).
+// The base instances (all false) are the kernel as before.
+template <class C, bool F32, bool CL = false, bool ADD = false, bool GLU = false>
 __global__ void __launch_bounds__(C::NTH, C::MINB) kernel(Args a) {
   constexpr int TB = C::TB, MI = C::MI, NJ = C::NJ, ST = C::ST;
+  constexpr bool EP = CL || ADD || GLU;  // the staged epilogue
+  static_assert(!GLU || (!F32 && !ADD && C::TILES == 8 && MI == 2), "GLU: bf16 out, 4 warps × 2 tiles");
   extern __shared__ __align__(128) uint8_t sm[];
   const int tid = threadIdx.x, wn = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
   // grouped raster: GM activation tiles share the sweep over all weight tiles (their activations stay in L2)
   constexpr int GM = 8;
-  const int per = GM * a.NT, grp = blockIdx.x / per, fm = grp * GM, gm = min(a.MT - fm, GM);
-  const int rem = blockIdx.x - grp * per, mt = fm + rem % gm, nt = rem / gm;
-  const int T0 = nt * C::TILES, m0 = mt * C::BM, KB = a.KB;
+  const int S = CL ? a.KB / a.kb_split : 1, sp = CL ? int(blockIdx.x) % S : 0, q = CL ? int(blockIdx.x) / S : blockIdx.x;
+  const int per = GM * a.NT, grp = q / per, fm = grp * GM, gm = min(a.MT - fm, GM);
+  const int rem = q - grp * per, mt = fm + rem % gm, nt = rem / gm;
+  const int T0 = nt * (GLU ? C::TILES / 2 : C::TILES), m0 = mt * C::BM, KB = a.KB;
+  // GLU: local tile l (0–7) → the gate's (l < 4) or the up Lin's tile T0 + l % 4
+  auto wsrc = [&](int l) -> const uint8_t* { return GLU && l >= C::TILES / 2 ? a.w2 : a.w; };
+  auto tile_of = [&](int l) { return GLU ? T0 + (l & (C::TILES / 2 - 1)) : T0 + l; };
+  // this CTA's k32 blocks [kb0, kb1): all of them, or (CL) split sp's
+  const int kb0 = CL ? sp * a.kb_split : 0, kb1 = CL ? kb0 + a.kb_split : KB;
 
   auto load = [&](int kb, int buf) {  // k32 block kb → stage buffer buf: weights [tile][768 B], x [row][64 B]
     uint8_t* st = sm + buf * C::STAGE;
     constexpr int PT = TB / 16;
 #pragma unroll
     for (int p = tid; p < C::WST / 16; p += C::NTH) {
-      const int T = T0 + p / PT;
+      const int T = tile_of(p / PT);
       const bool ok = T < a.tiles;
-      cpz(st + p * 16, a.w + (size_t(ok ? T : 0) * KB + kb) * TB + (p % PT) * 16, ok);
+      cpz(st + p * 16, wsrc(p / PT) + (size_t(ok ? T : 0) * KB + kb) * TB + (p % PT) * 16, ok);
     }
 #pragma unroll
     for (int p = tid; p < C::BM * 4; p += C::NTH) {
@@ -78,15 +143,19 @@ __global__ void __launch_bounds__(C::NTH, C::MINB) kernel(Args a) {
     }
   };
 
-  // this warp's tiles: row bases of rows g, g+8 and the exception cursors (tiles past the weight: none)
+  // this warp's tiles: row bases of rows g, g+8 and the exception cursors (tiles past the weight: none); GLU: warps
+  // 2, 3 read the up Lin's
   uint32_t bb[MI][2];
   p013::Exc ex[MI];
+  const bool up2 = GLU && wn * MI >= C::TILES / 2;
+  const uint8_t* pbw = up2 ? a.pb2 : a.pb;
+  const uint32_t *xow = up2 ? a.xo2 : a.xo, *xew = up2 ? a.xe2 : a.xe;
 #pragma unroll
   for (int i = 0; i < MI; i++) {
-    const int T = T0 + wn * MI + i;
+    const int T = tile_of(wn * MI + i);
     if (T < a.tiles) {
-      bb[i][0] = a.pb[16 * T + g] * 0x01010101u, bb[i][1] = a.pb[16 * T + g + 8] * 0x01010101u;
-      ex[i].init(a.xo, a.xe, T, 0, lane);
+      bb[i][0] = pbw[16 * T + g] * 0x01010101u, bb[i][1] = pbw[16 * T + g + 8] * 0x01010101u;
+      ex[i].init(xow, xew, T, kb0, lane);
     } else {
       bb[i][0] = bb[i][1] = 0;
       ex[i].e = p013::kEnd, ex[i].nk = p013::kMaxKb, ex[i].w0 = ex[i].end = ex[i].i = 0;
@@ -133,7 +202,7 @@ __global__ void __launch_bounds__(C::NTH, C::MINB) kernel(Args a) {
     for (int i = 0; i < MI; i++)
       if (kb == int(ex[i].nk)) {
         uint32_t w[8] = {A0[i][0], A0[i][2], A1[i][0], A1[i][2], A0[i][1], A0[i][3], A1[i][1], A1[i][3]};
-        ex[i].apply(a.xe, kb, lane, w);
+        ex[i].apply(xew, kb, lane, w);
         A0[i][0] = w[0], A0[i][2] = w[1], A1[i][0] = w[2], A1[i][2] = w[3];
         A0[i][1] = w[4], A0[i][3] = w[5], A1[i][1] = w[6], A1[i][3] = w[7];
       }
@@ -154,16 +223,100 @@ __global__ void __launch_bounds__(C::NTH, C::MINB) kernel(Args a) {
           if (m < a.M && n < a.N) {
             E* p = y + size_t(m) * a.N + n;
             if constexpr (F32) *p = s ? *p + acc[i][j][e] : acc[i][j][e];
-            else *p = __float2bfloat16_rn(acc[i][j][e]);  // S = 1 only
+            else *p = __float2bfloat16_rn(acc[i][j][e]);  // S = 1 only (EP / CL / ADD: never called)
           }
           acc[i][j][e] = 0.f;
         }
   };
 
+  // EP: the tile's outputs through shared memory (P004's epilogue form) — C fragments → [activation row][weight row]
+  // (fp32 for fp32 outputs and for the addend, else the output rounding to bf16 here), then 16-B coalesced stores (ADD:
+  // the addend read 16 B at a time, added in fp32, the one rounding); rows of the n8 tiles in jmask only (P775: this
+  // CTA's share). Call after a barrier past every warp's last stage read.
+  using SE = typename std::conditional<F32 || ADD || GLU, float, bf16>::type;
+  [[maybe_unused]] auto epi = [&](uint32_t jmask) {
+    constexpr bool W = F32 || ADD || GLU;
+    constexpr int P = W ? C::BN + 4 : C::BN + 8, NP = C::template epi_passes<W>(), RP = C::BM / NP;
+    constexpr int V = ADD ? 8 : 16 / int(sizeof(E));  // outputs a thread moves at a time (16 B of them)
+    SE* Ps = reinterpret_cast<SE*>(sm);
+    E* y = static_cast<E*>(a.y);
+    const int n0 = nt * C::BN;
+    const bool vec = a.N % V == 0;
+#pragma unroll
+    for (int pass = 0; pass < NP; pass++) {
+#pragma unroll
+      for (int j = 0; j < NJ; j++) {
+        if (!((jmask >> j) & 1u) || j * 8 / RP != pass) continue;
+#pragma unroll
+        for (int i = 0; i < MI; i++) {
+          const int wr = (wn * MI + i) * 16 + g, ar = j * 8 - pass * RP + 2 * t;
+          if constexpr (W) {
+            Ps[ar * P + wr] = acc[i][j][0], Ps[(ar + 1) * P + wr] = acc[i][j][1];
+            Ps[ar * P + wr + 8] = acc[i][j][2], Ps[(ar + 1) * P + wr + 8] = acc[i][j][3];
+          } else {
+            Ps[ar * P + wr] = __float2bfloat16_rn(acc[i][j][0]), Ps[(ar + 1) * P + wr] = __float2bfloat16_rn(acc[i][j][1]);
+            Ps[ar * P + wr + 8] = __float2bfloat16_rn(acc[i][j][2]);
+            Ps[(ar + 1) * P + wr + 8] = __float2bfloat16_rn(acc[i][j][3]);
+          }
+        }
+      }
+      __syncthreads();
+      if constexpr (GLU) {  // 64 output columns: gate rows 0–63 and up rows 64–127 of the staged tile, 8 a thread
+        constexpr int OC = C::BN / 2;
+        bf16* yg = static_cast<bf16*>(a.y);
+        for (int p = tid; p < RP * (OC / 8); p += C::NTH) {
+          const int r = p / (OC / 8), qv = p % (OC / 8), rr = pass * RP + r, m = m0 + rr, n = nt * OC + qv * 8;
+          if (!((jmask >> (rr >> 3)) & 1u) || m >= a.M || n >= a.N) continue;
+          const float* gp = reinterpret_cast<const float*>(Ps) + r * P + qv * 8;
+          uint4 ov;
+          bf16* ob = reinterpret_cast<bf16*>(&ov);
+#pragma unroll
+          for (int e = 0; e < 8; e++) {  // misc.cu k_silu_mul on the bf16-rounded rows
+            const float x = __bfloat162float(__float2bfloat16_rn(gp[e]));
+            const float sl = __bfloat162float(__float2bfloat16_rn(__fdiv_rn(x, __fadd_rn(1.f, expf(-x)))));
+            ob[e] = __float2bfloat16_rn(__fmul_rn(sl, __bfloat162float(__float2bfloat16_rn(gp[OC + e]))));
+          }
+          bf16* dst = yg + size_t(m) * a.N + n;
+          if (a.N % 8 == 0) *reinterpret_cast<uint4*>(dst) = ov;
+          else
+            for (int e = 0; e < 8 && n + e < a.N; e++) dst[e] = ob[e];
+        }
+      } else {
+      for (int p = tid; p < RP * (C::BN / V); p += C::NTH) {
+        const int r = p / (C::BN / V), qv = p % (C::BN / V), rr = pass * RP + r, m = m0 + rr, n = n0 + qv * V;
+        if (!((jmask >> (rr >> 3)) & 1u) || m >= a.M || n >= a.N) continue;
+        const SE* src = Ps + r * P + qv * V;
+        E* dst = y + size_t(m) * a.N + n;
+        if constexpr (ADD) {
+          const bf16* ad = a.add + size_t(m) * size_t(a.add_ld < 0 ? a.N : a.add_ld) + n;
+          if (vec) {
+            const float4 f0 = *reinterpret_cast<const float4*>(src), f1 = *reinterpret_cast<const float4*>(src + 4);
+            const uint4 av = *reinterpret_cast<const uint4*>(ad);
+            const bf16* ab = reinterpret_cast<const bf16*>(&av);
+            const float f[8] = {f0.x, f0.y, f0.z, f0.w, f1.x, f1.y, f1.z, f1.w};
+            uint4 ov;
+            bf16* ob = reinterpret_cast<bf16*>(&ov);
+#pragma unroll
+            for (int e = 0; e < 8; e++) ob[e] = __float2bfloat16_rn(__fadd_rn(__bfloat162float(ab[e]), f[e]));
+            *reinterpret_cast<uint4*>(dst) = ov;
+          } else {
+            for (int e = 0; e < V && n + e < a.N; e++) dst[e] = __float2bfloat16_rn(__fadd_rn(__bfloat162float(ad[e]), src[e]));
+          }
+        } else if (vec) {
+          *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(src);
+        } else {
+          for (int e = 0; e < V && n + e < a.N; e++) dst[e] = src[e];
+        }
+      }
+      }
+      if (pass + 1 < NP) __syncthreads();
+    }
+  };
+
   // prologue: all ST stages in flight, then the fragments of block 0
 #pragma unroll
   for (int s = 0; s < ST; s++) {
-    if (s < KB) load(s, s);
+    if (kb0 + s < kb1) load(kb0 + s, s);
     cp_commit();
   }
   cp_wait<ST - 1>();
@@ -171,16 +324,16 @@ __global__ void __launch_bounds__(C::NTH, C::MINB) kernel(Args a) {
   lds_raw(sm);
   deq0();
   deq1();
-  fix(0);
+  fix(kb0);
 #pragma unroll
   for (int j = 0; j < NJ; j++) B[j] = *reinterpret_cast<const uint4*>(sm + boff + j * 512);
 
   int buf = 0;  // stage buffer of block kb
-  for (int kb = 0; kb < KB; kb++) {
+  for (int kb = kb0; kb < kb1; kb++) {
     // block kb's fragments are in registers: once every warp is here its buffer is free for block kb + ST
     cp_wait<ST - 2>();  // block kb + 1 has landed
     __syncthreads();
-    if (kb + ST < KB) load(kb + ST, buf);
+    if (kb + ST < kb1) load(kb + ST, buf);
     cp_commit();
     buf = buf + 1 == ST ? 0 : buf + 1;
     const uint8_t* nx = sm + buf * C::STAGE;  // block kb + 1 (after the last block: stale data, never used)
@@ -197,13 +350,64 @@ __global__ void __launch_bounds__(C::NTH, C::MINB) kernel(Args a) {
       B[j] = *reinterpret_cast<const uint4*>(nx + boff + j * 512);
     }
     deq1();
-    if (kb + 1 < KB) {
+    if (kb + 1 < kb1) {
       fix(kb + 1);
-      if ((kb + 1) % a.kb_split == 0) store(kb / a.kb_split);  // split boundary (S > 1)
+      if (!CL && (kb + 1) % a.kb_split == 0) store(kb / a.kb_split);  // split boundary (S > 1)
     }
   }
   cp_wait<0>();
-  store(KB / a.kb_split - 1);
+  if constexpr (!CL && !EP) {
+    store(KB / a.kb_split - 1);
+  } else if constexpr (!CL) {  // P776 (split 1)
+    __syncthreads();  // every warp's last stage reads are done: the stage buffers stage the outputs
+    epi(~0u);
+  } else {  // P775: the chains meet in shared memory; CTA r rounds the n8 row tiles j ≡ r (mod S), v = P0 + … + P(S−1)
+    // CTA q hands over its row tiles j ≢ q (mod S): tile j at position (j / S) · (S − 1) + c − (c > q), c = j mod S, its
+    // MI × 4 chains a thread at slots (pos · MI + i) · 4 + e (thread-owned: slot · NTH + tid); its own stay in registers
+    cg::cluster_group cl = cg::this_cluster();
+    __syncthreads();  // every warp's last stage reads are done: the stage buffers become the partial slots
+    float* Pp = reinterpret_cast<float*>(sm);
+    {
+      int c = 0, qd = 0;  // j = qd · S + c, counted along
+#pragma unroll
+      for (int j = 0; j < NJ; j++) {
+        if (c != sp) {
+          const int pos = qd * (S - 1) + c - (c > sp);
+#pragma unroll
+          for (int i = 0; i < MI; i++)
+#pragma unroll
+            for (int e = 0; e < 4; e++) Pp[((pos * MI + i) * 4 + e) * C::NTH + tid] = acc[i][j][e];
+        }
+        if (++c == S) c = 0, qd++;
+      }
+    }
+    cl.sync();
+    uint32_t mine = 0;
+    {
+      int c = 0, qd = 0;
+#pragma unroll
+      for (int j = 0; j < NJ; j++) {
+        if (c == sp) {
+          mine |= 1u << j;
+#pragma unroll
+          for (int i = 0; i < MI; i++)
+#pragma unroll
+            for (int e = 0; e < 4; e++) {
+              float v = 0.f;
+              for (int r = 0; r < S; r++) {  // the decode cluster's order: v = P0, v += P1, …
+                const float pr = r == sp ? acc[i][j][e]
+                                         : cl.map_shared_rank(Pp, r)[(((qd * (S - 1) + sp - (sp > r)) * MI + i) * 4 + e) * C::NTH + tid];
+                v = r ? v + pr : pr;
+              }
+              acc[i][j][e] = v;
+            }
+        }
+        if (++c == S) c = 0, qd++;
+      }
+    }
+    cl.sync();  // every rank has read the slots: the buffers stage this CTA's outputs
+    epi(mine);
+  }
 }
 
 int g_force = -1;  // tests: -1 = pick(), 0 = Row, 1 = Small
@@ -213,11 +417,19 @@ void init() {
   CUDA_CHECK(cudaFuncSetAttribute(kernel<Row, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, Row::SMEM));
   CUDA_CHECK(cudaFuncSetAttribute(kernel<Small, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, Small::SMEM));
   CUDA_CHECK(cudaFuncSetAttribute(kernel<Small, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, Small::SMEM));
+  // P775 / P776
+  auto set = [](auto k, int b) { CUDA_CHECK(cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, b)); };
+  set(kernel<Small, false, false, true>, Small::SMEM), set(kernel<Row, false, false, true>, Row::SMEM);
+  set(kernel<Small, false, true, false>, Small::SMEM_CL), set(kernel<Small, true, true, false>, Small::SMEM_CL);
+  set(kernel<Small, false, true, true>, Small::SMEM_CL), set(kernel<Row, false, true, false>, Row::SMEM_CL);
+  set(kernel<Small, false, false, false, true>, Small::SMEM);  // P778
+  set(kernel<Small, false, true, false, true>, Small::SMEM_CL), set(kernel<Row, false, true, false, true>, Row::SMEM_CL);
 }
 
-// a 12-bit copy, and fp32 outputs when the K splits meet in y
+// a 12-bit copy, and fp32 outputs when the K splits meet in y — or (P775) bf16 outputs of a K split through a cluster
+inline bool split_cl(const Lin& L) { return L.split > 1 && L.split <= kMaxSplit && patch::on(patch::lin12_split_pf); }
 template <bool F32>
-inline bool takes(const Lin& L) { return L.pk && (F32 || L.split == 1); }
+inline bool takes(const Lin& L) { return L.pk && (F32 || L.split == 1 || split_cl(L)); }
 
 // CTAs of the Small tile (the M ≤ 128 test of forward(): fewer than one per SM → 64-row decode passes instead)
 inline int ctas(const Lin& L, int M) { return cdiv(M, Small::BM) * cdiv(L.npad, Small::BN); }
@@ -231,18 +443,87 @@ inline int pick(const Lin& L, int M) {
   return t >= 0 ? t : 1;
 }
 
-template <class C, bool F32>
-void launch(const Lin& L, const bf16* x, void* y, int M, cudaStream_t s) {
+template <class C, bool F32, bool ADD = false>
+void launch(const Lin& L, const bf16* x, void* y, int M, cudaStream_t s, const bf16* add = nullptr, long add_ld = -1) {
   Args a{L.pk, L.pk_base, L.pk_xo, L.pk_x, x, y, M, L.n, L.k, L.k / 32, L.k / 32 / L.split, L.npad / 16,
-         cdiv(M, C::BM), cdiv(L.npad, C::BN)};
-  kernel<C, F32><<<a.MT * a.NT, C::NTH, C::SMEM, s>>>(a);
+         cdiv(M, C::BM), cdiv(L.npad, C::BN), add};
+  a.add_ld = add_ld;
+  kernel<C, F32, false, ADD><<<a.MT * a.NT, C::NTH, C::SMEM, s>>>(a);
   CUDA_CHECK(cudaGetLastError());
+}
+
+// P775: S = L.split CTAs a cluster along x (add: P776, bf16 outputs)
+template <class C, bool F32, bool ADD = false>
+void launch_cl(const Lin& L, const bf16* x, void* y, int M, cudaStream_t s, const bf16* add = nullptr,
+               long add_ld = -1) {
+  Args a{L.pk, L.pk_base, L.pk_xo, L.pk_x, x, y, M, L.n, L.k, L.k / 32, L.k / 32 / L.split, L.npad / 16,
+         cdiv(M, C::BM), cdiv(L.npad, C::BN), add};
+  a.add_ld = add_ld;
+  cudaLaunchConfig_t cfg = {};
+  cfg.gridDim = dim3(a.MT * a.NT * L.split);
+  cfg.blockDim = dim3(C::NTH);
+  cfg.dynamicSmemBytes = C::smem_cl(L.split);
+  cfg.stream = s;
+  cudaLaunchAttribute at[1];
+  at[0].id = cudaLaunchAttributeClusterDimension;
+  at[0].val.clusterDim.x = L.split, at[0].val.clusterDim.y = 1, at[0].val.clusterDim.z = 1;
+  cfg.attrs = at;
+  cfg.numAttrs = 1;
+  CUDA_CHECK(cudaLaunchKernelEx(&cfg, kernel<C, F32, true, ADD>, a));
+}
+
+// P778: gate / up (12-bit, same n, k, split ≤ kMaxSplit) → out = silu_mul(x · gateᵀ, x · upᵀ) [M, n] in one launch: the
+// Small tile (split 1) or the cluster (split > 1; Row at split 2 as P775's rule, else Small)
+inline bool glu_takes(const Lin& G, const Lin& U) {
+  return G.pk && U.pk && G.n == U.n && G.k == U.k && G.split == U.split && G.npad == U.npad && G.npad % 64 == 0 &&
+         (G.split == 1 || (G.split <= kMaxSplit && patch::on(patch::lin12_split_pf)));
+}
+template <class C, bool CLU>
+void launch_glu(const Lin& G, const Lin& U, const bf16* x, bf16* y, int M, cudaStream_t s) {
+  Args a{G.pk, G.pk_base, G.pk_xo, G.pk_x, x, y, M, G.n, G.k, G.k / 32, G.k / 32 / G.split, G.npad / 16,
+         cdiv(M, C::BM), G.npad / 64, nullptr, U.pk, U.pk_base, U.pk_xo, U.pk_x};
+  const int S = CLU ? G.split : 1;
+  cudaLaunchConfig_t cfg = {};
+  cfg.gridDim = dim3(a.MT * a.NT * S);
+  cfg.blockDim = dim3(C::NTH);
+  cfg.dynamicSmemBytes = CLU ? C::smem_cl(S) : C::SMEM;
+  cfg.stream = s;
+  cudaLaunchAttribute at[1];
+  at[0].id = cudaLaunchAttributeClusterDimension;
+  at[0].val.clusterDim.x = S, at[0].val.clusterDim.y = 1, at[0].val.clusterDim.z = 1;
+  cfg.attrs = at;
+  cfg.numAttrs = CLU ? 1 : 0;
+  CUDA_CHECK(cudaLaunchKernelEx(&cfg, kernel<C, false, CLU, false, true>, a));
+}
+void forward_glu(const Lin& G, const Lin& U, const bf16* x, bf16* y, int M, cudaStream_t s) {
+  if (G.split == 1) return launch_glu<Small, false>(G, U, x, y, M, s);
+  const int tp = g_force >= 0 ? g_force : tune::pick(tune::kLinPf, kPack12, G.n, G.k, 0, M, patch::on(patch::tune));
+  if (G.split == 2 && tp <= 0) return launch_glu<Row, true>(G, U, x, y, M, s);
+  launch_glu<Small, true>(G, U, x, y, M, s);
 }
 
 template <bool F32>
 void forward(const Lin& L, const bf16* x, void* y, int M, cudaStream_t s) {
+  if (L.split > 1 && split_cl(L)) {  // P775 (fp32 outputs too: y not read back)
+    // the tile: a P900 row, else Row at split 2 (bf16 outputs; the cluster caps residency at 2 CTAs an SM: 48 clusters of
+    // 2 on GB10 — 768 × 3072 at 8192 rows Row 0.743 ms, Small 0.817), else Small
+    const int tp = g_force >= 0 ? g_force : tune::pick(tune::kLinPf, kPack12, L.n, L.k, 0, M, patch::on(patch::tune));
+    if constexpr (!F32)
+      if (L.split == 2 && tp <= 0)
+        return launch_cl<Row, false>(L, x, y, M, s);
+    return launch_cl<Small, F32>(L, x, y, M, s);
+  }
   if (pick(L, M) == 0) launch<Row, F32>(L, x, y, M, s);
   else launch<Small, F32>(L, x, y, M, s);
+}
+
+// P776: y = bf16(fp32(add) + x · Wᵀ) — split 1 the Small tile, a K split P775's cluster (add_takes)
+inline bool add_takes(const Lin& L) { return L.pk && (L.split == 1 || split_cl(L)); }
+// add_ld: the addend's row stride (−1 = N; 0 = a bias row, lin_forward_bias)
+void forward_add(const Lin& L, const bf16* x, const bf16* add, bf16* y, int M, cudaStream_t s, long add_ld = -1) {
+  if (L.split > 1) return launch_cl<Small, false, true>(L, x, y, M, s, add, add_ld);
+  if (g_force == 0) return launch<Row, false, true>(L, x, y, M, s, add, add_ld);  // (tests: the Row tile, staged store)
+  launch<Small, false, true>(L, x, y, M, s, add, add_ld);  // the Small tile (the rule)
 }
 
 }  // namespace p098
