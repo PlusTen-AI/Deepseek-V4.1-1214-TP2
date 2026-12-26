@@ -164,6 +164,24 @@ long fill_ckpt(int kind, const std::vector<int>& ids, const std::vector<int>& po
   return E->ckpt_inside_done();
 }
 
+// *opt* server.checkpoint_inside + checkpoint_last (docs/iface.md): a prompt's LAST step of one sequence (step(kind, …,
+// false, {}): the last row's logits kept for spec_begin) that also saves its state at `at` rounded down to CKPT_ALIGN 2,
+// inside its rows, into checkpoint buffer id — the same Engine::ckpt_inside as fill_ckpt (a LAST step is prefill-kind:
+// the same rows, rings and bytes) → the position saved, or −1 (buffer id empty — also when the step throws)
+long last_ckpt(int kind, const std::vector<int>& ids, const std::vector<int>& pos, const std::vector<int>& slot,
+               const std::vector<int>& ss, long at, int id) {
+  ifb::check_kind(kind, ifb::kStepKinds, "last_ckpt");
+  E->ckpt_inside(slot.size() == 1 && kind == kLast ? slot[0] : -1, at, id);
+  try {
+    E->step(kind, ids, pos, slot, ss, false);
+  } catch (...) {
+    E->ckpt_inside(-1, 0, -1);  // (a throw before the step took it: no request left for a later one)
+    E->ckpt_drop(id);
+    throw;
+  }
+  return E->ckpt_inside_done();
+}
+
 torch::Tensor step(int kind, const std::vector<int>& ids, const std::vector<int>& pos, const std::vector<int>& slot,
                    const std::vector<int>& ss, bool all_logits, const std::vector<int>& rows) {
   ifb::check_kind(kind, ifb::kStepKinds, "step");
@@ -412,6 +430,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("step", &step, py::arg("kind"), py::arg("ids"), py::arg("pos"), py::arg("slot"), py::arg("seq_start"),
         py::arg("all_logits"), py::arg("rows") = std::vector<int>{});
   m.def("fill_ckpt", &fill_ckpt, nogil());  // *opt* server.checkpoint_inside
+  m.def("last_ckpt", &last_ckpt, nogil());  // *opt* server.checkpoint_inside + checkpoint_last
   m.def("run", &run);
   m.def("verify", [](const std::vector<int>& ids, const std::vector<int>& pos, const std::vector<int>& slot,
                      const std::vector<int>& ss) {

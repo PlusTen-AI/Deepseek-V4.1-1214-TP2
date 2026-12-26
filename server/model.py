@@ -64,13 +64,18 @@ PROF_GROUPS = [("collectives", ("attn.o coll", "moe coll", "moe.comb coll", "eng
                ("attention", ("attn.", "rope")), ("MoE", ("moe", "shared", "ffn.y")), ("head", ("head", "embed")),
                ("drafter", ("draft.",))]
 
-# P805 verify_joint (decode.verify = "cost", the default): ms of a DSpark round by sequences B and verify rows R. FIRST
-# Measured (F3 12-17, A–B, the merged defaults at 7488a3a, step_prof --seqs 1,4 --ctx 8192 as G2's --seqs 1,2,3,4: the
-# verify step's wall by rows, the round's draft + accept + commit; G2 was 27.98 / 46.17 · 43.66 / 107.51, rest 4.93 /
-# 8.80). Only how many drafts a round verifies depends on them — the tokens are plain decoding's either way (P811).
-ROUND_VERIFY_MS = {1: ((1, 24.48), (6, 43.19)),
-                   4: ((4, 39.98), (24, 95.89))}
-ROUND_REST_MS = ((1, 4.46), (4, 6.80))
+# P805 verify_joint (decode.verify = "cost", the default): ms of a DSpark round by sequences B and verify rows R.
+# Measured 12-26 (C–D TP2, 1.0.18 defaults, step_prof --seqs 1,4 --ctx 8192 --distinct, thinking + prose, served
+# sampling): the verify step's wall at every rows-a-sequence width 1 … 6 ([width]); the rest = the round's median wall
+# with 6 rows a sequence − that width (draft + accept + commit + what the round's verify adds to the bare width). The
+# 12-17 F3 table (two points a B: 24.48 / 43.19 · 39.98 / 95.89, rest 4.46 / 6.80) drew B 4 as a line; the widths are
+# not one (R 8: 56.93 vs 51.2 on the line). Replayed on 7,200 logged 12-17 rounds against these costs: the rule with
+# this table +0.1 … +1.9 % tokens / ms over the old one (B 4 code +0.9 / +1.9), within 1 % of the Dinkelbach optimum
+# (results 2026-12-26-dsv41-dfl). Only how many drafts a round verifies depends on them — the tokens are plain
+# decoding's either way (P811).
+ROUND_VERIFY_MS = {1: ((1, 24.67), (2, 27.56), (3, 31.77), (4, 35.13), (5, 37.58), (6, 40.31)),
+                   4: ((4, 42.02), (8, 56.93), (12, 69.16), (16, 77.93), (20, 84.89), (24, 95.01))}
+ROUND_REST_MS = ((1, 7.10), (4, 9.45))
 
 
 def round_cost(slots, rmax, verify=None, rest=None):

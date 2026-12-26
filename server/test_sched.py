@@ -122,7 +122,8 @@ Scenes:
            decode_chunk): a cold prompt whose last piece holds the planned point read as one fill_ckpt + its 2 last rows,
            a short even-length prompt as one LAST step + ckpt_save_at at len − 2, a prompt beside a decoding reply whose
            piece before the planned point ends R before it (marked) and whose next piece is one fill_ckpt — the same
-           tokens, drafts and checkpoints as all off
+           tokens, drafts and checkpoints as all off; with the engine's last_ckpt each fill_ckpt + 2-row step is one
+           last_ckpt + ckpt_save_at at len − 2
   engines  the served concurrency settings in the engines' serve.model.toml (the plus tree: GLM-5.3-Flash, ERNIE-5.5-Flash,
            Qwen3.8-Flash-Next, Ergo; an exported engine: its own if it is one of them): decode_chunk 4096 / decode_rounds
            1, prefill_shortest on, the idle floor 40 ms where prompts pack
@@ -2309,10 +2310,12 @@ def _pieces(eng, sl):
     for name, a in eng.log:
         if name == "fill_more":
             mark = a[0]
-        elif name in ("fill_ckpt", "fill", "step", "run") and a[0] in (iface.PROMPT, iface.LAST) and a[3] == [sl]:
-            if name == "fill" and out and out[-1][0] == "fill_ckpt" and out[-1][1] == a[2][0]:
-                continue  # (the fill inside the stand-in's fill_ckpt)
-            out.append((name, a[2][0], len(a[1]), a[6] if name == "fill_ckpt" else 0, bool(mark)))
+        elif (name in ("fill_ckpt", "last_ckpt", "fill", "step", "run") and a[0] in (iface.PROMPT, iface.LAST) and
+              a[3] == [sl]):
+            if (name, out and out[-1][0]) in (("fill", "fill_ckpt"), ("step", "last_ckpt")) and out[-1][1] == a[2][0]:
+                continue  # (the fill / step inside the stand-in's fill_ckpt / last_ckpt)
+            out.append((name, a[2][0], len(a[1]), a[6] if name == "fill_ckpt" else a[5] if name == "last_ckpt" else 0,
+                        bool(mark)))
             mark = 0
     return out
 
@@ -2326,16 +2329,18 @@ def scene_dsv():
     and ckpt_save_at at len − 2 (no 2-row step); its resend restores len − 2; (3) a 15,462-token prompt read beside a
     decoding reply: the decode_chunk piece before the planned point (14,438) ends R before it (11,896, CKPT_ALIGN down),
     marked, and the next piece is one fill_ckpt to the prompt-end point (the R-row piece and the 1,022-row one of
-    before in one); tokens, drafts and checkpoint points the same as all off"""
+    before in one); with the engine's last_ckpt (lc) each of those fill_ckpt + 2-row LAST pairs is one LAST step that
+    saves the planned point inside it and ckpt_save_at at len − 2 after it; tokens, drafts and checkpoint points the
+    same as all off"""
     CH, Rm = 8192, 2541
     A = chat(8192, 211, msgs=1)
     A2 = A[:-300] + chat(400, 212, 1)
     S = chat(300, 213, msgs=1)
     D, B = chat(120, 214, msgs=1), chat(15462, 215, msgs=1)
     got = {}
-    for on in (False, True):
+    for on, lc in ((False, False), (True, False), (True, True)):
         R = Run(slots=2, ctx=32768, chunk=CH, every=CH, decode_chunk=4096, checkpoints=32, pool_gib=8.0, align=2,
-                block=4, inside=on, eng=FakeEngine("rank0", more=Rm if on else 0, mtp=True))
+                block=4, inside=on, eng=FakeEngine("rank0", more=Rm if on else 0, mtp=True, last_ck=lc))
         R.s.ck_last = on
         dr = _drafts_by_slot(R.eng)
         a = R.ask(A, 20).wait()
@@ -2358,8 +2363,8 @@ def scene_dsv():
         sl = c.r.slot.i
         pb = [x for x in _pieces(types.SimpleNamespace(log=R.eng.log[n1:]), sl)]
         held = sorted(p for k in R.s.slots for p, _ in k.ck.values())
-        got[on] = ([x.out for x in (a, a2, b, b2, d, c)], dr, held, [x.r.cached for x in (a2, b2)])
-        _out("dsv", f"on {on}: A {pa} · S {ps} ckpt_save_at {[x[2] for x in sv]} · B beside a reply {pb}")
+        got[on, lc] = ([x.out for x in (a, a2, b, b2, d, c)], dr, held, [x.r.cached for x in (a2, b2)])
+        _out("dsv", f"on {on} lc {lc}: A {pa} · S {ps} ckpt_save_at {[x[2] for x in sv]} · B beside a reply {pb}")
         check(still, f"on {on}: reply D ended before B's read did")
         check(a2.r.reuse == "via checkpoint" and a2.r.cached == 7168, f"on {on}: A2 {a2.r.reuse} {a2.r.cached} (7,168)")
         check(b2.r.reuse == "via checkpoint" and b2.r.cached == 298, f"on {on}: S resent {b2.r.reuse} {b2.r.cached} (298)")
@@ -2367,18 +2372,23 @@ def scene_dsv():
             check([(x[0], x[1], x[2]) for x in pa] == [("fill", 0, 7168), ("fill", 7168, 1022), ("step", 8190, 2)],
                   f"off: A read as {pa}")
             continue
-        check([(x[0], x[1], x[2], x[3]) for x in pa] == [("fill_ckpt", 0, 8190, 7168), ("step", 8190, 2, 0)],
-              f"on: A read as {pa} (want fill_ckpt [0, 8,190) at 7,168, then its 2 last rows)")
+        wa = [("last_ckpt", 0, 8192, 7168)] if lc else [("fill_ckpt", 0, 8190, 7168), ("step", 8190, 2, 0)]
+        check([(x[0], x[1], x[2], x[3]) for x in pa] == wa, f"on lc {lc}: A read as {pa} (want {wa})")
+        sa = [x[2] for n, x in R.eng.log if n == "ckpt_save_at" and x[0] == a.r.slot.i][:1]
+        check(not lc or sa == [8190], f"lc: A's ckpt_save_at {sa} (want [8190])")
         check([(x[0], x[1], x[2]) for x in ps] == [("step", 0, 300)] and [x[2] for x in sv] == [298],
-              f"on: S read as {ps}, ckpt_save_at {sv}")
-        want = [("fill", 0, 4096, 0, True), ("fill", 4096, 4096, 0, False), ("fill", 8192, 3704, 0, True),
-                ("fill_ckpt", 11896, 3564, 14438, False), ("step", 15460, 2, 0, False)]
-        check(pb == want, f"on: B beside a reply read as {pb} (want {want})")
-    x, y = got[False], got[True]
-    for i in range(6):
-        check(x[0][i] == y[0][i], f"request {i}: tokens differ at {diff(x[0][i], y[0][i])}")
-    check(x[1] == y[1], "drafts differ")
-    check(x[2] == y[2] and x[3] == y[3], f"checkpoints {y[2]} / reuse {y[3]} (off: {x[2]} / {x[3]})")
+              f"on lc {lc}: S read as {ps}, ckpt_save_at {sv}")
+        want = [("fill", 0, 4096, 0, True), ("fill", 4096, 4096, 0, False), ("fill", 8192, 3704, 0, True)]
+        want += ([("last_ckpt", 11896, 3566, 14438, False)] if lc else
+                 [("fill_ckpt", 11896, 3564, 14438, False), ("step", 15460, 2, 0, False)])
+        check(pb == want, f"on lc {lc}: B beside a reply read as {pb} (want {want})")
+    x = got[False, False]
+    for k in ((True, False), (True, True)):
+        y = got[k]
+        for i in range(6):
+            check(x[0][i] == y[0][i], f"{k} request {i}: tokens differ at {diff(x[0][i], y[0][i])}")
+        check(x[1] == y[1], f"{k}: drafts differ")
+        check(x[2] == y[2] and x[3] == y[3], f"{k}: checkpoints {y[2]} / reuse {y[3]} (off: {x[2]} / {x[3]})")
 
 
 def scene_idlefloor():

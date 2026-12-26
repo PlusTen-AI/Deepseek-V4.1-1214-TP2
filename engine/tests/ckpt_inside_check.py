@@ -15,8 +15,14 @@ Checked bitwise: the point fill_ckpt answers (7,168); the slot's state after the
 drafter's 3, the 3 open-group record pages) = split's; the checkpoint at 7,168 restored = split's checkpoint restored
 (every byte ckpt_save copies); the LAST step [8190, 8192)'s logits and the greedy first token + first drafts
 (spec_begin) = split's; restored at 7,168 and read on: the same logits and drafts. ckpt_save_at: a LAST step [7168,
-8192) then the state at 8,190 — restored there, the last 2 rows' logits and drafts = split's. Prints each fill's ms
-(synchronized) for the record. Exit 0 = every check passed."""
+8192) then the state at 8,190 — restored there, the last 2 rows' logits and drafts = split's. last_ckpt (slot 2, shared
+at 256 again): one LAST step [256, 8192) that saves 7,168 inside it, then ckpt_save_at 8,190 — what the server runs for
+a last piece holding the planned point (instead of fill_ckpt up to 8,190 and the 2-row LAST step): the point answered,
+the step's logits (bitwise), the slot's state after it = fill [256, 7168) + LAST [7168, 8192)'s (split's 2-row LAST
+leaves rows outside every later window that differ: printed, not compared), first token and drafts; the
+checkpoint at 8,190 restored = save_at's after a LAST [7168, 8192) (every byte), read on: logits and drafts; the one at 7,168 restored = split's
+(every byte), read on: logits and drafts. Prints each fill's ms (synchronized) for the record. Exit 0 = every check
+passed."""
 import argparse
 import hashlib
 import os
@@ -72,7 +78,7 @@ say(f"[ck] pool {n} chunks · fill_more_rows {RM} · patches pf_replay {E.patch_
     f"{E.patch_on('pf_open')} pf_lanes {E.patch_on('pf_lanes')} pf_tail_ab {E.patch_on('pf_tail_ab')}")
 if RM <= 0 or D - O < RM:
     raise SystemExit(f"fill_more_rows {RM}: the open path needs 0 < R ≤ {D - O}")
-BX, BA0, BA1, BB0, BC0, BD0, BE0, BS = range(8)
+BX, BA0, BA1, BB0, BC0, BD0, BE0, BS, BL0, BL1 = range(10)
 ms = {}
 
 
@@ -93,9 +99,13 @@ def fill_ckpt(sl, p0, p1, at, k):
     return E.fill_ckpt(iface.PROMPT, P[p0:p1], list(range(p0, p1)), [sl], [0, p1 - p0], [P[p1]], at, k)
 
 
-def last(sl, p0, p1):
-    lg = E.step(iface.LAST, P[p0:p1], list(range(p0, p1)), [sl], [0, p1 - p0], False, [])[0].float().cpu()
+def lg_hash(t):
+    lg = t[0].float().cpu()
     return hashlib.sha256(lg.contiguous().view(torch.uint8).numpy().tobytes()).hexdigest()[:16]
+
+
+def last(sl, p0, p1):
+    return lg_hash(E.step(iface.LAST, P[p0:p1], list(range(p0, p1)), [sl], [0, p1 - p0], False, []))
 
 
 def first(sl):
@@ -119,6 +129,7 @@ timed("split fill 2", lambda: fill(0, D, C1))
 hA = E.slot_hash(0)
 check(E.ckpt_save(0, BA1), f"split: ckpt_save at {C1}")
 lgA = last(0, C1, L)
+hL = E.slot_hash(0)  # (the state after the LAST step, before the first drafts write past the prompt)
 fA = first(0)
 say(f"[ck] split: state {hA} · LAST logits {lgA} · first token / drafts {fA}")
 
@@ -126,7 +137,7 @@ say(f"[ck] split: state {hA} · LAST logits {lgA} · first token / drafts {fA}")
 q = timed("inside fill_ckpt", lambda: fill_ckpt(1, X, C1, D, BB0))
 check(q == D, f"inside: fill_ckpt answers {q} (want {D})")
 check(E.slot_hash(1) == hA, "inside: the slot's state after the read = split's")
-check(last(1, C1, L) == lgA, "inside: LAST logits = split's")
+check(timed("inside LAST 2 rows", lambda: last(1, C1, L)) == lgA, "inside: LAST logits = split's")
 check(first(1) == fA, "inside: first token and drafts = split's")
 
 # open (slot 2): a marked fill, then fill_ckpt from its end
@@ -175,6 +186,38 @@ check(q == D, f"no replay inside: fill_ckpt answers {q}")
 check(E.slot_hash(3) == hD, "no replay inside: the slot's state after the read = split's")
 q = E.ckpt_restore(3, BE0)
 check(q == D and E.slot_hash(3) == hD0, "no replay inside: its checkpoint restored = split's (every byte)")
+
+# last_ckpt (slot 2, shared at X again): one LAST step [X, L) saving D inside it, then ckpt_save_at C1
+E.reset(2)
+q = E.ckpt_share(2, BX)
+check(q == X, f"last_ckpt: slot 2 shares the checkpoint at {X} again ({q})")
+q = timed("last_ckpt", lambda: E.last_ckpt(iface.LAST, P[X:L], list(range(X, L)), [2], [0, L - X], D, BL0))
+check(q == D, f"last_ckpt: answers {q} (want {D})")
+check(lg_hash(E.spec_logits()) == lgA, "last_ckpt: the step's logits = split's LAST logits (bitwise)")
+hM = E.slot_hash(2)  # (vs a LAST step [7168, 8192) from the split checkpoint below: the shipped checkpoint_last form —
+# split's 2-row LAST leaves its rings' rows of positions past every later window as other steps wrote them, e.g. layer
+# 39's 8,062 / 8,063, which a step whose layer 39 starts at 8,064 does not write: not compared with split's)
+say(f"[ck] last_ckpt: state {hM} · split after its 2-row LAST {hL} (rows outside every later window may differ)")
+E.reset(3)
+q = E.ckpt_share(3, BX)
+fill(3, X, D)
+check(q == X and last(3, D, L) == lgA and E.slot_hash(3) == hM,
+      "last_ckpt: the slot's state after the step = fill [256, 7168) + LAST [7168, 8192)'s (the split form it stands for)")
+check(E.ckpt_save_at(2, BL1, C1), f"last_ckpt: ckpt_save_at {C1} after it")
+check(first(2) == fA, "last_ckpt: first token and drafts = split's")
+# (the reference: save_at's form again on slot 0 — restored at 7,168, LAST [7168, 8192), ckpt_save_at 8,190, restored)
+q = E.ckpt_restore(0, BA0)
+check(q == D and last(0, D, L) == lgA and E.ckpt_save_at(0, BS, C1), f"save_at again: restored at {q}, LAST, saved")
+q = E.ckpt_restore(0, BS)
+hS = E.slot_hash(0)
+q2 = E.ckpt_restore(2, BL1)
+check(q == C1 and q2 == C1 and E.slot_hash(2) == hS,
+      f"last_ckpt: its checkpoint at {q2} restored = save_at's checkpoint at {q} (every byte)")
+check(last(2, C1, L) == lgA and first(2) == fA, "last_ckpt: restored at 8,190 — LAST logits, drafts = split's")
+q = E.ckpt_restore(2, BL0)
+check(q == D and E.slot_hash(2) == h0, f"last_ckpt: its checkpoint at {q} restored = split's checkpoint (every byte)")
+fill(2, D, C1)
+check(last(2, C1, L) == lgA and first(2) == fA, "last_ckpt: restored at 7,168 and read on — LAST logits, drafts = split's")
 
 say("[ck] ms (synchronized): " + " · ".join(f"{k} {v:.0f}" for k, v in ms.items()))
 E.close()

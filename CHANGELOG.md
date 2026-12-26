@@ -2,6 +2,12 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.0.20 — 2026-12-26
+- prompts: a prompt's last piece holding the planned checkpoint (1,024 tokens before its end) is read as one LAST step that saves that checkpoint inside it and the prompt-end one after it (the engine call `last_ckpt`, `fill_ckpt`'s save in the last step) instead of a `fill_ckpt` step and a 2-row last step — one prompt step less for every cold prompt longer than ~1K; the checkpoints, the slot's state, the logits and drafts are the same bytes as before (`engine/tests/ckpt_inside_check.py`)
+- common: the scheduler uses an engine's optional `last_ckpt` with `checkpoint_inside` + `checkpoint_last` and draft rounds; other engines' calls unchanged
+- drafting: the round-cost table (P805) from the 12-26 widths at every width 1 … 6 rows a sequence (B 1, B 4), not two-point lines — only how many draft rows a round verifies changes, tokens unchanged
+- image `dsv41-plus:7cf8afc4` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.0.19 — 2026-12-26
 - common: test_exl3d compares against the EXL3 dense library of the previous common tag (no dependency on a stopped engine); outputs unchanged
 - image `dsv41-plus:7cf8afc4` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)

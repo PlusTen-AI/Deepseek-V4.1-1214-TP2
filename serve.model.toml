@@ -63,8 +63,9 @@ prefill_gather_idle_ms = 40
 # bitwise against them, engine/tests/ckpt_inside_check.py) instead of ending the step there: one step a prompt less (the
 # 8K cold prompt read in 7,168 + 1,022 + 2 rows before). A prompt's last step reads its last rows too and the prompt-end
 # checkpoint (len − 1, or len − 2 at CKPT_ALIGN 2) is saved after it (server.checkpoint_last, the binding's
-# ckpt_save_at: the rings keep 64 rows beyond their window) when no planned point lies in that last piece (one with a
-# planned point inside is read by fill_ckpt and a step of its last rows — the scheduler's choice). Same output
+# ckpt_save_at: the rings keep 64 rows beyond their window); a last piece with the planned point inside is that same
+# one LAST step saving the point inside it too (the binding's last_ckpt: fill_ckpt's save in a LAST step — checked
+# bitwise against fill_ckpt + the 2-row step, engine/tests/ckpt_inside_check.py). Same output
 checkpoint_inside = true
 checkpoint_last = true
 prefill_shortest = 8
