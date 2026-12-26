@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """test_exl3d.py — the EXL3 dense linear library (src/kernels/exl3, exl3_dense.h; built by tests/bind/exl3d_k.cu) on
-synthetic weights (random trellis words, fixed seeds), beside HY4's kernels as they are (the library's source):
-  Mac, in a dev export:  python3 engine/tests/test_exl3d.py --prep    (stages HY4's kernels/exl3 + tools/ref/exl3_ref.py
-                         from the plus tree into scratch/exl3d_hy4: common-1.5.1's core/common.h + fmt_exl3.cuh, its
-                         patches P1300–P1312 at their defaults (all on), includes made relative — nothing of HY4 changed)
+synthetic weights (random trellis words, fixed seeds), beside the same library at the base revision (lib_check's base:
+the newest common-* tag, or --base <rev>) as a second translation unit:
+  Mac, in a dev export:  python3 engine/tests/test_exl3d.py --prep [--base <rev>]   (stages the base's kernels/exl3,
+                         core/common.h and kernels/expert/fmt_exl3.cuh from the plus tree into scratch/exl3d_base, its
+                         switches P1300–P1312 on (the library's defaults; the later ones off), an empty model/consts.h,
+                         includes made relative — nothing of the base changed — + exl3_ref.py (Ergo's tools/ref, --ref))
   node (dev container):  python3 engine/tests/test_exl3d.py [--shapes ergo|<name,…>] [--no-time] [--build]
 Per shape (default: one TP4 rank of Ergo — wqkv, wo, shared up / down at K 6 and 5, dense L0 up / down and head K 6):
-  a. bitwise == HY4's kernels (dec kind = HY4 exl3_dec_step on, prefill kind = off): M 1 / 8 / 32 dec, 4096 prefill
+  a. bitwise == the base library at the same switches (P1300–P1312 on): M 1 / 8 / 32 dec, 4096 prefill
      (fp32 out; bf16 at M 1 / 4096; acc at M 8); pair / epilogue entries at M 8 (K 8) and 32 (K 5)
   b. xh == exl3_ref.rotate_in and W' == exl3_ref.wprime bitwise; y (fp32) vs fp64 of the same math (xh, W' exact) at
      M 8 dec and 256 prefill: |Δ| ≤ 2^-20 · Σ|xh·W'| carried through the output transform (test_gemmlib's rule; rms
@@ -18,10 +20,10 @@ Per shape (default: one TP4 rank of Ergo — wqkv, wo, shared up / down at K 6 a
   e. output row stride: y at [off, off + out) of [M, 2·out] rows (ldy 2·out, off out: a partial in the second half of
      all-reduce rows) == the contiguous call, bitwise, the other columns untouched — every store path: fused (cluster
      and partials + finish), w2, mid / mid_fr / mid_tk, P1304, P1308, tiled (switches off), the pair / epilogue finishes
-  --dk (node, no HY4 staging needed): the off-by-default P1313 (dec kind ≤ 64 rows) and P1314 (prefill kind) against
+  --dk (node, no base staging needed): the off-by-default P1313 (dec kind ≤ 64 rows) and P1314 (prefill kind) against
      the current paths at Ergo's TP4 shapes — bitwise at M 1 / 4 / 8 / 9 / 16 / 32 / 36 and prefill 2048 / 300, then µs
      and Ergo's 64-layer sums (dk_main)
-  --q8 (node, no HY4 staging): the 8-bit prefill kinds (kExl3Prefill8 int8, kExl3PrefillF8 fp8, kExl3PrefillF8U fp8
+  --q8 (node, no base staging): the 8-bit prefill kinds (kExl3Prefill8 int8, kExl3PrefillF8 fp8, kExl3PrefillF8U fp8
      with DeepSeek act_quant's ue8m0 scale a 32-block — the scale word's 4 bytes checked; q8_pf.cuh; --q8-forms) at Ergo's TP4 shapes (--shapes dsv41: one TP2 rank of
      DeepSeek-V4.1-Flash's EXL3 linears), Ergo's switches (P1300–P1314 on) for the A16 side — operand == the rule bitwise, y vs fp64 of the
      8-bit formula, rel rms vs A16, batch invariance and output modes bitwise, µs at M 4096 / 2048 vs the 8-bit FLOP
@@ -38,11 +40,15 @@ import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TREE = os.path.dirname(os.path.dirname(HERE))
-STAGE = os.path.join(TREE, "scratch", "exl3d_hy4")
+STAGE = os.path.join(TREE, "scratch", "exl3d_base")
 
 ap = argparse.ArgumentParser()
-ap.add_argument("--prep", action="store_true", help="Mac: stage HY4's sources (scratch/exl3d_hy4)")
+ap.add_argument("--prep", action="store_true", help="Mac: stage the base library (scratch/exl3d_base)")
 ap.add_argument("--plus", default="", help="--prep: the plus tree (default: the git tree this export is under)")
+ap.add_argument("--base", default="", help="--prep: the plus revision whose common kernels/exl3 is the reference "
+                "(default: the newest common-* tag, as lib_check)")
+ap.add_argument("--ref", default="models/ergo/tools/ref/exl3_ref.py", help="--prep: exl3_ref.py (rotate_in, wprime, "
+                "fwht, HAD_SCALE), a path in the plus tree")
 ap.add_argument("--shapes", default="ergo")
 ap.add_argument("--no-time", action="store_true")
 ap.add_argument("--build", action="store_true", help="compile only")
@@ -62,92 +68,96 @@ ap.add_argument("--dsv-ms", default="1,2,3,4,6,16,17,18,20,24", help="--dsv41: t
 ap.add_argument("--dsv-groups", default="dk2+n,dk2+n+dkt", help="--dsv41: the op-group variants timed (40 layers)")
 a = ap.parse_args()
 
-# ---- Mac: HY4's sources, staged -------------------------------------------------------------------------------------
-HY4_TAG = "common-1.5.1"  # HY4's pinned common (plus.toml)
-SHIM_PATCHES = """// shim (test_exl3d.py): HY4's patches P1300–P1312 at HY4's defaults (all on)
+# ---- Mac: the base library, staged ----------------------------------------------------------------------------------
+SHIM_CONSTS = """// shim (test_exl3d.py --prep): no model constants in the base library's translation unit
 #pragma once
-namespace hy4::patch {
-enum Id : int { exl3_pdl, exl3_nocl, exl3_deep, exl3_fin, exl3_pf, exl3_pair, exl3_epi, exl3_w2, exl3_pf2, exl3_mid,
-                exl3_mid_fr, exl3_mid_pair, exl3_mid_tk };
-inline bool on(Id) { return true; }
-}  // namespace hy4::patch
 """
-WRAP = """// hy4_wrap.cu (test_exl3d.py --prep) — HY4's dense EXL3 kernels as they are, beside the library: exl3d_hy4::*
+WRAP = """// base_wrap.cu (test_exl3d.py --prep) — the EXL3 dense library at the base revision (%(rev)s), its own translation
+// unit in namespace exl3b, beside this tree's: exl3d_base::* (tests/bind/exl3d.cpp reaches them through weak symbols)
 #undef PLUS_NS
-#define PLUS_NS hy4
-#include "kernels/exl3/exl3.cu"
+#define PLUS_NS exl3b
+#include "kernels/exl3/exl3_impl.cuh"
 
-namespace exl3d_hy4 {
-namespace {
-hy4::Exl3Mat mat(const uint16_t* tr, const half* suh, const half* svh, int in, int out, int K) {
-  hy4::Exl3Mat m;
-  m.in = in, m.out = out, m.K = K, m.trellis = tr, m.suh = suh, m.svh = svh;
+namespace exl3b {
+// P1300–P1312 on (the library's defaults; the test's own side: set_model([True] * 13)); the later switches stay the
+// base's defaults (off: a common default never changes an output)
+Exl3Model exl3_model() {
+  Exl3Model m;
+  m.pdl = m.nocl = m.deep = m.fin = m.pf = m.pair = m.epi = m.w2 = m.pf2 = true;
+  m.mid = m.mid_fr = m.mid_pair = m.mid_tk = true;
   return m;
 }
-}  // namespace
-void init() { hy4::exl3_init(); }
-size_t ws_bytes(int in, int out, int K, int M) { return hy4::exl3_ws_bytes(mat(nullptr, nullptr, nullptr, in, out, K), M); }
+}  // namespace exl3b
+
+namespace exl3d_base {
+exl3b::Exl3Lin mat(const uint16_t* tr, const half* suh, const half* svh, int in, int out, int K) {
+  exl3b::Exl3Lin m;
+  m.in = in, m.out = out, m.bits = K, m.trellis = tr, m.suh = suh, m.svh = svh;
+  return m;
+}
+void init() { exl3b::exl3_init(); }
+size_t ws_bytes(int in, int out, int K, int M) { return exl3b::exl3_ws_bytes(mat(nullptr, nullptr, nullptr, in, out, K), M); }
+// mode 0 fp32 · 1 bf16 · 2 acc; dec: kExl3Dec, else kExl3Prefill
 void linear(const uint16_t* tr, const half* suh, const half* svh, int in, int out, int K, const void* x, bool xf32, int M,
             int ldx, int mode, void* y, bool dec, void* ws, cudaStream_t s) {
-  using hy4::bf16;
+  using exl3b::bf16;
   const auto w = mat(tr, suh, svh, in, out, K);
-  const auto* xb = static_cast<const bf16*>(x);
+  const int kind = dec ? exl3b::kExl3Dec : exl3b::kExl3Prefill;
   const auto* xf = static_cast<const float*>(x);
-  hy4::exl3_dec_step(dec);
-  if (mode == 0) {
-    if (xf32) hy4::exl3_linear(w, xf, M, ldx, static_cast<float*>(y), s, ws);
-    else hy4::exl3_linear(w, xb, M, ldx, static_cast<float*>(y), s, ws);
-  } else if (mode == 1) {
-    if (xf32) hy4::exl3_linear(w, xf, M, ldx, static_cast<bf16*>(y), s, ws);
-    else hy4::exl3_linear(w, xb, M, ldx, static_cast<bf16*>(y), s, ws);
-  } else {
-    if (xf32) hy4::exl3_linear_acc(w, xf, M, ldx, static_cast<float*>(y), s, ws);
-    else hy4::exl3_linear_acc(w, xb, M, ldx, static_cast<float*>(y), s, ws);
-  }
-  hy4::exl3_dec_step(false);
-}
-bool pair(int op, const uint16_t* const* tr, const half* const* suh, const half* const* svh, const int* in,
-          const int* out, int K, const void* x, int M, int ldx, void* ya, void* yb, bool dec, void* ws, cudaStream_t s) {
-  using hy4::bf16;
-  const auto A = mat(tr[0], suh[0], svh[0], in[0], out[0], K), B = mat(tr[1], suh[1], svh[1], in[1], out[1], K);
   const auto* xb = static_cast<const bf16*>(x);
-  hy4::exl3_dec_step(dec);
-  bool t;
-  if (op == 0) t = hy4::exl3_linear2(A, B, xb, M, ldx, static_cast<bf16*>(ya), static_cast<bf16*>(yb), s, ws);
-  else if (op == 1) t = hy4::exl3_linear2_silu(A, B, xb, M, ldx, static_cast<bf16*>(ya), s, ws);
-  else if (op == 2) t = hy4::exl3_linear_round(A, xb, M, ldx, static_cast<float*>(ya), s, ws);
-  else t = hy4::exl3_linear_acc_bf16(A, xb, M, ldx, static_cast<float*>(ya), static_cast<bf16*>(yb), s, ws);
-  hy4::exl3_dec_step(false);
-  return t;
+  if (mode == 0) {
+    if (xf32) exl3b::exl3_linear(w, kind, xf, M, ldx, static_cast<float*>(y), s, ws);
+    else exl3b::exl3_linear(w, kind, xb, M, ldx, static_cast<float*>(y), s, ws);
+  } else if (mode == 1) {
+    if (xf32) exl3b::exl3_linear(w, kind, xf, M, ldx, static_cast<bf16*>(y), s, ws);
+    else exl3b::exl3_linear(w, kind, xb, M, ldx, static_cast<bf16*>(y), s, ws);
+  } else {
+    if (xf32) exl3b::exl3_linear_acc(w, kind, xf, M, ldx, static_cast<float*>(y), s, ws);
+    else exl3b::exl3_linear_acc(w, kind, xb, M, ldx, static_cast<float*>(y), s, ws);
+  }
 }
-}  // namespace exl3d_hy4
+// op 0 linear2 (ya, yb bf16) · 1 linear2_silu (ya) · 2 linear_round (ya fp32) · 3 linear_acc_bf16 (ya fp32 +=, yb)
+bool pair(int op, const uint16_t* const* tr, const half* const* suh, const half* const* svh, const int* in,
+          const int* out, int K, const void* x, int M, int ldx, void* ya, void* yb, bool dec, void* ws,
+          cudaStream_t s) {
+  using exl3b::bf16;
+  const auto A = mat(tr[0], suh[0], svh[0], in[0], out[0], K), B = mat(tr[1], suh[1], svh[1], in[1], out[1], K);
+  const int kind = dec ? exl3b::kExl3Dec : exl3b::kExl3Prefill;
+  const auto* xb = static_cast<const bf16*>(x);
+  if (op == 0) return exl3b::exl3_linear2(A, B, kind, xb, M, ldx, static_cast<bf16*>(ya), static_cast<bf16*>(yb), s, ws);
+  if (op == 1) return exl3b::exl3_linear2_silu(A, B, kind, xb, M, ldx, static_cast<bf16*>(ya), s, ws);
+  if (op == 2) return exl3b::exl3_linear_round(A, kind, xb, M, ldx, static_cast<float*>(ya), s, ws);
+  return exl3b::exl3_linear_acc_bf16(A, kind, xb, M, ldx, static_cast<float*>(ya), static_cast<bf16*>(yb), s, ws);
+}
+}  // namespace exl3d_base
 """
+
+
+def git(plus, *args):
+    r = subprocess.run(["git", "-C", plus] + list(args), capture_output=True, text=True)
+    if r.returncode:
+        raise SystemExit(f"[exl3d] git {' '.join(args)}: {r.stderr.strip()}")
+    return r.stdout
 
 
 def prep():
     plus = a.plus or subprocess.run(["git", "-C", TREE, "rev-parse", "--show-toplevel"], capture_output=True,
                                     text=True).stdout.strip()
-    hy = os.path.join(plus, "models", "hy4-flash")
-    if not os.path.isdir(os.path.join(hy, "engine", "src", "kernels", "exl3")):
-        raise SystemExit(f"[exl3d] {hy}/engine/src/kernels/exl3 missing: pass --plus <plus tree>")
+    if not plus:
+        raise SystemExit("[exl3d] no plus git tree above this export: pass --plus <plus tree>")
+    rev = a.base or (git(plus, "tag", "-l", "common-*", "--sort=-v:refname").split() or [""])[0]
+    if not rev:
+        raise SystemExit("[exl3d] no common-* tag in the plus tree: pass --base <rev>")
+    src = "common/engine/src/"
     files = {}
-    kd = os.path.join(hy, "engine", "src", "kernels", "exl3")
-    for f in sorted(os.listdir(kd)):
-        files[f"kernels/exl3/{f}"] = open(os.path.join(kd, f)).read()
+    for f in git(plus, "ls-tree", "--name-only", rev, src + "kernels/exl3/").split():
+        files[f[len(src):]] = git(plus, "show", f"{rev}:{f}")
+    if "kernels/exl3/exl3_impl.cuh" not in files:
+        raise SystemExit(f"[exl3d] {rev}: no {src}kernels/exl3/exl3_impl.cuh (a base before the library)")
     for f in ("core/common.h", "kernels/expert/fmt_exl3.cuh"):
-        r = subprocess.run(["git", "-C", plus, "show", f"{HY4_TAG}:common/engine/src/{f}"], capture_output=True,
-                           text=True)
-        if r.returncode:
-            raise SystemExit(f"[exl3d] git show {HY4_TAG}:{f}: {r.stderr.strip()}")
-        files[f] = r.stdout
-    cs = open(os.path.join(hy, "engine", "src", "model", "consts.h")).read()
-    mt = re.search(r"struct Exl3Mat \{.*?\n\};\n", cs, re.S)
-    if not mt:
-        raise SystemExit("[exl3d] HY4 model/consts.h: struct Exl3Mat not found")
-    files["model/consts.h"] = ("// shim (test_exl3d.py): HY4's Exl3Mat (models/hy4-flash/engine/src/model/consts.h)\n"
-                               "#pragma once\nnamespace hy4 {\n" + mt.group(0) + "}  // namespace hy4\n")
-    files["model/patches.h"] = SHIM_PATCHES
-    files["hy4_wrap.cu"] = WRAP
+        files[f] = git(plus, "show", f"{rev}:{src}{f}")
+    files["model/consts.h"] = SHIM_CONSTS
+    files["base_wrap.cu"] = WRAP % {"rev": rev}
 
     def rel(path, inc):  # a staged file's include → relative to its own folder (searched first); others untouched
         return "../" * path.count("/") + inc if inc in files else None
@@ -160,10 +170,14 @@ def prep():
         os.makedirs(os.path.join(STAGE, os.path.dirname(path)), exist_ok=True)
         with open(os.path.join(STAGE, path), "w") as f:
             f.write(text)
-    shutil.copy2(os.path.join(hy, "tools", "ref", "exl3_ref.py"), os.path.join(STAGE, "exl3_ref.py"))
-    commit = subprocess.run(["git", "-C", plus, "log", "-1", "--format=%h", "--", "models/hy4-flash/engine/src/kernels/exl3"],
-                            capture_output=True, text=True).stdout.strip()
-    print(f"[exl3d] staged HY4 kernels/exl3 (last change {commit}) on {HY4_TAG} + exl3_ref.py → "
+    ref = os.path.join(plus, a.ref)
+    if not os.path.isfile(ref):
+        raise SystemExit(f"[exl3d] --ref {a.ref}: not in {plus}")
+    shutil.copy2(ref, os.path.join(STAGE, "exl3_ref.py"))
+    with open(os.path.join(STAGE, "BASE"), "w") as f:
+        f.write(rev + "\n")
+    commit = git(plus, "log", "-1", "--format=%h", rev, "--", src + "kernels/exl3").strip()
+    print(f"[exl3d] staged kernels/exl3 of {rev} (last change {commit}) + {a.ref} → "
           f"{os.path.relpath(STAGE, TREE)} ({len(files)} files)")
 
 
@@ -179,7 +193,7 @@ sys.path.insert(0, STAGE)
 import ext  # noqa: E402
 
 LOG = os.path.join(ext.CACHE, "exl3d-build.log")
-if a.dk or a.q8 or a.dsv41 or a.dsv41_pf or a.pf_dense:  # the library alone (no HY4 TU): its new paths against its current ones
+if a.dk or a.q8 or a.dsv41 or a.dsv41_pf or a.pf_dense:  # the library alone (no base TU): its new paths against its current ones
     try:
         X = ext.load("exl3d", ["tests/bind/exl3d_k.cu"], log=LOG)
     except Exception:
@@ -187,17 +201,18 @@ if a.dk or a.q8 or a.dsv41 or a.dsv41_pf or a.pf_dense:  # the library alone (no
         raise
     print("[exl3d] built (library)")
 else:
-    if not os.path.isfile(os.path.join(STAGE, "hy4_wrap.cu")):
-        raise SystemExit("[exl3d] scratch/exl3d_hy4 missing: on the Mac, python3 engine/tests/test_exl3d.py --prep")
+    if not os.path.isfile(os.path.join(STAGE, "base_wrap.cu")):
+        raise SystemExit("[exl3d] scratch/exl3d_base missing: on the Mac, python3 engine/tests/test_exl3d.py --prep")
     import exl3_ref as R  # noqa: E402
+    BASE = open(os.path.join(STAGE, "BASE")).read().strip()
     try:
-        X = ext.load("exl3d", ["tests/bind/exl3d_k.cu", os.path.relpath(os.path.join(STAGE, "hy4_wrap.cu"), ext.ROOT)],
+        X = ext.load("exl3d", ["tests/bind/exl3d_k.cu", os.path.relpath(os.path.join(STAGE, "base_wrap.cu"), ext.ROOT)],
                      log=LOG)
     except Exception:
         print(open(LOG).read()[-8000:])
         raise
-    assert X.hy4_has(), "HY4's TU not linked"
-    print("[exl3d] built (library + HY4's kernels)")
+    assert X.base_has(), "the base library's TU not linked"
+    print(f"[exl3d] built (library + the library at {BASE})")
 if a.build:
     sys.exit(0)
 torch.backends.cuda.matmul.allow_tf32 = False
@@ -1273,23 +1288,23 @@ for name in names:
         W = (tr, suh, svh)
         x = XS[k]
         S = X.split(k, n)
-        # a. vs HY4
+        # a. vs the base library
         res = []
         for M in (1, 8, 32):
-            res.append(check(same(X.linear(*W, x[:M], DEC, 0), X.hy4_linear(*W, x[:M], True, 0)), f"{tag} hy4 dec M {M}"))
-        res.append(check(same(X.linear(*W, x[:1], DEC, 1), X.hy4_linear(*W, x[:1], True, 1)), f"{tag} hy4 dec M 1 bf16"))
+            res.append(check(same(X.linear(*W, x[:M], DEC, 0), X.base_linear(*W, x[:M], True, 0)), f"{tag} base dec M {M}"))
+        res.append(check(same(X.linear(*W, x[:1], DEC, 1), X.base_linear(*W, x[:1], True, 1)), f"{tag} base dec M 1 bf16"))
         y0 = Y0[:8, :n].contiguous()
-        res.append(check(same(X.linear(*W, x[:8], DEC, 2, y0=y0), X.hy4_linear(*W, x[:8], True, 2, y0=y0)),
-                         f"{tag} hy4 dec M 8 acc"))
+        res.append(check(same(X.linear(*W, x[:8], DEC, 2, y0=y0), X.base_linear(*W, x[:8], True, 2, y0=y0)),
+                         f"{tag} base dec M 8 acc"))
         yl = X.linear(*W, x, PF, 0)
-        res.append(check(same(yl, X.hy4_linear(*W, x, False, 0)), f"{tag} hy4 prefill M 4096"))
+        res.append(check(same(yl, X.base_linear(*W, x, False, 0)), f"{tag} base prefill M 4096"))
         y4096 = X.linear(*W, x, PF, 1)
-        res.append(check(same(y4096, X.hy4_linear(*W, x, False, 1)), f"{tag} hy4 prefill M 4096 bf16"))
-        print(f"[a] {tag} S {S}: vs HY4 dec M 1/8/32 fp32, M 1 bf16, M 8 acc, prefill 4096 fp32/bf16: {' '.join(res)}")
+        res.append(check(same(y4096, X.base_linear(*W, x, False, 1)), f"{tag} base prefill M 4096 bf16"))
+        print(f"[a] {tag} S {S}: vs {BASE} dec M 1/8/32 fp32, M 1 bf16, M 8 acc, prefill 4096 fp32/bf16: {' '.join(res)}")
         # b. correctness
         cols = min(n, 8192)
         trc = tr[:, :cols // 16].contiguous()
-        wp = R.wprime(trc)
+        wp = R.wprime(trc, R.mul1_lut(trc.device))
         okw = same(X.reconstruct(trc, suh, svh[:cols].contiguous(), 0), wp)
         if name == "wqkv":
             okw = okw and all(same(X.reconstruct(trc, suh, svh[:cols].contiguous(), h), wp) for h in (1, 2))
@@ -1341,7 +1356,7 @@ for name in names:
         del W, tr
         torch.cuda.empty_cache()
 
-# pair / epilogue entries vs HY4 (dec kind): K 8 at M 8 (P1305 / P1306), K 5 at M 32 (P1311 mid)
+# pair / epilogue entries vs the base library (dec kind): K 8 at M 8 (P1305 / P1306), K 5 at M 32 (P1311 mid)
 for bits, M, (k, na, nb) in ((8, 8, (8192, 2048, 2048)), (5, 32, (8192, 2560, 2560))):
     A = gen(f"pair a K{bits}", k, na, bits)
     B = gen(f"pair b K{bits}", k, nb, bits)
@@ -1350,7 +1365,7 @@ for bits, M, (k, na, nb) in ((8, 8, (8192, 2048, 2048)), (5, 32, (8192, 2560, 25
     res = []
     for op, lab in ((0, "linear2"), (1, "silu"), (2, "round"), (3, "acc_bf16")):
         ours = X.pair(op, list(A), list(B), x, DEC, y0=y0)
-        theirs = X.hy4_pair(op, list(A), list(B), x, True, y0=y0)
+        theirs = X.base_pair(op, list(A), list(B), x, True, y0=y0)
         ok = len(ours) == len(theirs) and len(ours) > 0 and all(same(p, q) for p, q in zip(ours, theirs))
         res.append(f"{lab} {'taken' if ours else 'NOT taken'} {check(ok, f'pair K{bits} M {M} {lab}')}")
     print(f"[a] pairs K{bits} M {M} {k}→{na}|{nb}: " + " · ".join(res))

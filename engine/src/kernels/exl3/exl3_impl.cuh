@@ -1,10 +1,10 @@
 // exl3_impl.cuh — dense EXL3 linear library (contract: exl3_dense.h): the fused decode-size kernel, the input rotation,
 // W' reconstruct, dispatch; the pieces (exl3_tiled.cuh, p13NN_*.cuh: HY4's patch files, numbers kept) included below.
 // Header only: the model's kernels/exl3/exl3.cu includes this once and defines exl3_model() (its switches).
-// From HY4 kernels/exl3/exl3.cu (models/hy4-flash, common-1.5.1): the same kernels and choices, so the same bits at the
-// same switches; differences: the step kind is each call's argument (HY4: exl3_dec_step, process-wide), a prefill-kind
-// call with a workspace takes the prefill kernels at any M (HY4: M > 64, the dec kernels below), the switches come from
-// exl3_model() (HY4: its patches), the weight is Exl3Lin (HY4: Exl3Mat, K → bits).
+// From HY4 kernels/exl3/exl3.cu (the HY4 engine, repo branch HY4; common-1.5.1): the same kernels and choices, so the
+// same bits at the same switches; differences: the step kind is each call's argument (HY4: exl3_dec_step,
+// process-wide), a prefill-kind call with a workspace takes the prefill kernels at any M (HY4: M > 64, the dec kernels
+// below), the switches come from exl3_model() (HY4: its patches), the weight is Exl3Lin (HY4: Exl3Mat, K → bits).
 // The tiled large-M kernel is exl3_tiled.cuh (same chain, same bits).
 // Structure after TensorFold zig/kernels/cuda/exl3_linear.cu and exl3_linear_wc.cuh (@73acccd, Apache-2.0: a warp per
 // 16-column tile decoding the trellis in registers, fixed k ranges, ordered sums) and ExLlamaV3 quant/reconstruct.cu
