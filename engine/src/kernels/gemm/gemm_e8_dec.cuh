@@ -622,10 +622,11 @@ inline int mt_for(const GemmLin& L, int M) {
 }
 
 // can this path run (L, M)? (whether it should: gemm_e8.cuh mid_takes, the measured rule) 33 … 128 rows, cluster ≤ 8 ranks (P1000's), a CTA's k range ≤ 4096 (staged scales)
-// P1013 (e8_mid32): from 17 rows (gemm_e8.cuh tries P1000 first, so P1012 takes only the shapes P1000 cannot stage at MT 32)
-constexpr int kMinM32 = 17;
-inline bool ok(const GemmLin& L, int M, bool mid32) {
-  const int lo = mid32 ? kMinM32 : kMinM;
+// P1013 (e8_mid32): from 17 rows (gemm_e8.cuh tries P1000 first, so P1012 takes only the shapes P1000 cannot stage at MT 32);
+// P1027 (e8_mid16, with mid32): from 9 rows (one token tile of 32, rows past M zero — the same chains)
+constexpr int kMinM32 = 17, kMinM16 = 9;
+inline bool ok(const GemmLin& L, int M, bool mid32, bool mid16 = false) {
+  const int lo = mid32 ? (mid16 ? kMinM16 : kMinM32) : kMinM;
   if (M < lo || M > kMaxM || L.split > 8) return false;
   return (L.k / L.split) / 128 <= kMaxKgl;
 }
@@ -672,12 +673,12 @@ void forward(const GemmLin& L, const XAct& x, int M, void* y, int ldy, cudaStrea
 
 // P1004 with P1012: may these weights run as one launch? (each would take this path alone; same k; ungrouped;
 // splits divide the largest)
-inline bool multi_ok(const GemmLin* const* Ls, int n, int M, bool mid32) {
+inline bool multi_ok(const GemmLin* const* Ls, int n, int M, bool mid32, bool mid16 = false) {
   if (n < 2 || n > dec::kParts) return false;
   int smax = 1;
   for (int i = 0; i < n; i++) {
     const GemmLin& L = *Ls[i];
-    if (L.k != Ls[0]->k || L.groups != 1 || !ok(L, M, mid32)) return false;
+    if (L.k != Ls[0]->k || L.groups != 1 || !ok(L, M, mid32, mid16)) return false;
     smax = std::max(smax, L.split);
   }
   for (int i = 0; i < n; i++)

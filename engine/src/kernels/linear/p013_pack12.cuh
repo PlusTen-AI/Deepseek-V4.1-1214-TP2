@@ -110,9 +110,20 @@ __global__ void unpack_kernel(const uint8_t* pk, const uint8_t* pb, const uint32
   }
 }
 
+// P774 lin12_exc: a warp walks its tile's entries one by one (≈ 0.14 µs each on GB10: 3.3 ms for a 3072 × 6912 matrix
+// with 24k entries a tile, 22 % of its values — Hy4.1's layer-0 dense down, whose 22 % dead columns sit 2^18 below the
+// rest), so the copy stops paying long before its bytes do. A tile with more entries than 16·k / 1024 (0.1 % of its
+// values) refuses the copy.
+inline bool too_many(const std::vector<std::vector<uint32_t>>& ex, int k) {
+  for (const auto& v : ex)
+    if (v.size() * 1024 > size_t(16) * k) return true;
+  return false;
+}
+
 // Builds L's packed copy from the bf16 rows w [n, k] (host, row-major; the bytes L.w came from), checks on the host
-// that every value unpacks to its exact bits (fail otherwise), uploads.
-void build(Lin& L, const uint16_t* w) {
+// that every value unpacks to its exact bits (fail otherwise), uploads. guard (P774): no copy (false returned, L
+// unchanged) when a tile's exception list is too long for the decode walk (too_many).
+bool build(Lin& L, const uint16_t* w, bool guard = false) {
   const int n = L.n, k = L.k, KB = k / 32, tiles = L.npad / 16;
   if (KB >= kMaxKb || (KB / L.split) % 2) qlog::fail("linear", "pack12: shape %d×%d split %d not supported", n, k, L.split);
   std::vector<uint8_t> blk(size_t(tiles) * KB * TB), base(L.npad, 0);
@@ -143,6 +154,13 @@ void build(Lin& L, const uint16_t* w) {
   });
   std::vector<uint32_t> xo(tiles + 1, 0), xe;
   for (int T = 0; T < tiles; T++) xo[T + 1] = xo[T] + uint32_t(ex[T].size());
+  if (guard && too_many(ex, k)) {
+    size_t mx = 0;
+    for (const auto& v : ex) mx = std::max(mx, v.size());
+    qlog::info("linear", "%d×%d: no 12-bit copy (P774: %u exceptions, %.2f %%, up to %zu a 16-row tile) — the bf16 copy",
+               n, k, xo[tiles], 100.0 * xo[tiles] / (double(n) * k), mx);
+    return false;
+  }
   xe.reserve(xo[tiles]);
   for (auto& v : ex) xe.insert(xe.end(), v.begin(), v.end());
   // host check: every value of every row unpacks (unpack8 + put_hi, as on the device) to its bf16 bits
@@ -177,6 +195,7 @@ void build(Lin& L, const uint16_t* w) {
   };
   up(L.pk, blk), up(L.pk_base, base), up(L.pk_xo, xo), up(L.pk_x, xe);
   L.pk_nx = int(xe.size());
+  return true;
 }
 
 }  // namespace p013

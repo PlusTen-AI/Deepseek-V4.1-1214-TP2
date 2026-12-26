@@ -57,6 +57,12 @@
 //                prefill bitwise where L.split == 1 (every Glimmer shape); several weights in one call run one launch
 //                each (same bits); no in-CTA quantization of a bf16 activation (the call quantizes it first into the
 //                GemmWs, or the producer writes NVFP4: gnv4::q16); `chain` is not read.
+//   INT4 g128 W4A8 (compressed-tensors `pack-quantized` int4, symmetric, group 128, bf16 scales × FP8 per-token
+//                activations — Hy4.1-flash): not a GemmFmt — its own header gemm_i4.cuh (dense form, gk::i4) on the
+//                arithmetic of kernels/expert/fmt_int4_a8.cuh (the routed experts).
+//   kGemmFp8e8Rq (gemm_upload's fp8 argument, not a format): an FP8 block checkpoint whose block scales are not powers
+//                of two (bf16 / fp32), re-rounded at load to UE8M0 as vLLM's DeepGEMM path loads it (gemm_e8rq.h) →
+//                kGemmFp8e8.
 //
 // One arithmetic rule a regime, fixed by (format, n, k) alone (deterministic, batch-invariant):
 //   · weight rows are the MMA's A side (16-row tiles, packed at upload), tokens the B side (n8 tiles);
@@ -105,6 +111,7 @@
 namespace PLUS_NS {
 
 enum GemmFmt : int { kGemmFp8b = 2, kGemmMxfp8A8 = 3, kGemmFp8e8 = 4, kGemmMx4A8 = 5, kGemmNv4A4 = 6 };
+constexpr int kGemmFp8e8Rq = 0x100 | kGemmFp8e8;  // gemm_upload's fp8: block scales re-rounded to UE8M0 at load (above)
 enum GemmKind : int { kGemmDec = 0, kGemmPrefill = 1 };  // the step's kind: verify / draft / decode vs prompt chunk
 enum GemmEpi : int {
   kEpiBf16 = 0,  // y bf16 [M, n] = bf16(v)
@@ -132,6 +139,7 @@ enum GemmEpi : int {
 #define PLUS_GEMM_API_NV4DEC 1  // (this contract has GemmModel::nv4_dec_pf and gemm_test_nv4_dec)
 #define PLUS_GEMM_API_NV4MUSE 1  // (this contract has GemmLin::os_div / glu_f32)
 #define PLUS_GEMM_API_PFMX4 1  // (this contract has GemmModel::pf_mx4: prefill tile config 6)
+#define PLUS_GEMM_API_E8MID16 1  // (this contract has GemmModel::e8_mid16)
 // e8b: an op on the activation before its quantization (GemmAct::pro, gemm_e8_ops.cuh) — the bytes the act quant would
 // write from the op's own kernel's bf16 output
 enum GemmPro : int {
@@ -192,6 +200,8 @@ struct GemmModel {
                             // rastered as one group of all token tiles (each weight tile read from DRAM once)
   bool e8_ilv = false;      // P1024: same shapes: seq C3, and tile (split 1) with an epilogue op, issue a stage's copies
                             // after each k32 step's operand reads (weights after the first, tokens after the second)
+  bool e8_mid16 = false;    // P1027: P1012 (mid) from 9 rows with e8_mid32 (9 … 16: the shapes P1000 cannot stage, which
+                            // the base kernel took — Hy4.1's K 3072 / 8192 attention gate / o at verify widths)
 };
 GemmModel gemm_model();
 
@@ -241,7 +251,8 @@ struct GemmLin {
 GemmLin gemm_make(int fmt, int n, int k, const uint8_t* w, const std::vector<const void*>& s,
                   const std::vector<int>& parts, int glu = 0, int split = 0, int groups = 1);
 // This rank's slices of `names` ("…weight"; "…weight_scale" or "…weight_scale_inv" beside each: U8 → MXFP8 W8A8, F32 →
-// FP8 block: kGemmFp8b, or `fp8` = kGemmFp8e8 for a checkpoint whose block scales are powers of two; a BF16 block scale
+// FP8 block: kGemmFp8b, or `fp8` = kGemmFp8e8 for a checkpoint whose block scales are powers of two (kGemmFp8e8Rq: any
+// block scales, re-rounded to UE8M0 per part first — gemm_e8rq.h, vLLM requant_weight_ue8m0_inplace); a BF16 block scale
 // (compressed-tensors `float-quantized` block weights: `weight_scale` in the model dtype) is the same multiplier,
 // widened to fp32 exactly), concatenated along n in the given order; glu: names = {gate, up}. A name "…weight_packed"
 // (U8 [n, k/2] e2m1 pairs, "…weight_scale" U8 [n, k/32] beside it) → kGemmMx4A8.

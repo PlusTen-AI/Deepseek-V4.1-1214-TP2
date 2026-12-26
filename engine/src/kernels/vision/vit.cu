@@ -1,7 +1,8 @@
 // vit.cu — kernels/vision/vit.h (the math and the contracts there). The attention is GLM-5.3-Flash's k_attn with its
 // shape constants (heads, the qkv / output row layout) as arguments and the head dimension HD a template constant (64:
 // the same loads, MMAs and float operations in the same order, so its bits for GLM's shape are GLM's; 128: the same
-// loop over twice the chunks / k-steps / output tiles; 96: 1.5 × 64's, in 128's shared-memory rows). NW, the warps a
+// loop over twice the chunks / k-steps / output tiles; 96: 1.5 × 64's, in 128's shared-memory rows; 72: 80 dims a row
+// with the last 8 zero-filled, in 128's rows — base kernel only, no turns form). NW, the warps a
 // CTA (4: 64 query rows, the base; 8: 128, P2934 vit_q128), only changes how many warps share a K / V tile: each warp's
 // instructions on its 16 rows are the same.
 #include <cmath>
@@ -80,25 +81,36 @@ template <> struct Hd<96> {  // Muse Glimmer 1.5's tower (16 heads × 96): Flash
 template <> struct Hd<128> {
   static constexpr float kScaleLog2 = float(double(float(0.08838834764831844055)) * 1.4426950408889634074);
 };
+template <> struct Hd<72> {  // Hy4.1-flash's tower (16 heads × 72): FlashAttention's form, as 96 / 128
+  static constexpr float kScaleLog2 = float(double(float(0.11785113019775792073)) * 1.4426950408889634074);
+};
 // a row of q / k / v in shared memory: HD / 8 chunks of 16 B, chunk ch of row r at r · kRowB + ((ch ^ (r & 7)) << 4);
 // kRowB = 2HD for 64 / 128; 96 (12 chunks) keeps 128's 256-B rows (chunks 12 … 15 unused) so the 3-bit XOR swizzle
-// stays inside the row: the same bank pattern as 128
-template <int HD> constexpr int kRowB = HD == 96 ? 256 : HD * 2;
-template <int HD> constexpr int kNch = HD / 8;
+// stays inside the row: the same bank pattern as 128. 72 (9 chunks, Hy4.1-flash): a row holds kHdP = 80 dims — the
+// 10th chunk zero-filled by the loads (dims 72 … 79 = 0 in q, k and v) — so S runs 5 k16 steps and P·V 10 n8 tiles; the
+// zero dims add exact zeros to S (FlashAttention pads 72 to 96 the same way) and their o tile is never stored; 256-B
+// rows as 96. Every other HD: kHdP = HD, kNchR = kNch, and each 72-only term below is a compile-time constant (same code).
+template <int HD> constexpr int kHdP = HD == 72 ? 80 : HD;
+template <int HD> constexpr int kRowB = (HD == 96 || HD == 72) ? 256 : HD * 2;
+template <int HD> constexpr int kNch = kHdP<HD> / 8;
+template <int HD> constexpr int kNchR = HD / 8;  // chunks that hold data (72: 9 of 10)
 template <int HD, int NW> constexpr int kSmem = (kAQ<NW> + 4 * AK) * kRowB<HD>;  // q, then K / V × 2 stages
 static_assert(kAQ<4> == kQTile && kSmem<64, 4> == 40960 && kSmem<96, 4> == 81920 && kSmem<128, 4> == 81920,
               "40 / 80 / 80 KiB a CTA");
 static_assert(kSmem<64, 8> == 49152 && kSmem<96, 8> == 98304 && kSmem<128, 8> == 98304 && kSmem<128, 8> <= 101376,
               "q_rows 128: 48 / 96 / 96 KiB a CTA (GB10: 101,376 B a block)");
+static_assert(kSmem<72, 4> == 81920 && kSmem<72, 8> == 98304, "72: as 96");
 
 template <int HD, int NW>
 __device__ __forceinline__ void a_load_kv(uint8_t* ks, uint8_t* vs, const bf16* qkv, const AttnShape& sh, int start,
                                           int len, int k0, int h, int tid) {
-  static_assert(AK * kNch<HD> % kNth<NW> == 0, "K / V chunks a thread");
+  constexpr int kN = AK * kNch<HD>;  // 72 at 8 warps: 640 pieces over 256 threads (the last round partial)
+  static_assert(HD == 72 || kN % kNth<NW> == 0, "K / V chunks a thread");
 #pragma unroll
-  for (int i = 0; i < AK * kNch<HD> / kNth<NW>; i++) {  // K and V: 64 rows × HD / 8 chunks each
+  for (int i = 0; i < (kN + kNth<NW> - 1) / kNth<NW>; i++) {  // K and V: 64 rows × HD / 8 chunks each
     const int c = tid + i * kNth<NW>, r = c / kNch<HD>, ch = c % kNch<HD>, key = k0 + r;
-    const bool ok = key < len;
+    if (kN % kNth<NW> != 0 && c >= kN) break;
+    const bool ok = key < len && (HD != 72 || ch < kNchR<HD>);
     const bf16* src = qkv + (ok ? size_t(start + key) * sh.ld_qkv + h * HD + ch * 8 : 0);
     const int off = r * kRowB<HD> + ((ch ^ (r & 7)) << 4);
     cp16(ks + off, src + (ok ? sh.off_k : 0), ok);
@@ -113,7 +125,7 @@ template <int FORM, int HD, int NW>
 __global__ void __launch_bounds__(kNth<NW>) k_attn(const bf16* __restrict__ qkv, bf16* __restrict__ o,
                                                    const int4* __restrict__ tiles, const AttnShape sh) {
   constexpr int AQ = kAQ<NW>, kAThreads = kNth<NW>;
-  constexpr int KS = HD / 16, NT = HD / 8;  // k-steps of S, output n-tiles of 8 dims
+  constexpr int KS = kHdP<HD> / 16, NT = kHdP<HD> / 8;  // k-steps of S, output n-tiles of 8 dims
   constexpr float kScaleLog2 = Hd<HD>::kScaleLog2;
   extern __shared__ __align__(128) uint8_t smem[];
   uint8_t* qs = smem;                                                      // [AQ][2HD]
@@ -125,7 +137,7 @@ __global__ void __launch_bounds__(kNth<NW>) k_attn(const bf16* __restrict__ qkv,
 #pragma unroll
   for (int i = 0; i < AQ * kNch<HD> / kAThreads; i++) {
     const int c = tid + i * kAThreads, r = c / kNch<HD>, ch = c % kNch<HD>, q = q0 + r;
-    const bool ok = q < len;
+    const bool ok = q < len && (HD != 72 || ch < kNchR<HD>);
     cp16(qs + r * kRowB<HD> + ((ch ^ (r & 7)) << 4),
          qkv + (ok ? size_t(start + q) * sh.ld_qkv + h * HD + ch * 8 : 0), ok);
   }
@@ -254,7 +266,8 @@ __global__ void __launch_bounds__(kNth<NW>) k_attn(const bf16* __restrict__ qkv,
     bf16* orow = o + size_t(start + q) * sh.ld_o + h * HD;
 #pragma unroll
     for (int j = 0; j < NT; j++)
-      *reinterpret_cast<uint32_t*>(orow + j * 8 + 2 * t) = pack_bf2(oacc[j][2 * r] * inv, oacc[j][2 * r + 1] * inv);
+      if (HD != 72 || j < kNchR<HD>)  // (72: the zero dims' tile is not stored)
+        *reinterpret_cast<uint32_t*>(orow + j * 8 + 2 * t) = pack_bf2(oacc[j][2 * r] * inv, oacc[j][2 * r + 1] * inv);
   }
 }
 
@@ -546,14 +559,16 @@ void launch_t(const AttnShape& sh, const bf16* qkv, bf16* o, const int* tiles, i
 }
 template <int HD>
 void launch_form(const AttnShape& sh, const bf16* qkv, bf16* o, const int* tiles, int ntiles, cudaStream_t s) {
-  if (sh.turns) {  // P2939 vit_turns (q_rows 128)
-    if (sh.p16)
-      launch_t<2, HD>(sh, qkv, o, tiles, ntiles, s);
-    else if (sh.p32)
-      launch_t<1, HD>(sh, qkv, o, tiles, ntiles, s);
-    else
-      launch_t<0, HD>(sh, qkv, o, tiles, ntiles, s);
-    return;
+  if constexpr (HD != 72) {  // (72: no turns form — attn() refuses it)
+    if (sh.turns) {  // P2939 vit_turns (q_rows 128)
+      if (sh.p16)
+        launch_t<2, HD>(sh, qkv, o, tiles, ntiles, s);
+      else if (sh.p32)
+        launch_t<1, HD>(sh, qkv, o, tiles, ntiles, s);
+      else
+        launch_t<0, HD>(sh, qkv, o, tiles, ntiles, s);
+      return;
+    }
   }
   if (sh.q_rows == kAQ<8>)  // P2934 vit_q128
     launch_nw<HD, 8>(sh, qkv, o, tiles, ntiles, s);
@@ -565,7 +580,8 @@ void launch_form(const AttnShape& sh, const bf16* qkv, bf16* o, const int* tiles
 void attn(const AttnShape& sh, const bf16* qkv, bf16* o, const int* tiles, int ntiles, cudaStream_t s) {
   if (ntiles <= 0) return;
   const long d = sh.head_dim;
-  if ((d != 64 && d != 96 && d != 128) || (sh.q_rows != kAQ<4> && sh.q_rows != kAQ<8>) ||
+  if ((d != 64 && d != 72 && d != 96 && d != 128) || (d == 72 && (sh.turns || sh.q8)) ||
+      (sh.q_rows != kAQ<4> && sh.q_rows != kAQ<8>) ||
       (sh.turns && sh.q_rows != kAQ<8>) || (sh.q8 && (!sh.turns || !sh.q8s || sh.ld_o % 128)) || sh.heads <= 0 ||
       sh.ld_qkv % 8 || sh.off_k % 8 || sh.off_v % 8 || sh.ld_o % 2 ||
       sh.off_k < long(sh.heads) * d || sh.off_v < sh.off_k + long(sh.heads) * d ||
@@ -574,6 +590,8 @@ void attn(const AttnShape& sh, const bf16* qkv, bf16* o, const int* tiles, int n
                sh.ld_qkv, sh.off_k, sh.off_v, sh.ld_o, sh.q_rows);
   if (d == 128)
     launch_form<128>(sh, qkv, o, tiles, ntiles, s);
+  else if (d == 72)
+    launch_form<72>(sh, qkv, o, tiles, ntiles, s);
   else if (d == 96)
     launch_form<96>(sh, qkv, o, tiles, ntiles, s);
   else

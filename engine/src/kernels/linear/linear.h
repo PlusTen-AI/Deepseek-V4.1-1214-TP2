@@ -14,7 +14,15 @@
 // Patches P771 lm12_only / P098 lin12_prefill (p098_lin12_prefill.cuh): a Lin uploaded with kPack12Only keeps only the
 // 12-bit copy (no bf16 copy: L.w == nullptr) and every M reads it — M ≤ 64 the decode kernel, M > 64 a tiled prefill
 // kernel that unpacks the same bf16 operands in registers (same MMAs, chains and split sums → every output bitwise the
-// bf16 copy's). With P098 on, a Lin that has both copies also takes that prefill kernel at M > 64.
+// bf16 copy's). With P098 on, a Lin that has both copies also takes that prefill kernel at M > 64. That kernel takes
+// K splits with fp32 outputs (summed through y); P775 lin12_split_pf adds those with bf16 outputs (before: 64-row passes
+// of the decode kernel) and runs the fp32 ones the same way — the splits as CTAs of a cluster, summed through
+// distributed shared memory in split order (same bits).
+// P774 lin12_exc: at upload, a matrix whose 12-bit copy would carry more than 16·k / 1024 exceptions in a 16-row tile
+// (0.1 % of its values) keeps the bf16 copy instead (kPack12Only → the bf16 copy alone, kPack12Both → no 12-bit copy):
+// the decode kernel walks a tile's exceptions one by one, so such a copy is slower than the bf16 bytes (same bits).
+// P777 lin_dec_deep: the decode kernel on a 12-bit copy whose grid is at most one CTA an SM takes a 96 KB budget (more
+// stages in flight) instead of 48 KB — scheduling only, same bits.
 // INT8 weight-only copy (W8A16, a model setting, not a patch; int8_copy.cuh): a bf16 Lin uploaded with kInt8Both is also
 // quantized at load on the GPU — per row, groups of 32 consecutive k: scale = fp16(amax / 127) (rn), q = clamp(rint(w /
 // float(scale)), ±127) (half to even), amax 0 (or a scale that rounds to 0) → scale 0, q 0 — and the decode kernel reads
@@ -119,6 +127,27 @@ void lin_free(Lin& L);
 void lin_forward(const Lin& L, const bf16* x, bf16* y, int M, cudaStream_t s, LinCopy c = LinCopy::kAuto);  // y bf16 [M, n]
 void lin_forward_f32(const Lin& L, const bf16* x, float* y, int M, cudaStream_t s,
                      LinCopy c = LinCopy::kAuto);  // y fp32 [M, n] (logits)
+// P776 lin12_add (the step assembly's switch): y = bf16(fp32(add) + x · Wᵀ) — one rounding, e.g. vLLM's addmm of a bf16
+// partial — every output bitwise bf16(fadd(float(add), lin_forward_f32's output)), without the fp32 output written and
+// read back: P098's kernel with the addend read in its store (split 1; a K split through P775's cluster). add [M, n]
+// bf16 (may be y). lin_add_takes: a call it takes (M > 64, a 12-bit copy, split 1 or P775 on) — else the caller runs
+// lin_forward_f32 and its own add; lin_forward_add fails on a call it does not take.
+#define PLUS_LIN_ADD 1
+bool lin_add_takes(const Lin& L, int M);
+void lin_forward_add(const Lin& L, const bf16* x, const bf16* add, bf16* y, int M, cudaStream_t s);
+// y [M, n] = bf16(fadd(float(bias[col]), x · Wᵀ)) — bias bf16 [n], one row for every output row: lin_forward_add's kernel
+// with the addend's row stride 0 (a call lin_add_takes takes); bias == nullptr: lin_forward (bf16(v), any path). Every
+// output bitwise bf16(fadd(lin_forward_f32's output, float(bias[col]))) — a bias-add pass without the fp32 output.
+#define PLUS_LIN_BIAS 1
+void lin_forward_bias(const Lin& L, const bf16* x, const bf16* bias, bf16* y, int M, cudaStream_t s);
+// P778 lin12_glu (the step assembly's switch): y [M, n] = silu_mul(x · Gᵀ, x · Uᵀ) — the gate and up Lins of a SwiGLU
+// (12-bit copies, same n, k and split; n a multiple of 64) in one launch of P098's kernel, 64 rows of each in a CTA,
+// silu_mul's arithmetic in its store on the bf16-rounded rows (misc.cu k_silu_mul: out = bf16(bf16(x / (1 + e^-x)) ·
+// u)): every output bitwise lin_forward(G), lin_forward(U), silu_mul — without the two bf16 outputs and the pass.
+// lin_glu_takes: M > 64, both 12-bit, split 1 or P775 on; else the caller runs the three calls.
+#define PLUS_LIN_GLU 1
+bool lin_glu_takes(const Lin& G, const Lin& U, int M);
+void lin_forward_glu(const Lin& G, const Lin& U, const bf16* x, bf16* y, int M, cudaStream_t s);
 // = lin_forward(…, LinCopy::kInt8): the INT8 copy at any M. M > 64 the tiled INT8 GEMM — every row's bits as at M ≤ 64.
 void lin_forward_q8(const Lin& L, const bf16* x, bf16* y, int M, cudaStream_t s);
 void lin_forward_q8_f32(const Lin& L, const bf16* x, float* y, int M, cudaStream_t s);

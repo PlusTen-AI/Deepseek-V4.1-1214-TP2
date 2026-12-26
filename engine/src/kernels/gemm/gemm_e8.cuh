@@ -227,7 +227,7 @@ inline void act_quant(const bf16* x, int ldx, int M, int k, int G, uint8_t* q, i
 // some weight takes it alone or has split 1 (HCA q_up + gate, DSA q_b + gate + iq: −6…−36 µs at 128 rows).
 // Tests: mid::g_mt forces it wherever it can run.
 inline bool mid_takes(const GemmLin& L, int M, const GemmModel& md) {
-  if (!md.e8_mid || !mid::ok(L, M, md.e8_mid32)) return false;
+  if (!md.e8_mid || !mid::ok(L, M, md.e8_mid32, md.e8_mid16)) return false;
   if (mid::g_mt || !md.e8_pf || !pf::ok(L, M)) return true;
   const int klen = L.k / L.split;
   return M <= 64 ? L.split == 1 || klen >= 2048 : klen >= 3072;  // (2048 at 65+: wo_a / o_proj +6…9 µs alone)
@@ -271,7 +271,7 @@ void forward(const GemmLin& L, const XAct& x0, int M, void* y, int ldy, float* w
   const bool tab = !gx && !gs && L.groups == 1;
   const int t = tab ? tune::pick(tune::kGemmE8, kGemmFp8e8, L.n, L.k, F32 ? kEpiF32 : kEpiBf16, M, md.tune) : -1;
   if (t == 10 && dk && dec::ok(L, M)) return dec::forward<F32>(L, x, M, y, ldy, s, gx, gs, md);
-  if (t / 10 == 2 && md.e8_mid && mid::ok(L, M, md.e8_mid32))
+  if (t / 10 == 2 && md.e8_mid && mid::ok(L, M, md.e8_mid32, md.e8_mid16))
     return mid::forward<F32>(L, x, M, y, ldy, s, gx, gs, md, 16 << (t % 10));
   const bool ra = rast_all(L, M, md), il = ilv_on(L, M, md);  // P1022, P1024
   if (t / 10 == 3 && md.e8_seq && seq::ok(L, M, x, gx, gs) && L.n % seq::BN == 0)
@@ -357,7 +357,7 @@ inline void multi(const GemmOut* ob, int n, const XAct& a, int M, float* ws, cud
   auto mid_ok = [&](const XAct& x) {  // P1012: one mid launch for all weights (quantized activation)?
     if (!md.e8_mid || x.x || x.pro) return false;
     if (n == 1) return Ls[0]->groups == 1 && mid_takes(*Ls[0], M, md);
-    if (!mul || !mid::multi_ok(Ls, n, M, md.e8_mid32)) return false;
+    if (!mul || !mid::multi_ok(Ls, n, M, md.e8_mid32, md.e8_mid16)) return false;
     for (int i = 0; i < n; i++)  // one launch where some weight would take mid alone or has split 1 (mid ≈ pf alone
       if (mid::g_mt || mid_takes(*Ls[i], M, md) || Ls[i]->split == 1) return true;  // there; the launches saved)
     return false;

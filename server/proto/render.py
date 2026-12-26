@@ -67,8 +67,9 @@ def _environment():
     return env
 
 
-def load_template(path=TEMPLATE):
-    with open(path, encoding="utf-8") as f:
+def load_template(path=None):
+    """path None = TEMPLATE as it is at the call (usecases.py points it at the model's copy after import)"""
+    with open(path or TEMPLATE, encoding="utf-8") as f:
         return _environment().from_string(f.read())
 
 
@@ -177,7 +178,7 @@ def _loops_over_content(root):
     return False
 
 
-def content_format(path=TEMPLATE, given="auto"):
+def content_format(path=None, given="auto"):
     """"openai" or "string" (vLLM's resolve_chat_template_content_format, hf.py:701-777): given (MODEL:
     chat_model.CONTENT_FORMAT, vLLM's --chat-template-content-format; "auto" = detected from the template)."""
     if given != "auto":
@@ -185,7 +186,7 @@ def content_format(path=TEMPLATE, given="auto"):
             raise ValueError(f"chat_model.CONTENT_FORMAT must be auto, openai or string, not {given!r}")
         return given
     try:
-        with open(path, encoding="utf-8") as f:
+        with open(path or TEMPLATE, encoding="utf-8") as f:
             return "openai" if _loops_over_content(_environment().parse(f.read())) else "string"
     except Exception:  # no template, one that does not parse, a shape the walk refuses: vLLM's default
         return "string"

@@ -152,7 +152,8 @@ class Lin:
         s.groups = [s.hs] + [[one(n) for n in parts] for _ in range(ng - 1)]
         # the families' keys (core/tune.h) as the calls see them
         s.dec_fmt = -1 if mx else (3 if pk and (mode == 2 or on.get("lin_pack12")) else 0)
-        p098 = pk and (mode == 2 or on.get("lin12_prefill")) and (s.f32 or s.split == 1)
+        # (a K split with P775 lin12_split_pf on: its cluster has the one tile — no choice)
+        p098 = pk and (mode == 2 or on.get("lin12_prefill")) and (s.split == 1 or (s.f32 and not on.get("lin12_split_pf")))
         s.pf_fmt = 3 if p098 else (1 if mx else 0) if s.split == 1 and on.get("gemm_tune") else None
 
     def rule(s, fam, M):

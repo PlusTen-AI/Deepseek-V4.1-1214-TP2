@@ -49,6 +49,17 @@ std::vector<int64_t> info(int h) {
   return {L.fmt, L.n, L.k, L.npad, L.split, L.glu};
 }
 std::string path(int kind, int h, int M, int epi) { return gemm_path(kind, g_lin.at(h), M, epi); }
+// e8b schedule switches by name (P1022 e8_rast, P1024 e8_ilv, P1027 e8_mid16): the model's choice of the library's
+// same-bit forms
+void set_e8(const std::string& name, bool on) {
+  GemmModel& m = g_test_model;
+  if (name == "rast") m.e8_rast = on;
+  else if (name == "ilv") m.e8_ilv = on;
+#ifdef PLUS_GEMM_API_E8MID16
+  else if (name == "mid16") m.e8_mid16 = on;
+#endif
+  else TORCH_CHECK(false, "set_e8: rast | ilv | mid16");
+}
 void set_model(double glu_limit, bool gluq_dec, bool pf_mx2, bool pf_fb, bool pf_fb2) {
   GemmModel& m = g_test_model;
   m.glu_limit = float(glu_limit), m.gluq_dec = gluq_dec, m.pf_mx2 = pf_mx2, m.pf_fb = pf_fb, m.pf_fb2 = pf_fb2;
@@ -315,6 +326,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("info", &info);
   m.def("path", &path);
   m.def("set_model", &set_model);
+  m.def("set_e8", &set_e8);
   m.def("act_quant", &act_quant);
   m.def("run", &run, py::arg("kind"), py::arg("hs"), py::arg("epis"), py::arg("x"), py::arg("M"),
         py::arg("q") = py::none(), py::arg("qs") = py::none(), py::arg("e") = py::none(), py::arg("lde") = -1);

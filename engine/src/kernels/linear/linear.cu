@@ -16,7 +16,11 @@
 // P013 lin_pack12 (p013_pack12.cuh): with the patch on, a bf16 Lin that holds the 12-bit copy is read from it here
 // (format kPack12); unpacking rebuilds the exact bf16 operands, so every output is bitwise the bf16 copy's.
 // P771 / P098 (p098_lin12_prefill.cuh): a Lin with only the 12-bit copy (lin_make kPack12Only) is read from it at every
-// M — here at M ≤ 64 whatever P013's switch, M > 64 by p098's tiled kernel (or 64-row passes of this one).
+// M — here at M ≤ 64 whatever P013's switch, M > 64 by p098's tiled kernel (or 64-row passes of this one; P775
+// lin12_split_pf: K splits with bf16 outputs in p098's kernel too, the splits meeting in a cluster). P774 lin12_exc: a
+// matrix whose 12-bit copy has long exception lists keeps the bf16 copy instead (p013::too_many). P776 lin12_add:
+// lin_forward_add — p098's kernel with a bf16 addend before the rounding. P777 lin_dec_deep: a 12-bit grid of ≤ one CTA
+// an SM with a 96 KB budget (pick_ck).
 // INT8 copy (int8_copy.cuh; kInt8Both / kInt8Only, a model setting): format kInt8 here at M ≤ 64 — per k32 group an fp32
 // MMA chain from 0, then acc = fma(chain, scale, acc); M > 64 (LinCopy::kInt8 / lin_forward_q8*, or kAuto on an INT8-only
 // Lin) the tiled int8_prefill.cuh (same bits). Which copy: the call's LinCopy (linear.h).
@@ -422,9 +426,14 @@ void launch(const Lin& L, const bf16* x, void* y, int M, cudaStream_t s) {
 
 // Scheduling per M (measured on GB10): 48 KB per CTA (2 per SM) by default; for M > 16 with 97–144 CTAs, half-size
 // chunks in 32 KB so 3 CTAs fit per SM and the grid is resident in one wave (qkvz, qkv at M = 64: +7–18 %).
+// P777 lin_dec_deep: the 12-bit copy's grids of at most one CTA an SM (≤ 48 here: qkva 25, latent down 24, latent up /
+// shared down 48, idx.iq 32 — every SM streams one CTA) with a 96 KB budget, 6 stages of 4 k32 blocks at 1–8 rows (3 at
+// 48 KB), 4 at 25–32 (2): more bytes in flight. Scheduling only, same bits.
 template <int FMT, int NT, bool F32, int CK>
 void pick_ck(const Lin& L, const bf16* x, void* y, int M, cudaStream_t s) {
   const int ctas = L.npad / kRows * (FMT == kInt8 ? L.split8 : L.split);
+  if constexpr (FMT == kPack12 && CK == Fmt<kPack12>::CK)
+    if (ctas <= p114::g_sms && patch::on(patch::lin_dec_deep)) return launch<FMT, NT, F32, CK, 96 * 1024>(L, x, y, M, s);
   if (NT >= 3 && ctas > 96 && ctas <= 144) return launch<FMT, NT, F32, CK / 2, 32 * 1024>(L, x, y, M, s);
   launch<FMT, NT, F32, CK, 48 * 1024>(L, x, y, M, s);
 }
@@ -457,9 +466,10 @@ void set_smem_fmt(std::integer_sequence<int, I...>) {
   constexpr int CK = Fmt<FMT>::CK;
   (set_smem<FMT, I + 1, F32, CK, 48 * 1024>(), ...);
   (set_smem<FMT, I + 1, F32, CK / 2, 32 * 1024>(), ...);
-  if constexpr (FMT == kPack12) {  // pick(): the chunk-2 fallback
+  if constexpr (FMT == kPack12) {  // pick(): the chunk-2 fallback; P777's deep budget
     (set_smem<FMT, I + 1, F32, 2, 48 * 1024>(), ...);
     (set_smem<FMT, I + 1, F32, 1, 32 * 1024>(), ...);
+    (set_smem<FMT, I + 1, F32, CK, 96 * 1024>(), ...);
   }
 }
 void init_kernels() {
@@ -614,9 +624,10 @@ Lin lin_make(int fmt, int n, int k, const uint8_t* w, const uint8_t* s, int spli
   const int KB = k / 32, tiles = L.npad / 16, chunks = KB / chunk_blocks(fmt);
   L.split = split > 0 ? split : pick_split(fmt, L.npad, k);
   if (L.split > kMaxSplit || chunks % L.split) qlog::fail("linear", "split %d not possible (chunks %d)", L.split, chunks);
+  const bool guard = patch::on(patch::lin12_exc);  // P774: a copy whose exception walk outweighs its bytes is refused
   if (pack12 == kPack12Only) {  // P771 / P098: the 12-bit copy alone (the bf16 kernel layout is never uploaded)
-    p013::build(L, reinterpret_cast<const uint16_t*>(w));
-    return L;
+    if (p013::build(L, reinterpret_cast<const uint16_t*>(w), guard)) return L;
+    pack12 = kPack12None;  // P774 refused it: the bf16 copy alone (every M, the same bits)
   }
   if (pack12 == kInt8Both || pack12 == kInt8Only) L.split8 = pick_split(kInt8, L.npad, k);
   if (pack12 == kInt8Only) {  // the INT8 copy alone (drafters): every M reads it
@@ -653,7 +664,7 @@ Lin lin_make(int fmt, int n, int k, const uint8_t* w, const uint8_t* s, int spli
     CUDA_CHECK(cudaMalloc(&L.s, ps.size()));
     CUDA_CHECK(cudaMemcpy(L.s, ps.data(), ps.size(), cudaMemcpyHostToDevice));
   }
-  if (pack12 == kPack12Both) p013::build(L, reinterpret_cast<const uint16_t*>(w));  // P013: 12-bit copy too (whatever the switch)
+  if (pack12 == kPack12Both) p013::build(L, reinterpret_cast<const uint16_t*>(w), guard);  // P013: 12-bit copy too (whatever the switch; P774 may refuse it)
   if (pack12 == kInt8Both) i8::build(L, w);  // INT8 copy too (decode, M ≤ 64)
   return L;
 }
@@ -846,6 +857,30 @@ void lin_free(Lin& L) {
 void lin_forward(const Lin& L, const bf16* x, bf16* y, int M, cudaStream_t s, LinCopy c) { forward<false>(L, x, y, M, s, c); }
 void lin_forward_f32(const Lin& L, const bf16* x, float* y, int M, cudaStream_t s, LinCopy c) {
   forward<true>(L, x, y, M, s, c);
+}
+bool lin_add_takes(const Lin& L, int M) { return M > kDecodeRows && M <= kMaxRows && p098::add_takes(L); }
+void lin_forward_bias(const Lin& L, const bf16* x, const bf16* bias, bf16* y, int M, cudaStream_t s) {
+  if (M <= 0) return;
+  if (!bias) return forward<false>(L, x, y, M, s);  // bf16(v): every path's bf16 output
+  if (!lin_add_takes(L, M))
+    qlog::fail("linear", "lin_forward_bias: %d×%d split %d (12-bit copy %d) at M %d not taken (lin_add_takes)", L.n, L.k,
+               L.split, L.pk ? 1 : 0, M);
+  p098::forward_add(L, x, bias, y, M, s, 0);  // the addend's one row for every output row
+}
+bool lin_glu_takes(const Lin& G, const Lin& U, int M) { return M > kDecodeRows && M <= kMaxRows && p098::glu_takes(G, U); }
+void lin_forward_glu(const Lin& G, const Lin& U, const bf16* x, bf16* y, int M, cudaStream_t s) {
+  if (M <= 0) return;
+  if (!lin_glu_takes(G, U, M))
+    qlog::fail("linear", "lin_forward_glu: %d×%d / %d×%d split %d / %d at M %d not taken (lin_glu_takes)", G.n, G.k, U.n,
+               U.k, G.split, U.split, M);
+  p098::forward_glu(G, U, x, y, M, s);  // P778
+}
+void lin_forward_add(const Lin& L, const bf16* x, const bf16* add, bf16* y, int M, cudaStream_t s) {
+  if (M <= 0) return;
+  if (!lin_add_takes(L, M))
+    qlog::fail("linear", "lin_forward_add: %d×%d split %d (12-bit copy %d) at M %d not taken (lin_add_takes)", L.n, L.k,
+               L.split, L.pk ? 1 : 0, M);
+  p098::forward_add(L, x, add, y, M, s);  // P776
 }
 void lin_forward_q8(const Lin& L, const bf16* x, bf16* y, int M, cudaStream_t s) { forward_q8<false>(L, x, y, M, s); }
 void lin_forward_q8_f32(const Lin& L, const bf16* x, float* y, int M, cudaStream_t s) { forward_q8<true>(L, x, y, M, s); }

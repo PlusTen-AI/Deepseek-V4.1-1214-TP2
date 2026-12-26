@@ -11,6 +11,11 @@
 //                     the row's e8m0 scale in the instruction (ERNIE's expert kernel form on the pair grid, the code half
 //                     of a super-chunk ordered by k32 block); activations FP8 per 128 k with fp32 scales (a staged
 //                     chain, = kernels/gemm kGemmMx4A8) or MXFP8 (the straight chain)
+//   fmt_int4_a8.cuh   INT4 g128 W4A8 (compressed-tensors `pack-quantized` int4, symmetric, bf16 scales a row a 128-k
+//                     group) × e4m3 activations per token — Humming's official arithmetic (q · 2^-9 e4m3 operands,
+//                     mma.m16n8k32 e4m3, a 128-k stage then acc = fma(bs, stage, acc), y = bf16(acc · s_tok), the
+//                     fast-math per-token quantizer): its own 2112-B super-chunks on the pair grid, decode / prefill
+//                     calls (k_dec / pf::k_pf) — Hy4.1-flash; the dense form: kernels/gemm/gemm_i4.cuh
 //   fmt_exl3.cuh      EXL3 (trellis, mul1 or mcg codebook, K 2 / 3 / 3.5 / 4): tile loads, exact fp16 decode into
 //                     mma.m16n8k16 fragments, the 128-point Hadamard rotation of the activations and outputs, expert
 //                     groups (Grp: KT k tiles × a tile pair as one 16-byte load a lane)

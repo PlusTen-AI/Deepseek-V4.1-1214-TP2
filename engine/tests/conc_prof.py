@@ -2,7 +2,7 @@
 the verify step by width. Called from step_prof.py (its arguments):
   XX_TREE=<t> XX_GPU_LOCK=1 tools/tp2.sh conc python3 engine/tests/step_prof.py --seqs 1,4 [--ctx 8192] [--reps 8]
       [--variants 'base=;x=-name;d3@4,prose=fixed=3'] [--staged-variant x] [--content prose=<file.json>,code]
-      [--turns 4]
+      [--turns 4] [--distinct]
 max(seqs) slots, each prefilled to --ctx (a filler rotated per slot — --prompts' doc_long — + one thinking + code
 request rendered by the server's own template path, server/chat.py), the first token and drafts drawn with the serving
 sampling (the server's defaults, ext.chat: temperature, top_k, top_p, min_p); then for each B:
@@ -59,6 +59,12 @@ decides the acceptance (thinking + code, the common decode kind). Rank 0 prints.
                 for the others);
                 scope 'B,…,content,…' (numbers: B values, names: contents) — the
                 variant runs only there (e.g. 'base=;d3@4,prose=fixed=3': d3 only in prose's B 4 rounds).
+--distinct      (default off: every slot the content's one request, only the filler differs) each slot a request of
+                its own of the same kind: slot b the (b mod n)-th of the content's list — 'code' (and no --content): the
+                4 code requests CODES (CODE first); a content FILE: its "distinct" (a list of user texts, its "request"
+                first by convention; none: an error). Different requests route the rows to far more different experts
+                than one request with rotated fillers (real concurrent traffic); the [mem] line shows each request's
+                tokens. Not with --replies (its "requests" already differ).
 --reps-at B=N,… the timed rounds of those B values (others: --reps), e.g. '1=96' — one sequence's rounds vary more
                 (default: none)
 --turns K       a B's variants measured in turns of K rounds each, round robin until each has --reps (every turn after
@@ -102,6 +108,21 @@ CODE = ("Write a Python function `monthly_report(path)` that reads a CSV file of
         "YYYY-MM-DD, account, amount) and returns, for every account, the total per month and the largest single "
         "transaction. Use type hints, skip and count malformed rows instead of failing, and add two short pytest "
         "tests.")
+# --distinct: the code content's requests, slot b the (b mod 4)-th — the same kind and length as CODE (a Python
+# function over a data file, type hints, bad input counted not fatal, two pytest tests), CODE first (slot 0 as without)
+CODES = (CODE,
+         "Write a Python function `top_customers(path, n)` that reads a JSON Lines file of shop orders (fields: "
+         "customer id, ISO timestamp, list of items with price and quantity) and returns the n customers with the "
+         "highest total spend and their order counts. Use type hints, skip and count malformed lines instead of "
+         "failing, and add two short pytest tests.",
+         "Write a Python function `sensor_summary(path)` that reads a CSV file of sensor readings (columns: sensor id, "
+         "timestamp in ISO 8601, temperature in Celsius) and returns, for every sensor, the daily minimum, maximum and "
+         "mean. Use type hints, skip and count rows with missing or non-numeric values instead of failing, and add two "
+         "short pytest tests.",
+         "Write a Python function `slow_endpoints(path, limit_ms)` that parses a web server access log (one request a "
+         "line: timestamp, method, path, status code, duration in ms) and returns, for every path, the request count, "
+         "the 95th percentile duration and how many requests exceeded limit_ms. Use type hints, skip and count "
+         "unparseable lines instead of failing, and add two short pytest tests.")
 # MODEL: server/model.py DRAFT_PREFIXES — the stage names (chk points) of the drafter's forward start with one of these
 DRAFT_PREFIXES = tuple(getattr(M, "DRAFT_PREFIXES", ("draft.",)))
 # MODEL: server/model.py CHAT_THINKING — the request's thinking decision (the template's top level when on)
@@ -129,13 +150,19 @@ def request(model_dir, text=None, ch=None, thinking=None):
     return ids, ch.defaults
 
 
-def contents(spec, model_dir, doc_long):
+def contents(spec, model_dir, doc_long, distinct=False):
     """--content → [(name, request ids, filler ids)] and the serving sampling; '' → one unlabelled content: the code
-    request on doc_long (the default)"""
+    request on doc_long (the default). distinct (--distinct): also SLOTS[name] = each of the content's requests' ids
+    (the code ones: CODES; a FILE: its "distinct" list) — the content's request ids are the first's"""
     ch = ext.chat(model_dir)
     THINK["end"] = getattr(ch, "think_end", None)  # (the [think] lines / after_think: the token closing a thinking block)
+
+    def code_content(name):
+        if distinct:
+            SLOTS[name] = [request(model_dir, t, ch)[0] for t in CODES]
+        return (name, request(model_dir, ch=ch)[0], doc_long)
     if not spec:
-        return [("", request(model_dir, ch=ch)[0], doc_long)], ch.defaults
+        return [code_content("")], ch.defaults
     out = []
     for it in [x.strip() for x in spec.split(",") if x.strip()]:
         name, _, path = it.partition("=")
@@ -145,7 +172,7 @@ def contents(spec, model_dir, doc_long):
         if not path:
             if name != "code":
                 raise SystemExit(f"--content {it}: 'code' (the built-in request on doc_long) or {name}=FILE")
-            out.append((name, request(model_dir, ch=ch)[0], doc_long))
+            out.append(code_content(name))
             continue
         with open(path if os.path.isabs(path) else os.path.join(ROOT, path)) as f:
             j = json.load(f)
@@ -154,6 +181,11 @@ def contents(spec, model_dir, doc_long):
             fl = "\n\n".join(fl)
         out.append((name, request(model_dir, j.get("request"), ch, j.get("thinking"))[0],
                     ch.encode(fl) if fl else doc_long))
+        if distinct:
+            ds = j.get("distinct")
+            if not (isinstance(ds, list) and ds and all(isinstance(x, str) and x for x in ds)):
+                raise SystemExit(f"--distinct: content {name}'s {path} has no \"distinct\" (a list of user texts)")
+            SLOTS[name] = [request(model_dir, t, ch, j.get("thinking"))[0] for t in ds]
         if j.get("sampling"):  # (rounds: this content's sampling over the serving one — e.g. T 0 beside it)
             SAMPLING[name] = j["sampling"]
         if j.get("after_think"):  # (rounds: read after each slot's thinking block — the docstring)
@@ -163,6 +195,7 @@ def contents(spec, model_dir, doc_long):
     return out, ch.defaults
 
 
+SLOTS = {}  # contents() with --distinct: a content's requests (ids) by content name — slot b takes the (b mod n)-th
 SAMPLING = {}  # contents(): a content FILE's "sampling" ({temperature, top_k, top_p, min_p}) by content name
 AFTER = {}  # contents(): a content FILE's "after_think" (tokens at most) by content name
 THINK = {"end": None}  # contents(): the chat's think_end token id
@@ -282,7 +315,10 @@ def main(a, say):
     say(f"[mem] {S} slots, ctx {a.ctx + CH}, logit_rows {LR} · MemFree GiB by rank after load "
         f"{'/'.join(f'{x:.1f}' for x in m0)} · after the init calls and draft_init {'/'.join(f'{x:.1f}' for x in m1)}")
     d, = ext.prompts(a.prompts, ("doc_long",))
-    cont, dflt = contents(a.content, a.model, d)  # [(name, request ids, filler ids)]
+    distinct = bool(getattr(a, "distinct", False))
+    if distinct and getattr(a, "replies", 0):
+        raise SystemExit("--distinct: the continued rounds' (not with --replies — its \"requests\" already differ)")
+    cont, dflt = contents(a.content, a.model, d, distinct)  # [(name, request ids, filler ids)]
     T = float(dflt.get("temperature", 1.0))
     tk = int(dflt.get("top_k", -1) or 0)
     tk = tk if tk > 0 else 0
@@ -357,10 +393,12 @@ def main(a, say):
             s = dict(dflt, **SAMPLING[lab])
             T, tk, tp = float(s.get("temperature", 1.0)), max(int(s.get("top_k", -1) or 0), 0), float(s.get("top_p", 1.0))
             mp = float(s.get("min_p", 0.0) or 0.0)
+        reqs = SLOTS.get(lab) or [code]  # (--distinct: slot b the (b mod n)-th request of the content)
         for b in range(S):  # each slot its own filler (rotated) + the thinking request
             r = (997 * b) % len(d)
             fill = (d[r:] + d[:r]) * (a.ctx // len(d) + 2)
-            ids = fill[:max(0, a.ctx - len(code))] + code
+            rq_b = reqs[b % len(reqs)]
+            ids = fill[:max(0, a.ctx - len(rq_b))] + rq_b
             n_all = len(ids)
             E.reset(b)
             for c0 in range(0, n_all, CH):
@@ -377,7 +415,9 @@ def main(a, say):
         fx["drafted"] = fx["now"]
         E.sync()
         m3 = E.mem_free()
-        say(f"[mem] after {S} × {a.ctx}-token prefills ({time.perf_counter() - t0:.0f} s; request {len(code)} tokens) "
+        rq_s = (f"--distinct: {len(reqs)} requests of {'/'.join(str(len(x)) for x in reqs)} tokens, slot b the "
+                f"(b mod {len(reqs)})-th" if lab in SLOTS else f"request {len(code)} tokens")
+        say(f"[mem] after {S} × {a.ctx}-token prefills ({time.perf_counter() - t0:.0f} s; {rq_s}) "
             f"{'/'.join(f'{x:.1f}' for x in m3)} GiB · sampling T {T} top_k {tk} top_p {tp} min_p {mp}" +
             (f" · content {lab} (filler {len(d)} tokens)" if lab else ""))
         if lab in AFTER:  # after_think: every slot decodes (uncounted) until its thinking block closed or N tokens
