@@ -31,6 +31,7 @@ open at its end; until a step of that slot alone (kind PROMPT / LAST, from that 
 or not) closes it, any other step on it, a fill_ckpt point < R past it, or a ckpt_save of it breaks the contract;
 reset / ckpt_restore / ckpt_share / set_history close it. The model's tokens do not depend on it (the stand-in keeps no
 deep state): the contract is what the server is checked on.
+last_ckpt (*opt*, FakeEngine(last_ck=True); absent otherwise): fill_ckpt's save inside a LAST step of one sequence.
 Test knobs: `restore_fail` (the next n ckpt_restore / ckpt_share return −1 as if no chunk were free), `mem` (GiB that
 mem_free reports for every rank), `reclaim` (GiB the next mem_reclaim gives back into mem), `log` (every call: (name,
 args)), `contract` (the violations seen; raised too)."""
@@ -116,8 +117,10 @@ class _Seq:
 
 
 class FakeEngine:
-    def __init__(self, name="fake", patches=None, mtp=False, more=0):
+    def __init__(self, name="fake", patches=None, mtp=False, more=0, last_ck=False):
         self.name, self.mtp, self.more = name, mtp, more
+        if not last_ck:  # (*opt* last_ckpt: an engine without it — the scheduler reads it as absent)
+            self.last_ckpt = None
         self.patch0 = dict(PATCHES, **(patches or {}))
         self.log, self.contract = [], []
         self.restore_fail = 0
@@ -387,6 +390,32 @@ class FakeEngine:
             return -1
         self._ck_free(k)
         # (the drafter's rows below at, row at − 1 holding the token at `at`: what a fill ending there with it leaves)
+        self.ck[k] = {"slot": slot[0], "q": at, "chunks": [self._alloc() for _ in range(need)], "dr": list(s.dr[:at])}
+        return at
+
+    def last_ckpt(self, kind, ids, pos, slot, ss, at, k):
+        """*opt* server.checkpoint_inside + checkpoint_last (FakeEngine(last_ck=True)): a LAST step of one sequence
+        (step(kind, …, False, [])) that saves its state at `at` (inside its rows, before its last row) into buffer k
+        → at; −1: no pool chunks for it (buffer k empty). Throws as step does (buffer k emptied first)."""
+        self._rec("last_ckpt", (kind, ids, pos, slot, ss, at, k))
+        self._id(k, "last_ckpt")
+        if kind != iface.LAST or len(slot) != 1 or not pos or not pos[0] < at < pos[-1]:
+            self._bad(f"last_ckpt: kind {kind}, slots {slot}, point {at} not inside rows {pos[:1]}…{pos[-1:]}")
+        o = self.open.get(slot[0])
+        if self.more_armed or (o is not None and at - o[0] < self.more):
+            self._bad(f"last_ckpt: slot {slot[0]} point {at} — fill_more mark {self.more_armed}, open {o}")
+        try:
+            self.step(kind, ids, pos, slot, ss, False, [])
+        except RuntimeError:
+            self._ck_free(k)
+            raise
+        s = self.slots[slot[0]]
+        need = self.ckpt_need(at)
+        old = self.ck[k]
+        if self.pool_on and need > self._free() + (len(old["chunks"]) if old else 0):
+            self._ck_free(k)
+            return -1
+        self._ck_free(k)
         self.ck[k] = {"slot": slot[0], "q": at, "chunks": [self._alloc() for _ in range(need)], "dr": list(s.dr[:at])}
         return at
 
