@@ -11,8 +11,8 @@ ENV CUDAARCHS=121a \
     PYTHONUNBUFFERED=1
 # server front: HTTP only, pinned, no dependency resolution — tokenizers, jinja2, pydantic, anyio, click and h11 come
 # with the base image
-RUN pip install --no-deps fastapi==0.115.6 starlette==0.41.3 uvicorn==0.32.1 && \
-    python -c "import fastapi, starlette, uvicorn, tokenizers, jinja2, safetensors"
+RUN pip install --no-deps fastapi==0.115.6 starlette==0.41.3 uvicorn==0.32.1 deepseek-recipe==0.2.0 && \
+    python -c "import fastapi, starlette, uvicorn, deepseek_recipe, tokenizers, jinja2, safetensors"
 # P808 tool_grammar (server/grammar.py): xgrammar, vLLM's structured-output backend, for the tool-call grammar —
 # pinned as Ergo's image, no dependency resolution: torch, numpy, pydantic, typing_extensions and apache-tvm-ffi come
 # with the base image; transformers only because xgrammar imports its tokenizer classes, at 5.17.0 — the newest

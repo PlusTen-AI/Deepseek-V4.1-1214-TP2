@@ -212,7 +212,7 @@ def _lpv(x):
     return None if x != x else max(float(x), -9999.0)
 
 
-def build(chat, sched, served, ctx, think_cfg=None, default_max=0, guide=None, vocab=None):
+def build(chat, sched, served, ctx, think_cfg=None, default_max=0, guide=None, vocab=None, install_responses=None):
     """guide: P808's grammar.Guide (None: tool_choice forcing places the call's opening only); vocab: the engine's
     logit width (init facts) — token ids a client sends must be below it (None: inside int32 only)"""
     think_cfg = think_cfg or {}
@@ -588,6 +588,9 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0, guide=None, v
             return {"prompt": await off(chat.tok.decode, ids, skip_special_tokens=False)}
         except (ValueError, KeyError, TypeError) as e:
             return err(400, str(e))
+
+    if install_responses is not None:
+        install_responses(app, chat, served, sched, guide, off, media_pool, submit, tokens, timing, err, EngineGone)
 
     @app.post("/v1/chat/completions")
     async def chat_completions(req: Request):

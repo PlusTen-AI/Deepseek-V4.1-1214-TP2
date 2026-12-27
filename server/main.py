@@ -369,6 +369,7 @@ link.hello(socks, 0, digest())
 link.watch(socks, closing, peer_gone)
 
 from chat import Chat  # noqa: E402
+from plus_responses import install as install_responses  # noqa: E402
 from scheduler import Scheduler  # noqa: E402
 
 eng = load_engine(0)
@@ -427,7 +428,7 @@ if settings.patch_on(eng, "tool_grammar"):  # P808: tool_choice required / named
     GUIDE, why = grammar.make(chat, facts["vocab"], eng)
     (qlog.ok if GUIDE is not None else qlog.warn)("grammar", f"P808 tool_grammar · {why}")
 front.app = build(chat, sched, SERVED, kv.max_tokens(), S["thinking"], int(sv["max_tokens"]), guide=GUIDE,
-                  vocab=int(facts["vocab"]))
+                  vocab=int(facts["vocab"]), install_responses=install_responses)
 d = chat.defaults
 pool = (f"KV pool {kv.total * 2 / 1024:.1f} GiB · ≤ {kv.max_tokens():,} tokens a request" if kv.pool else
         f"{sv['context'] // 1024}K each")
