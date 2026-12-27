@@ -147,6 +147,47 @@ turns it off, `minimal` … `max` pick the model's six effort levels (`high` whe
 weights, not of this engine: a bare "hi" with thinking off can get a broken reply (DeepSeek's own API shows it too).
 Design and checks: [docs/design.md](docs/design.md), the model's math: [docs/model.md](docs/model.md).
 
+### Responses API
+
+Send `POST /v1/responses` to the same server with the same authorization header as Chat. Set `model` to the
+name returned by `/v1/models`. For example, with the default name:
+
+```json
+{
+  "model": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+  "input": "What is 12 + 7?",
+  "reasoning": {"effort": "none"},
+  "max_output_tokens": 64,
+  "stream": true
+}
+```
+
+[DeepSeek Recipe](https://github.com/deepseek-ai/deepseek-recipe) 0.2.0 encodes the prompt and parses generated
+tokens. The Docker image includes it. The route accepts text, message arrays, image inputs and function tools.
+Streaming returns named SSE events. Without streaming the response is a single JSON object. The server uses
+the same scheduler, image URL policy, context limit and memory checks as Chat.
+
+| Effort | none | minimal | low | medium | high (default) | xhigh | max |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Chat `reasoning_effort` | off | 25 | 50 | 62 | 75 | 88 | 100 |
+| Responses `reasoning.effort` | off | 50 | 50 | 75 | 75 | 75 | 100 |
+
+The numbers are instructions in the prompt. They do not set a token budget.
+
+Storage is off by default. With `store: true`, use `GET /v1/responses/{id}` or pass `previous_response_id`
+on the next request. The server holds serialized histories in memory for up to 15 minutes, sharing 16 MiB
+across callers. Old entries can be evicted sooner. Oversize entries return `store: false`. A restart clears
+the history. All callers with access to the endpoint share the same store, so treat IDs as sensitive and send
+the full history for longer sessions. This API does not provide background jobs, hosted tools, conversations
+or constrained JSON output.
+
+To check the routes without a GPU, run the following in the project environment with `httpx` installed.
+Only the checkpoint tokenizer and configuration are needed.
+
+```sh
+MODEL_DIR=/path/to/checkpoint PYTHONPATH=tools python3 server/test_responses.py
+```
+
 ## Credits
 
 DeepSeek-V4.1-Flash-1214, its weights, its DSpark drafter, its reference code and its prompt encoder are DeepSeek's;
