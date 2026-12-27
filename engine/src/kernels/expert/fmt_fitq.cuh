@@ -1,4 +1,5 @@
-// fmt_fitq.cuh — format policy FITQ 2.0 (codes fq3p5 / fq5 / fq6; kernels/expert/fitq_codec.h for the decode itself):
+// fmt_fitq.cuh — format policy FITQ 2.0 (codes fq2p5 / fq3 / fq3p5 / fq4 / fq4p5 / fq5 / fq5p5 / fq6;
+// kernels/expert/fitq_codec.h for the decode itself):
 // a warp's coalesced tile load, the lanes' words by shuffle, the exact fp16 values q − c as mma.m16n8k16 B fragments
 // in the standard k order (A16), the q bytes as mma.m16n8k32 s8 B registers (A8), the output transform
 // (z = v · fl(s_row · unit), then H128 · 2^-3.5 · σ_out, or nothing for rot_out 1), and the expert group FGrp (the
@@ -6,12 +7,14 @@
 // is fmt_exl3.cuh's rot128 with σ_in as fp16 ±1 (the same xh bits). Header-only; dense kernels: kernels/fitq.
 //
 // Tile loads (one warp, one tile; every word of a tile in exactly one lane slot, so each word a lane needs is one
-// shuffle): W ≤ 32 (fq3p5, 28 words): r[0] = word lane (lanes 28 … 31 load words 0 … 3 again: same sectors);
-// W > 32 (fq5 40, fq6 48): r[0] = coarse word lane % 16 (lanes 16 … 31 again), r[1] = fine word lane % (8F) (fq5:
-// lanes 24 … 31 again). A lane reads 4 coarse words and 2 (F 2 / 4) or 4 (F 3) fine words of its two steps
-// (fitq_codec.h lane_words: the same places for every tile, computed once a kernel — FLane).
+// shuffle): W ≤ 32 (fq2p5 20, fq3 24, fq3p5 28, fq4 32 words): r[0] = word lane % W (lanes W … 31 load words 0 …
+// again: same sectors); W > 32 (fq4p5 36, fq5 40, fq5p5 44, fq6 48): r[0] = coarse word lane % WC (WC 20 / 16 / 12 /
+// 16; lanes WC … 31 again), r[1] = fine word lane % (8F) (fq4p5 16, fq5 24: lanes 8F … 31 again). A lane reads 4
+// coarse words and 2 (F 1 / 2 / 4), 4 (F 3) or no (F 0) fine words of its two steps (fitq_codec.h lane_words: the same
+// places for every tile, computed once a kernel — FLane).
 // A16 values: q − c in fp16 exactly: h = fp16(1024 + q) by byte permute (0x6400 | q), h − (1024 + ⌊c⌋) (exact
-// integers), and − 0.5 for fq5 (c 114.5; |q − c| ≤ 120: exact).
+// integers), and − 0.5 for the half-integer centres (fq2p5 22.5, fq4 / fq4p5 28.5, fq5 114.5, fq5p5 97.5; |q − c| ≤
+// 120: exact).
 #pragma once
 #include <cuda_fp16.h>
 #include <cstdint>
@@ -27,6 +30,16 @@ using exl3::kHad;
 using exl3::ldw;
 using exl3::load4;
 
+// the load slot of a lane over n words (each word in exactly one lane, lanes ≥ n repeat): lane % n (the forms the codes
+// of fq3p5 / fq5 / fq6 had: n ≥ 32 lane, a power of two lane & (n − 1), 16 < n < 32 lane − n past n)
+template <int N>
+__device__ __forceinline__ int slot(int lane) {
+  if constexpr (N >= 32) return lane;
+  else if constexpr ((N & (N - 1)) == 0) return lane & (N - 1);
+  else if constexpr (2 * N >= 32) return lane < N ? lane : lane - N;
+  else return lane % N;
+}
+
 // the lane's constants of one code and first step st (hoisted out of the tile loops)
 template <int CODE>
 struct FLane {
@@ -41,7 +54,11 @@ struct FLane {
     p = st & 3;
     k0v = k0(p), k1v = k1(p);
     msel = (threadIdx.x & 1) ? 0x3276u : 0x5410u;
-    if constexpr (C::F == 2) {
+    if constexpr (C::F == 0) {
+      sh0 = 0, m0 = 0u, sh1 = 0, m1 = 0u;
+    } else if constexpr (C::F == 1) {
+      sh0 = st & 7, m0 = 0x01010101u, sh1 = 0, m1 = 0u;
+    } else if constexpr (C::F == 2) {
       sh0 = 2 * (st & 3), m0 = 0x03030303u, sh1 = 0, m1 = 0u;
     } else if constexpr (C::F == 4) {
       sh0 = 4 * (st & 1), m0 = 0x0F0F0F0Fu, sh1 = 0, m1 = 0u;
@@ -57,14 +74,14 @@ struct FLane {
 template <int CODE>
 struct FTile {
   using C = Code<CODE>;
-  static_assert(code_ok<CODE>(), "FITQ code: fq3p5 / fq5 / fq6");
+  static_assert(code_ok<CODE>(), "FITQ code: fq2p5 / fq3 / fq3p5 / fq4 / fq4p5 / fq5 / fq5p5 / fq6");
   static constexpr int kW = C::W, VW = C::W <= 32 ? 1 : 2;
   __device__ static __forceinline__ void load(const uint32_t* t, int lane, uint32_t (&r)[VW]) {
     if constexpr (VW == 1) {
-      r[0] = ldw(t + (lane < kW ? lane : lane - kW));
+      r[0] = ldw(t + slot<kW>(lane));
     } else {
-      r[0] = ldw(t + (lane & (C::WC - 1)));
-      r[1] = ldw(t + C::WC + (lane < 8 * C::F ? lane : lane - 8 * C::F));
+      r[0] = ldw(t + slot<C::WC>(lane));
+      r[1] = ldw(t + C::WC + slot<8 * C::F>(lane));
     }
   }
   __device__ static __forceinline__ uint32_t coarse(const uint32_t (&r)[VW], int i) { return __shfl_sync(~0u, r[0], i); }
@@ -75,13 +92,14 @@ struct FTile {
   // q bytes of the lane's two steps (L built for its first step st)
   __device__ static __forceinline__ void q2(const uint32_t (&r)[VW], const FLane<CODE>& L, uint32_t& q0, uint32_t& q1) {
     const uint32_t c0 = coarse(r, L.cw[0]), c1 = coarse(r, L.cw[1]), c2 = coarse(r, L.cw[2]), c3 = coarse(r, L.cw[3]);
-    uint32_t f0, f1;
-    const uint32_t u0 = finew(r, L.fw[0]), u2 = finew(r, L.fw[2]);
+    uint32_t f0 = 0u, f1 = 0u;  // (F 0: no fine words)
     if constexpr (C::F == 3) {
+      const uint32_t u0 = finew(r, L.fw[0]), u2 = finew(r, L.fw[2]);
       const uint32_t u1 = finew(r, L.fw[1]), u3 = finew(r, L.fw[3]);
       f0 = ((u0 >> L.sh0) & L.m0) | ((u1 >> L.sh1) & L.m1);
       f1 = ((u2 >> L.sh0) & L.m0) | ((u3 >> L.sh1) & L.m1);
-    } else {
+    } else if constexpr (C::F != 0) {
+      const uint32_t u0 = finew(r, L.fw[0]), u2 = finew(r, L.fw[2]);
       f0 = (u0 >> L.sh0) & L.m0;
       f1 = (u2 >> L.sh0) & L.m0;
     }
@@ -114,21 +132,22 @@ struct FTile {
   // shuffles, the same decode (same values). store: the lane's load slots → tw (each word once)
   __device__ static __forceinline__ void store(const uint32_t (&r)[VW], int lane, uint32_t* tw) {
     if constexpr (VW == 1) {  // (lanes past kW hold words 0 … : they write the same word again — no branch)
-      tw[lane < kW ? lane : lane - kW] = r[0];
+      tw[slot<kW>(lane)] = r[0];
     } else {
-      tw[lane & (C::WC - 1)] = r[0];
-      tw[C::WC + (lane < 8 * C::F ? lane : lane - 8 * C::F)] = r[1];
+      tw[slot<C::WC>(lane)] = r[0];
+      tw[C::WC + slot<8 * C::F>(lane)] = r[1];
     }
   }
   __device__ static __forceinline__ void q2s(const uint32_t* tw, const FLane<CODE>& L, uint32_t& q0, uint32_t& q1) {
     const uint32_t c0 = tw[L.cw[0]], c1 = tw[L.cw[1]], c2 = tw[L.cw[2]], c3 = tw[L.cw[3]];
-    uint32_t f0, f1;
-    const uint32_t u0 = tw[L.fw[0]], u2 = tw[L.fw[2]];
+    uint32_t f0 = 0u, f1 = 0u;  // (F 0: no fine words)
     if constexpr (C::F == 3) {
+      const uint32_t u0 = tw[L.fw[0]], u2 = tw[L.fw[2]];
       const uint32_t u1 = tw[L.fw[1]], u3 = tw[L.fw[3]];
       f0 = ((u0 >> L.sh0) & L.m0) | ((u1 >> L.sh1) & L.m1);
       f1 = ((u2 >> L.sh0) & L.m0) | ((u3 >> L.sh1) & L.m1);
-    } else {
+    } else if constexpr (C::F != 0) {
+      const uint32_t u0 = tw[L.fw[0]], u2 = tw[L.fw[2]];
       f0 = (u0 >> L.sh0) & L.m0;
       f1 = (u2 >> L.sh0) & L.m0;
     }
@@ -197,9 +216,23 @@ __device__ __forceinline__ void finish_store(float (&v)[4], int lane, const floa
   store4<OUT>(v, y, at);
 }
 
-// ---- A8 activations: one row's 128-block from xh (lane: k 4·lane … + 3) -------------------------------------------
-// amax = max(max |x|, 1e-8), inv = fl(127 / amax), a = rne(fl(x · inv)), s = fl(amax / 127); returns the 4 bytes
-// (natural order), s and Σa of the block (the warp's; every lane)
+// ---- A8 activations: one row's 128-block (lane: k 4·lane … + 3) ---------------------------------------------------
+// the fp32 x_rot of FORMAT.md §4: rot128's products, butterflies and kHad multiply without its fp16 rounding
+// (fp16(v[j]) = rot128's xh bits)
+template <class XT>
+__device__ __forceinline__ void rot128f(const XT* xrow, const half* sin, int k0, int lane, float (&v)[4]) {
+  float s[4];
+  load4(xrow + k0 + 4 * lane, v);
+  load4(sin + k0 + 4 * lane, s);
+#pragma unroll
+  for (int j = 0; j < 4; ++j) v[j] = __fmul_rn(v[j], s[j]);
+  fwht128(v, lane);
+#pragma unroll
+  for (int j = 0; j < 4; ++j) v[j] = __fmul_rn(v[j], kHad);
+}
+// FORMAT.md §4 on x (the dense library: rot128f's x_rot): amax = max(max |x|, 1e-8), inv = fl(127 / amax),
+// a = rne(fl(x · inv)) (|·| ≤ 127: the spec's clamp is a no-op), s = fl(amax / 127); returns the 4 bytes (natural
+// order), s and Σa of the block (the warp's; every lane)
 __device__ __forceinline__ uint32_t quant8(const float (&x)[4], float& s, int& sa) {
   float m = fmaxf(fmaxf(fabsf(x[0]), fabsf(x[1])), fmaxf(fabsf(x[2]), fabsf(x[3])));
 #pragma unroll

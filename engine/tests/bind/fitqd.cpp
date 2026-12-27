@@ -8,7 +8,17 @@
 
 namespace PLUS_NS {
 void fitqd_set_model(bool pdl, bool a8);
+void fitqd_set_pf8n(bool on);
 void fitqd_set_dk(bool on);
+void fitqd_set_dk64(bool on);
+void fitqd_set_dkf(bool on, bool dk128);
+void fitqd_set_dcs(bool on);
+void fitqd_set_dsw(bool on);
+void fitqd_set_a8_xr(bool on);
+void fitqd_set_dws(bool on);
+double fitqd_probe_seq(const std::vector<const void*>& ptrs, const std::vector<long>& bytes, int iters, cudaStream_t s);
+double fitqd_probe_pat(const std::vector<const void*>& ptrs, long kb, int KT, int pb, int kpc, int tma, int iters,
+                       cudaStream_t s);
 }
 namespace {
 namespace P = PLUS_NS;
@@ -79,27 +89,77 @@ double bench(torch::Tensor st, torch::Tensor sr, torch::Tensor si, torch::Tensor
   return double(ms) / iters;
 }
 // fitq_linear_n over members (each: streams, s_row, sin, sout; one code / unit / rot_out), x [M, K_i] each, bf16 out
-// [M, N_i] each; returns the outputs (empty list: not taken)
+// [M, N_i] each (f32: fp32 out through FitqCall::yf); returns the outputs (empty list: not taken)
 std::vector<torch::Tensor> linear_n(std::vector<torch::Tensor> st, std::vector<torch::Tensor> sr,
                                     std::vector<torch::Tensor> si, std::vector<torch::Tensor> so, int code, double unit,
-                                    int rot_out, std::vector<torch::Tensor> x, int kind) {
+                                    int rot_out, std::vector<torch::Tensor> x, int kind, bool f32,
+                                    c10::optional<torch::Tensor> op) {
   const int n = int(st.size()), M = int(x[0].size(0));
   std::vector<P::FitqLin> w(n);
   std::vector<const P::FitqLin*> wp(n);
   std::vector<torch::Tensor> y(n);
   P::FitqCall c[4];
   TORCH_CHECK(n >= 1 && n <= 4, "1 … 4 members");
+#ifndef PLUS_FITQ_SWITCHES
+  TORCH_CHECK(!f32 && !op, "fp32 out / a given A8 operand: a newer library");
+#endif
   for (int i = 0; i < n; ++i) {
     w[i] = lin(st[i], sr[i], si[i], so[i], code, unit, rot_out), wp[i] = &w[i];
-    y[i] = torch::zeros({M, w[i].out}, x[i].options().dtype(torch::kBFloat16));
+    y[i] = torch::zeros({M, w[i].out}, x[i].options().dtype(f32 ? torch::kFloat32 : torch::kBFloat16));
   }
-  for (int i = 0; i < n; ++i)
+  for (int i = 0; i < n; ++i) {
     c[i] = P::FitqCall{&w[i], reinterpret_cast<const bf16*>(x[i].data_ptr()), int(x[i].stride(0)),
-                       reinterpret_cast<bf16*>(y[i].data_ptr()), 0};
+                       f32 ? nullptr : reinterpret_cast<bf16*>(y[i].data_ptr()), 0};
+#ifdef PLUS_FITQ_SWITCHES
+    if (f32) c[i].yf = reinterpret_cast<float*>(y[i].data_ptr());
+#endif
+  }
   auto ws = torch::empty({int64_t(P::fitq_ws_bytes_n(wp.data(), n, M)) + 256}, x[0].options().dtype(torch::kUInt8));
+#ifdef PLUS_FITQ_SWITCHES
+  P::FitqOp8 o8{};
+  if (op) o8 = P::FitqOp8{op->data_ptr(), int(op->stride(0))};  // (uint8 [M][row bytes]: the packed A8 operand)
+  if (!P::fitq_linear_n(c, n, kind, M, cur(), ws.data_ptr(), op ? &o8 : nullptr)) return {};
+#else
   if (!P::fitq_linear_n(c, n, kind, M, cur(), ws.data_ptr())) return {};
+#endif
   return y;
 }
+#ifdef PLUS_FITQ_SWITCHES  // (a library newer than common-1.6.41)
+// ms a call of one fitq_linear_n prompt chunk (kind 1) on a given packed A8 operand op (the engine's q ‖ k ‖ v ‖ gate
+// and gate ‖ up after a boundary): members of one code, bf16 or fp32 (f32) out — the decode cache warm after the
+// first calls
+double bench_op(std::vector<torch::Tensor> st, std::vector<torch::Tensor> sr, std::vector<torch::Tensor> si,
+                std::vector<torch::Tensor> so, int code, double unit, int rot_out, torch::Tensor x, bool f32,
+                torch::Tensor op, int iters) {
+  const int n = int(st.size()), M = int(x.size(0));
+  std::vector<P::FitqLin> w(n);
+  std::vector<const P::FitqLin*> wp(n);
+  std::vector<torch::Tensor> y(n);
+  P::FitqCall c[4];
+  TORCH_CHECK(n >= 2 && n <= 4, "2 … 4 members");
+  for (int i = 0; i < n; ++i) {
+    w[i] = lin(st[i], sr[i], si[i], so[i], code, unit, rot_out), wp[i] = &w[i];
+    y[i] = torch::zeros({M, w[i].out}, x.options().dtype(f32 ? torch::kFloat32 : torch::kBFloat16));
+    c[i] = P::FitqCall{&w[i], reinterpret_cast<const bf16*>(x.data_ptr()), int(x.stride(0)),
+                       f32 ? nullptr : reinterpret_cast<bf16*>(y[i].data_ptr()), 0};
+    if (f32) c[i].yf = reinterpret_cast<float*>(y[i].data_ptr());
+  }
+  auto ws = torch::empty({int64_t(P::fitq_ws_bytes_n(wp.data(), n, M)) + 256}, x.options().dtype(torch::kUInt8));
+  const P::FitqOp8 o8{op.data_ptr(), int(op.stride(0))};
+  auto s = cur();
+  for (int i = 0; i < 3; ++i) TORCH_CHECK(P::fitq_linear_n(c, n, 1, M, s, ws.data_ptr(), &o8), "not taken");
+  cudaEvent_t a, b;
+  cudaEventCreate(&a), cudaEventCreate(&b);
+  cudaEventRecord(a, s);
+  for (int i = 0; i < iters; ++i) P::fitq_linear_n(c, n, 1, M, s, ws.data_ptr(), &o8);
+  cudaEventRecord(b, s);
+  cudaEventSynchronize(b);
+  float ms = 0.f;
+  cudaEventElapsedTime(&ms, a, b);
+  cudaEventDestroy(a), cudaEventDestroy(b);
+  return double(ms) / iters;
+}
+#endif
 // ms an iteration of a timed loop over G groups of n members (st … so: G·n entries, group g = entries g·n … g·n + n − 1;
 // one code / unit / rot_out): iteration i runs group i % G — as one fitq_linear_n call (use_n) or its members'
 // fitq_linear calls in turn (bf16 out, each its own y) — so with G · group bytes ≫ L2 every call reads its weights
@@ -211,10 +271,39 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("set_model", [](bool pdl, bool a8) { PLUS_NS::fitqd_set_model(pdl, a8); });
   m.def("force", [](int k) { PLUS_NS::fitq_test_force(k); });
   m.def("set_dk", [](bool on) { PLUS_NS::fitqd_set_dk(on); });
+#ifdef PLUS_FITQ_SWITCHES  // (the calls of a library newer than common-1.6.41)
+  m.def("set_pf8n", [](bool on) { PLUS_NS::fitqd_set_pf8n(on); });
+  m.def("bench_op", &bench_op);
+  m.def("set_dk64", [](bool on) { PLUS_NS::fitqd_set_dk64(on); });
+  m.def("set_dkf", [](bool on, bool dk128) { PLUS_NS::fitqd_set_dkf(on, dk128); });
+  m.def("set_dcs", [](bool on) { PLUS_NS::fitqd_set_dcs(on); });
+  m.def("set_dsw", [](bool on) { PLUS_NS::fitqd_set_dsw(on); });
+  m.def("set_a8_xr", [](bool on) { PLUS_NS::fitqd_set_a8_xr(on); });
+  m.def("set_dws", [](bool on) { PLUS_NS::fitqd_set_dws(on); });
+  m.def("test_ws", [](int ko, int pfa) { PLUS_NS::fitq_test_ws(ko, pfa); });
+  m.def("probe_seq", [](std::vector<torch::Tensor> st, int iters) {
+    std::vector<const void*> p;
+    std::vector<long> b;
+    for (auto& t : st) p.push_back(t.data_ptr()), b.push_back(long(t.numel()) * t.element_size());
+    return PLUS_NS::fitqd_probe_seq(p, b, iters, cur());
+  });
+  m.def("probe_pat", [](std::vector<torch::Tensor> st, int pb, int kpc, int tma, int iters) {
+    std::vector<const void*> p;
+    for (auto& t : st) p.push_back(t.data_ptr());
+    const long kb = long(st[0].size(1)) * st[0].size(2) * 4;
+    return PLUS_NS::fitqd_probe_pat(p, kb, int(st[0].size(0)), pb, kpc, tma, iters, cur());
+  });
+#endif
   m.def("test_dk", [](int pf, int pfa) { PLUS_NS::fitq_test_dk(pf, pfa); });
+#ifdef PLUS_FITQ_SWITCHES
+  m.def("test_ring", [](int n) { PLUS_NS::fitq_test_ring(n); });
+  m.def("test_cfg", [](int mtb, int mb, int lv) { PLUS_NS::fitq_test_cfg(mtb, mb, lv); });
+#endif
   m.def("dcache", [](int64_t bytes) { PLUS_NS::fitq_dcache_init(size_t(bytes), cur()); });
   m.def("dcache_clear", [] { PLUS_NS::fitq_dcache_clear(); });
-  m.def("linear_n", &linear_n);
+  m.def("linear_n", &linear_n, py::arg("st"), py::arg("sr"), py::arg("si"), py::arg("so"), py::arg("code"),
+        py::arg("unit"), py::arg("rot_out"), py::arg("x"), py::arg("kind"), py::arg("f32") = false,
+        py::arg("op") = py::none());
   m.def("bench_n", &bench_n);
   m.def("init", [] { PLUS_NS::fitq_init(); });
 }

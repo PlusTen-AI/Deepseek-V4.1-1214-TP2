@@ -5,15 +5,23 @@ are valid tiles; random s_row, signs; the pack's units), against an independent 
   A16       the decode kernel (M 1 / 4 / 16 / 40, with and without a workspace) and the GEMM (forced at those M, and at
             M 200): every row bit-equal across kernels, M and workspace; bf16 / acc / ldy forms = the fp32 result's;
             vs an fp64 reference of the dequantized matrix on the kernels' xh: max |Δ| / max |ref| (reported)
-  A8        quant8 (a, s, S) == a numpy reference on the kernels' xh (bit); y == a numpy emulation of the A8 contract
-            (fitq_dense.h; exact int sums, fp32 fma chains with one rounding) — decode and GEMM kernels (bit)
+  A8        quant8 (a, s, S) == a numpy reference (FORMAT.md §4) on the fp32 x_rot, made here in rot128's order
+            (fp16 of it == the kernels' xh, bit) under FitqModel::a8_xr, and on xh itself without it (the default); y == a numpy emulation of the A8 contract (fitq_dense.h; exact int
+            sums, fp32 fma chains with one rounding) — decode and GEMM kernels (bit)
   dk        FitqModel::dk's kernels (P1401: rot_n → gemm_n → fin_n; forced, both GEMM configs, no L2 prefetch, every
             output mode) at M 1 / 4 / 16 == the decode kernel's rows (bit); fitq_linear_n's members == their own calls
   --time    ms a call (cudaEvent loop) of the decode (M 4, 16) and prefill (M 4096) kernels at Flash's shapes, A16 and
             A8, against the floors (decode: bytes / 237 GB/s; prefill: FLOPs / 103 TFLOPS f16, 206 int8)
   --dk-time the decode kernel vs dk's at Flash's TP2 trunk shapes (rank slices; the GDP input and DSA q | k | v as their
             groups: separate calls vs one fitq_linear_n), M 1 / 4 / 16, weights cold (copies cycled past L2)
-  node, dev container:  python3 engine/tests/test_fitqd.py --fitq2 <dir with fitq2.py> [--time]"""
+  --glim    P1410 (FitqModel::pf8n) at Muse Glimmer's TP2 A8 prompt member sets, M 2048 / 4096 / 8192: y off == on
+            (bits) and ms a call off / on vs the int8 floor (only this section)
+  --codes   only these codes' linears (comma list; the fq5 fitq_linear_n plumbing skipped unless fq5 is named)
+  --time-codes  with --time: ms at Muse Glimmer's TP2 gate / up shape (6656 → 9984) for these codes instead of Flash's
+            shapes (any --codes)
+  q of a code fitq2.py lacks (fq2p5, fq3, fq4, fq4p5, fq5p5): tests/fitq_cpu.cpp (fitq_codec.h on the host compiler;
+  matched to FITQ v2.0.2's reader on the Mac: test_fitq_cpu.py --fitq)
+  node, dev container:  python3 engine/tests/test_fitqd.py --fitq2 <dir with fitq2.py> [--codes …] [--time]"""
 import argparse
 import math
 import os
@@ -27,7 +35,25 @@ sys.path.insert(0, HERE)
 import ext  # noqa: E402
 
 CODES = {"fq3p5": (0x87, 28, 21.0, 0.14546477794647217, False), "fq5": (0x8A, 40, 114.5, 0.033017490059137344, True),
-         "fq6": (0x8C, 48, 120.0, 0.0354977548122406, True)}
+         "fq6": (0x8C, 48, 120.0, 0.0354977548122406, True),
+         # FORMAT.md v2.0's default units (the kernels take the record's)
+         "fq2p5": (0x85, 20, 22.5, 0.13025465607643127, False), "fq3": (0x86, 24, 19.0, 0.14904826879501343, False),
+         "fq4": (0x88, 32, 28.5, 0.12019883841276169, False), "fq4p5": (0x89, 36, 28.5, 0.12347698956727982, False),
+         "fq5p5": (0x8B, 44, 97.5, 0.03854004666209221, True)}
+_CPU = []  # the host decode harness (tests/fitq_cpu.cpp), built at the first code fitq2.py lacks
+
+
+def decode_kn(F2, st, code):
+    """q [K, N] int64 (row k, column n) of streams st [K/16, N/16, W] (CPU int32): fitq2.py's decode_q, or for a code it
+    lacks the host build of fitq_codec.h (test_fitq_cpu.py)"""
+    KT, NT, W = st.shape
+    if code in F2.CODES:
+        q = F2.decode_q(st.to(torch.int64).reshape(-1, W) & 0xFFFFFFFF, code)                  # [tiles, 256]
+        return q.reshape(KT, NT, 16, 16).permute(0, 3, 1, 2).reshape(16 * KT, 16 * NT).numpy().astype(np.int64)
+    import test_fitq_cpu as FC
+    if not _CPU:
+        _CPU.append(FC.build())
+    return FC.codec_q(_CPU[0], code, st.numpy().view(np.uint32))
 KHAD = np.float32(0.088388347648)
 
 
@@ -71,9 +97,7 @@ class Lin:
         self.si = (torch.randint(0, 2, (K,), generator=gen) * 2 - 1).half().cuda()
         self.so = (torch.randint(0, 2, (N,), generator=gen) * 2 - 1).half().cuda() if rot_out > 1 else \
             torch.empty(0, dtype=torch.half, device="cuda")
-        q = F2.decode_q(self.st.cpu().to(torch.int64).reshape(-1, W) & 0xFFFFFFFF, code)       # [tiles, 256]
-        q = q.reshape(K // 16, N // 16, 16, 16).permute(0, 3, 1, 2).reshape(K, N)               # [k, n] (tile row = n)
-        self.q = q.numpy().astype(np.int64)
+        self.q = decode_kn(F2, self.st.cpu(), code)                                            # [k, n] (tile row = n)
 
     def args(self):
         return (self.st, self.sr, self.si, self.so, self.cv, self.unit, self.rot_out)
@@ -89,16 +113,40 @@ def main():
                     "(default: ≥ 96 MB) — the engine's spread of weights over many allocations (40 layers)")
     ap.add_argument("--pf-time", action="store_true", help="prompt-chunk ms only (A8 GEMM at Flash's shapes, the GDP "
                     "input's four as one call vs four)")
+    ap.add_argument("--codes", default="", help="only these codes (comma list)")
+    ap.add_argument("--glim", action="store_true", help="P1410 at Muse Glimmer's shapes only (bits off == on, ms)")
+    ap.add_argument("--time-codes", default="", help="--time at Glimmer's 6656 → 9984 for these codes (comma list)")
     a = ap.parse_args()
     sys.path.insert(0, a.fitq2)
     import fitq2 as F2
     X = ext.load("fitqd", ["tests/bind/fitqd_k.cu"])
     X.init()
+    X.set_a8_xr(True)  # (the A8 form of the sections below: FORMAT.md §4's x_rot, as Muse Glimmer sets it)
     X.dcache(160 << 20)  # the A8 prompt decode cache (force 11 below: through it at any M; the GEMM ≥ 1024 rows)
     gen = torch.Generator().manual_seed(7)
     bad = []
+    if a.glim:
+        glim(X, bad)
+        print("PASS" if not bad else "FAIL:\n  " + "\n  ".join(bad))
+        sys.exit(1 if bad else 0)
     shapes = [("fq3p5", 1536, 256, 128), ("fq3p5", 3072, 128, 128), ("fq5", 5632, 384, 128), ("fq6", 5632, 128, 128),
-              ("fq6", 5632, 256, 1), ("fq5", 1280, 256, 128), ("fq5", 3584, 128, 128)]
+              ("fq6", 5632, 256, 1), ("fq5", 1280, 256, 128), ("fq5", 3584, 128, 128),
+              # the codes of Muse Glimmer's FITQ pack (TP2 rank shapes: hidden 6656, FFN 9984 a rank; K1024 splits with a
+              # short last one at 6656), the head form once
+              ("fq2p5", 1536, 256, 1), ("fq3", 2048, 256, 128), ("fq4", 6656, 256, 128), ("fq4p5", 6656, 128, 128),
+              ("fq5p5", 9984, 128, 128), ("fq5p5", 2048, 384, 128),
+              # in past 16384 (the former cap; Muse Glimmer TP1's down_proj 19968: 20 K1024 splits, the last short)
+              ("fq4", 19968, 256, 128),
+              # heads (rot_out 1) whose out is a multiple of 16, not of 128 (a short last column block: 1 / 4 of 8 tiles;
+              # Muse Glimmer's vocabulary 202048 unpadded)
+              ("fq6", 1536, 400, 1), ("fq5p5", 3072, 448, 1)]
+    codes = [c for c in a.codes.split(",") if c]
+    tcodes = [c for c in a.time_codes.split(",") if c]
+    for c in codes + tcodes:
+        if c not in CODES:
+            ap.error(f"--codes {c}: one of {', '.join(CODES)}")
+    if codes:
+        shapes = [sh for sh in shapes if sh[0] in codes]
     Ms = [1, 4, 16, 40]
     for code, K, N, ro in shapes:
         L = Lin(F2, code, K, N, ro, gen)
@@ -194,47 +242,61 @@ def main():
             bad.append(f"{tag} A16: {', '.join(diff)}")
         print(f"{tag:26s} q−c {'=' if np.array_equal(qc, (L.q - L.c).astype(np.float32)) else '≠'}  A16 rows "
               f"{'= across kernels / M / ws / modes' if not diff else 'DIFFER'}  max|Δ|/max|ref| {err:.2e}")
-        # ---- A8
-        X.set_model(True, True)
-        a8, s8, S8 = (t.cpu().numpy() for t in X.quant8(*L.args(), x))
-        xb = xh.astype(np.float32).reshape(200, K // 128, 128)
-        amax = np.maximum(np.abs(xb).max(-1), np.float32(1e-8)).astype(np.float32)
-        inv = (np.float32(127.0) / amax).astype(np.float32)
-        ar = np.rint((xb * inv[..., None]).astype(np.float32)).astype(np.int64)
-        sr_ = (amax / np.float32(127.0)).astype(np.float32)
-        sa = ar.sum(-1)
-        ch = np.zeros((200, 32), np.float32)
-        for kb in range(K // 128):
-            ch[:, kb % 32] = fma32(sr_[:, kb], sa[:, kb].astype(np.float32), ch[:, kb % 32])
-        for i in range(5):
-            ch = (ch + ch[:, np.arange(32) ^ (1 << i)]).astype(np.float32)
-        Sr = ch[:, 0]
-        e8 = [n for n, ok in (("a", np.array_equal(a8.astype(np.int64), ar.reshape(200, K))),
-                              ("s", np.array_equal(s8, sr_)), ("S", np.array_equal(S8, Sr))) if not ok]
-        q8 = L.q - 128 if L.wide else L.q
-        c8 = np.float32(L.c - 128 if L.wide else L.c)
-        acc = np.einsum("mbk,bkn->mbn", ar.astype(np.float64), q8.reshape(K // 128, 128, N).astype(np.float64))
-        acc32 = acc.astype(np.float32)
-        tot = np.zeros((200, N), np.float32)
-        for sp in range((K + 1023) // 1024):
-            t = np.zeros((200, N), np.float32)
-            for kb in range(8 * sp, min(8 * sp + 8, K // 128)):
-                t = fma32(acc32[:, kb, :], sr_[:, kb:kb + 1], t)
-            tot = (tot + t).astype(np.float32)
-        v = fma32(-c8, Sr[:, None], tot)
-        z = (v * f[None, :]).astype(np.float32)
-        if ro > 1:
-            z = ((fwht_f32(z) * KHAD).astype(np.float32) * so[None, :]).astype(np.float32)
-        d8 = []
-        for M, force in ((200, 0), (16, 0), (4, 0), (16, 2), (200, 1), (200, 7), (200, 11), (16, 11)):
-            X.force(force)
-            y = X.linear(*L.args(), x[:M], 0, None, 0, True, 0).cpu().numpy()
-            if not np.array_equal(y, z[:M]):
-                d8.append(f"M {M} kernel {force} ({int((y != z[:M]).sum())} differ, max {np.abs(y - z[:M]).max():.3g})")
-        X.force(0)
-        if e8 or d8:
-            bad.append(f"{tag} A8: operand {e8} y {d8}")
-        print(f"{tag:26s} A8 operand {'=' if not e8 else e8}  y {'= the contract (dec + GEMM)' if not d8 else d8}")
+        # ---- A8  — FitqModel::a8_xr on (FORMAT.md §4's fp32 x_rot) and off (xh, the default)
+        for xform in ("xr", "xh"):
+            X.set_model(True, True)
+            X.set_a8_xr(xform == "xr")
+            a8, s8, S8 = (t.cpu().numpy() for t in X.quant8(*L.args(), x))
+            # the fp32 x_rot (rot128f): x · σ_in, fwht128's butterflies, · kHad — each fp32-rounded; fp16 of it = xh
+            xr = (fwht_f32((x.float().cpu().numpy() * L.si.float().cpu().numpy()[None, :]).astype(np.float32)) *
+                  KHAD).astype(np.float32)
+            if not np.array_equal(xr.astype(np.float16).astype(np.float64), xh):
+                bad.append(f"{tag}: host x_rot's fp16 ≠ the kernels' xh at {int((xr.astype(np.float16) != xh).sum())}")
+            xa = xr if xform == "xr" else xr.astype(np.float16).astype(np.float32)  # (xh: the default form)
+            xb = xa.reshape(200, K // 128, 128)
+            amax = np.maximum(np.abs(xb).max(-1), np.float32(1e-8)).astype(np.float32)
+            inv = (np.float32(127.0) / amax).astype(np.float32)
+            ar = np.rint((xb * inv[..., None]).astype(np.float32)).astype(np.int64)
+            sr_ = (amax / np.float32(127.0)).astype(np.float32)
+            sa = ar.sum(-1)
+            ch = np.zeros((200, 32), np.float32)
+            for kb in range(K // 128):
+                ch[:, kb % 32] = fma32(sr_[:, kb], sa[:, kb].astype(np.float32), ch[:, kb % 32])
+            for i in range(5):
+                ch = (ch + ch[:, np.arange(32) ^ (1 << i)]).astype(np.float32)
+            Sr = ch[:, 0]
+            e8 = [n for n, ok in (("a", np.array_equal(a8.astype(np.int64), ar.reshape(200, K))),
+                                  ("s", np.array_equal(s8, sr_)), ("S", np.array_equal(S8, Sr))) if not ok]
+            q8 = L.q - 128 if L.wide else L.q
+            c8 = np.float32(L.c - 128 if L.wide else L.c)
+            acc = np.einsum("mbk,bkn->mbn", ar.astype(np.float64), q8.reshape(K // 128, 128, N).astype(np.float64))
+            acc32 = acc.astype(np.float32)
+            tot = np.zeros((200, N), np.float32)
+            for sp in range((K + 1023) // 1024):
+                t = np.zeros((200, N), np.float32)
+                for kb in range(8 * sp, min(8 * sp + 8, K // 128)):
+                    t = fma32(acc32[:, kb, :], sr_[:, kb:kb + 1], t)
+                tot = (tot + t).astype(np.float32)
+            v = fma32(-c8, Sr[:, None], tot)
+            z = (v * f[None, :]).astype(np.float32)
+            if ro > 1:
+                z = ((fwht_f32(z) * KHAD).astype(np.float32) * so[None, :]).astype(np.float32)
+            d8 = []
+            for M, force in ((200, 0), (16, 0), (4, 0), (16, 2), (200, 1), (200, 7), (200, 11), (16, 11)):
+                X.force(force)
+                y = X.linear(*L.args(), x[:M], 0, None, 0, True, 0).cpu().numpy()
+                if not np.array_equal(y, z[:M]):
+                    d8.append(f"M {M} kernel {force} ({int((y != z[:M]).sum())} differ, max {np.abs(y - z[:M]).max():.3g})")
+            X.force(0)
+            if e8 or d8:
+                bad.append(f"{tag} A8 {xform}: operand {e8} y {d8}")
+            print(f"{tag:26s} A8 {xform} operand {'=' if not e8 else e8}  y {'= the contract (dec + GEMM)' if not d8 else d8}")
+        X.set_a8_xr(True)
+    if codes and "fq5" not in codes:  # (the fitq_linear_n plumbing below is fq5's)
+        if a.time:
+            bench(X, F2, gen, tcodes)
+        print("PASS" if not bad else "FAIL:\n  " + "\n  ".join(bad))
+        sys.exit(1 if bad else 0)
     # ---- prompt chunks of members on one x and one σ_in (fitq_linear_n, kind 1: the operand made once) == each
     # member's own call, A16 and A8 (fq5 5632 → 384 / 256 / 128, M 200)
     ms_ = [Lin(F2, "fq5", 5632, n, 128, gen) for n in (384, 256, 128)]
@@ -243,22 +305,49 @@ def main():
         m.si = ms_[0].si
     x = (torch.randn(200, 5632, generator=gen) * 2).bfloat16().cuda()
     dn = []
-    for a8, f in ((False, 0), (True, 0), (True, 11)):
+    for a8, f, f32 in ((False, 0, False), (True, 0, False), (True, 11, False), (False, 0, True), (True, 0, True),
+                       (True, 11, True)):  # (f32: fp32 members through FitqCall::yf)
         X.set_model(True, a8)
         X.force(f)
         ys = X.linear_n([m.st for m in ms_], [m.sr for m in ms_], [m.si for m in ms_], [m.so for m in ms_],
-                        ms_[0].cv, ms_[0].unit, 128, [x] * len(ms_), 1)
+                        ms_[0].cv, ms_[0].unit, 128, [x] * len(ms_), 1, f32)
+        tag_ = f"{'A8' if a8 else 'A16'}{' cache' if f else ''}{' fp32' if f32 else ''}"
         if not ys:
-            dn.append(f"{'A8' if a8 else 'A16'} not taken")
+            dn.append(f"{tag_} not taken")
             continue
         X.force(0)
         for i, m in enumerate(ms_):
-            own = X.linear(*m.args(), x, 1, None, 1, True, 0).cpu()
+            own = X.linear(*m.args(), x, 0 if f32 else 1, None, 1, True, 0).cpu()
             if not torch.equal(ys[i].cpu(), own):
-                dn.append(f"{'A8' if a8 else 'A16'}{' cache' if f else ''} member {i}")
+                dn.append(f"{tag_} member {i}")
+    # a given A8 operand (FitqOp8: packed rows [a | s | S] in a wider row, as a boundary kernel writes it into its own
+    # row buffer) == quant_k's: each member == its own A8 call, cached and not
+    X.set_model(True, True)
+    a8_, s8_, S8_ = (t.cpu() for t in X.quant8(*ms_[0].args(), x))
+    nkb_ = 5632 // 128
+    rb = 2 * 5632  # (a bf16 row's bytes: the operand inside x's own row)
+    opb = torch.zeros(200, rb, dtype=torch.uint8)
+    opb[:, :5632] = a8_.view(torch.uint8)
+    opb[:, 5632:5632 + 4 * nkb_] = s8_.contiguous().view(torch.uint8).reshape(200, 4 * nkb_)
+    opb[:, 5632 + 4 * nkb_:5632 + 4 * nkb_ + 4] = S8_.contiguous().view(torch.uint8).reshape(200, 4)
+    opb = opb.cuda()
+    for f in (0, 11):
+        for f32 in (False, True):
+            X.force(f)
+            ys = X.linear_n([m.st for m in ms_], [m.sr for m in ms_], [m.si for m in ms_], [m.so for m in ms_],
+                            ms_[0].cv, ms_[0].unit, 128, [x] * len(ms_), 1, f32, opb)
+            X.force(0)
+            if not ys:
+                dn.append(f"given operand{' cache' if f else ''} not taken")
+                continue
+            for i, m in enumerate(ms_):
+                own = X.linear(*m.args(), x, 0 if f32 else 1, None, 1, True, 0).cpu()
+                if not torch.equal(ys[i].cpu(), own):
+                    dn.append(f"given operand{' cache' if f else ''}{' fp32' if f32 else ''} member {i}")
+    X.set_model(True, False)
     if dn:
         bad.append(f"linear_n prompt chunk: {dn}")
-    print(f"linear_n prompt chunk (3 members, one x / σ_in) {'= the members own calls, A16, A8, A8 cache' if not dn else dn}")
+    print(f"linear_n prompt chunk (3 members, one x / σ_in) {'= the members own calls, A16, A8, A8 cache, bf16 / fp32 out, a given A8 operand' if not dn else dn}")
     X.set_model(True, False)
     # fitq_linear_n: members of one code on their own x (the GDP input's form) == each member's own call
     X.set_dk(True)
@@ -297,7 +386,7 @@ def main():
     if a.pf_time:
         bench_pf(X, gen)
     if a.time:
-        bench(X, F2, gen)
+        bench(X, F2, gen, tcodes)
     print("PASS" if not bad else "FAIL:\n  " + "\n  ".join(bad))
     sys.exit(1 if bad else 0)
 
@@ -393,9 +482,85 @@ def bench_dk(X):
         torch.cuda.empty_cache()
 
 
-def bench(X, F2, gen):
-    """ms a call, once each, at Flash's TP2 shapes (rank's slices) vs floors"""
+def glim(X, bad):
+    """P1410 fitq_pf8n at Muse Glimmer's TP2 A8 prompt-chunk calls (rank slices, the pack's codes): q ‖ k ‖ v ‖ gate
+    (fq5p5 6656 → 2048 / 128 / 128 / 2048, a given packed operand as after a boundary, bf16) and gate ‖ up (fq4 6656 →
+    9984 × 2, a given operand, fp32) as one fitq_linear_n each, down (fq4p5 9984 → 6656, fitq_linear: its quant_k
+    inside, bf16) and o (fq6 2048 → 6656, the same; under the switch through the decode cache) at M 2048 / 4096 / 8192
+    — y off (a gemm8c_k launch a member; o gemm8w_k) == on (gemm8r_k), bit for bit; ms a call (cache warm; o on cold
+    too) vs the int8 floor 2·M·K·N / 206 TOPS"""
+    X.set_model(True, True)
+    X.dcache(480 << 20)
+
+    def mk(code, K, N, si=None):
+        cv, W, c, unit, wide = CODES[code]
+        st = torch.randint(-2**31, 2**31 - 1, (K // 16, N // 16, W), dtype=torch.int32, device="cuda")
+        sr = torch.rand(N, device="cuda") * 0.02 + 0.005
+        si = si if si is not None else (torch.randint(0, 2, (K,), device="cuda") * 2 - 1).half()
+        so = (torch.randint(0, 2, (N,), device="cuda") * 2 - 1).half()
+        return st, sr, si, so, cv, unit
+
+    def packed(L, x):  # the boundary's operand form: rows [a | s | S] inside a bf16 row's bytes
+        M, K = x.shape
+        a8_, s8_, S8_ = X.quant8(L[0], L[1], L[2], L[3], L[4], L[5], 128, x)
+        nkb = K // 128
+        opb = torch.zeros(M, 2 * K, dtype=torch.uint8, device="cuda")
+        opb[:, :K] = a8_.view(torch.uint8)
+        opb[:, K:K + 4 * nkb] = s8_.contiguous().view(torch.uint8).reshape(M, 4 * nkb)
+        opb[:, K + 4 * nkb:K + 4 * nkb + 4] = S8_.contiguous().view(torch.uint8).reshape(M, 4)
+        return opb
+
+    sig = lambda: (torch.randint(0, 2, (6656,), device="cuda") * 2 - 1).half()  # noqa: E731
+    si_a, si_f = sig(), sig()
+    qkvg = [mk("fq5p5", 6656, n, si_a) for n in (2048, 128, 128, 2048)]
+    gu = [mk("fq4", 6656, 9984, si_f) for _ in range(2)]
+    down, o = mk("fq4p5", 9984, 6656), mk("fq6", 2048, 6656)
+    for M in (2048, 4096, 8192):
+        x6 = (torch.randn(M, 6656, device="cuda") * 2).bfloat16()
+        cases = []
+        for name, L, f32 in (("q|k|v|gate", qkvg, False), ("gate|up", gu, True)):
+            op = packed(L[0], x6)
+            args = ([l[0] for l in L], [l[1] for l in L], [l[2] for l in L], [l[3] for l in L], L[0][4], L[0][5], 128)
+            N = sum(l[0].shape[1] * 16 for l in L)
+            cases.append((name, 6656, N, ((False, 0), (True, 0)),
+                          lambda args=args, op=op, f32=f32: X.linear_n(*args, [x6] * len(args[0]), 1, f32, op),
+                          lambda it, args=args, op=op, f32=f32: X.bench_op(*args, x6, f32, op, it), None))
+        for name, L, K, arms in (("down", down, 9984, ((False, 0), (True, 0))), ("o", o, 2048, ((False, 0), (True, 0)))):
+            x = (torch.randn(M, K, device="cuda") * 2).bfloat16()
+            cases.append((name, K, 6656, arms, lambda L=L, x=x: [X.linear(*L, 128, x, 1, None, 1, True, 0)],
+                          lambda it, L=L, x=x: X.bench(*L, 128, x, 1, 1, it),
+                          (lambda it, L=L, x=x: X.bench_cold(*L, 128, x, 1, 1, it)) if name == "o" else None))
+        for name, K, N, arms, run, tm, cold in cases:
+            it = max(3, int(40 * 2048 / M))
+            ys, ts = [], []
+            for on, f in arms:
+                X.set_pf8n(on)
+                X.force(f)
+                X.dcache_clear()
+                ys.append([t.cpu() for t in run()])
+                ts.append(tm(it))
+            tc = cold(max(3, it // 4)) if cold else None  # (the last arm's switches: o on, through the cache)
+            X.force(0)
+            X.set_pf8n(False)
+            same = [len(ys[0]) == len(y) and all(torch.equal(p, q) for p, q in zip(ys[0], y)) for y in ys[1:]]
+            if not all(same):
+                bad.append(f"P1410 {name} M {M}: y off != on {same}")
+            fl = 2 * M * K * N / 206e12 * 1e3
+            more = f" · on cold {tc:7.4f} (4-lane mean {(tc + 3 * ts[1]) / 4 / fl:.2f}×)" if tc else ""
+            print(f"glim {name:10s} {K:5d}→{N:5d} M {M:4d}: off {ts[0]:7.4f} → on {ts[1]:7.4f} ms ({ts[0] / fl:.2f}× → "
+                  f"{ts[1] / fl:.2f}×){more}  floor {fl:7.4f}  y {'== (bits)' if all(same) else 'DIFFERS ' + str(same)}",
+                  flush=True)
+        del x6
+        torch.cuda.empty_cache()
+    X.set_model(True, False)
+
+
+def bench(X, F2, gen, codes=()):
+    """ms a call, once each, at Flash's TP2 shapes (rank's slices) vs floors — or, codes named, at Muse Glimmer's TP2
+    gate / up rank shape (6656 → 9984) for each"""
     cases = [("fq5", 5632, 7680, 128), ("fq5", 7680, 5632, 128), ("fq6", 5632, 131072, 1), ("fq3p5", 1536, 3584, 128)]
+    if codes:
+        cases = [(c, 6656, 9984, 128) for c in codes]
     for code, K, N, ro in cases:
         L = Lin.__new__(Lin)
         L.code, L.K, L.N, L.rot_out = code, K, N, ro

@@ -1,27 +1,30 @@
 // fitq_dense.h — the FITQ 2.0 dense linear library: y = x · Wᵀ for one rank's slice of a linear stored the FITQ 2.0 way
 // (Mia-AiLab's NemoChonk-Flash FITQ2 3.5 pack, HF @382e7a98: streams U32 [K/16, N/16, W] input-major tiles, s_row F32
-// [N], one fp32 unit a record, sign_in / out_signs bit records, Hadamard 128 in, 128 or 1 out). Codes fq3p5 / fq5 / fq6
-// (the format policy: kernels/expert/fmt_fitq.cuh — the tile decode into mma.m16n8k16 fragments, shared with the expert
-// kernels). Beside the EXL3 library (exl3_dense.h): the same call shapes (step kind, workspace per stream, ldy, bf16 /
+// [N], one fp32 unit a record, sign_in / out_signs bit records, Hadamard 128 in, 128 or 1 out). Codes fq2p5 / fq3 /
+// fq3p5 / fq4 / fq4p5 / fq5 / fq5p5 / fq6 — FORMAT.md v2.0's V = 4 codes (the format policy: kernels/expert/fmt_fitq.cuh
+// — the tile decode into mma.m16n8k16 fragments, shared with the expert kernels). Beside the EXL3 library (exl3_dense.h): the same call shapes (step kind, workspace per stream, ldy, bf16 /
 // fp32 in and out), its own kernels; the EXL3 files are not touched (their bits: lib_check).
 // Header + impl: a model's kernels/fitq/fitq.cu includes "kernels/fitq/fitq_impl.cuh" once and defines fitq_model()
 // (its switches, from its patches / settings).
 //
-// FITQ 2.0 has no published spec or runtime (FORMAT.md 1.0 is public; Mia's runtime is private). The values are those
-// of quant/m5f/kl/fitq2.py (verified against the pack's fitq_stats wmse to 7–8 digits); the FP32 orders are b12x's
+// The values: FITQ FORMAT.md v2.0 (public 12-24; v2.0.1 / v2.0.2 keep the binary format) — fq3p5 / fq5 / fq6 were first
+// read from Mia's pack (quant/m5f/kl/fitq2.py, the same values; vectors_v2 bit-equal); the FP32 orders are b12x's
 // published SM121 FITQ 2.0 contracts (tpurtell/sparkinfer-glmrt @0089dced: gemm/trellis_linear/_fitq_decode.py A16,
 // _fitq_a8_decode.py + tests/_reference/fitq2_a8_decode.py A8), not Mia's.
 //
 // Math (W = diag(σ_out) · H_out · W̃ · H_in · diag(σ_in), W̃[n, k] = (q[n, k] − c) · unit · s_row[n]; H = H128 / √128):
-//   xh  = fp16( H128(fp32(x) · σ_in) · 2^-3.5 )  per 128-block of k — fmt_exl3.cuh rot128 with σ_in as fp16 ±1 (the
-//         same bits as EXL3's xh of the same x and signs)
+//   xr  = fl( H128(fl(fp32(x) · σ_in)) · 2^-3.5 )  fp32, per 128-block of k — fmt_exl3.cuh rot128's products and
+//         butterflies (fwht128's order) with σ_in as fp16 ±1;  xh = fp16(xr) (rot128: the same bits as EXL3's xh)
 //   A16 (default): per 128-block b of k one fp32 MMA chain (mma.m16n8k16 f16 × f16 → f32; q − c exact in fp16) over
 //         its 8 k16 tiles from +0: acc_b[n] = Σ xh[k] · (q[n, k] − c); per K1024 split s (blocks 8s … 8s + 7)
 //         T_s = ((+0 + acc_8s) + acc_8s+1) + …; v = ((+0 + T_0) + T_1) + …
-//   A8 (FitqModel::a8 = server.fitq_act "a8", or a8_pf "a8_prefill" for the prompt-chunk kind; lossy, off by default):
-//         per (row, 128-block) of xh: amax = max(max |xh|, 1e-8),
-//         a = rne(xh · fl(127 / amax)) (int8), s = fl(amax / 127); weights int8 = q (fq3p5) or q − 128 (q ^ 0x80: fq5,
-//         fq6; centre c − 128); acc_b = Σ a · q8 exact in int32 (mma.m16n8k32 s8 × s8); T_s = fma chain
+//   A8 (FitqModel::a8 = server.fitq_act "a8", or a8_pf "a8_prefill" for the prompt-chunk kind; off by default):
+//         block-128 A8 on xa = xh (default) or, with FitqModel::a8_xr, FORMAT.md §4's fp32 x_rot xa = xr — per (row,
+//         128-block): amax = max(max |xa|, 1e-8), a = rne(fl(xa · fl(127 / amax))) (int8; |·| ≤ 127, the spec's clamp a
+//         no-op), s = fl(amax / 127);
+//         weights int8 = q (fq2p5 … fq4p5, q ≤ 57) or q − 128
+//         (q ^ 0x80: fq5, fq5p5, fq6; centre c − 128 — FORMAT.md §2.2); acc_b = Σ a · q8 exact in int32
+//         (mma.m16n8k32 s8 × s8); T_s = fma chain
 //         fma(fl(acc_b), s_b, ·) from +0 ascending in the split; v = ((+0 + T_0) + T_1) + …; S = Σ_b s_b · fl(Σa_b) as
 //         b12x: 32 chains j (fma over blocks j, j + 32, … from +0) then the xor butterfly 1, 2, 4, 8, 16 (lane 0);
 //         v = fma(−c8, S, v) (c8 = c or c − 128; skipped when 0)
@@ -34,10 +37,15 @@
 //
 // TP slices: as EXL3 — an input split is a pointer offset (streams rows, σ_in; in/16 tile rows of a k block are
 // contiguous), an output split is copied at load into its own [in/16][out_rank/16][W] buffer (s_row, σ_out sliced). Cuts
-// at multiples of 128 (the Hadamard blocks); a rank's width need not be an even split (core/weights.h rng<k>).
-// Requirements: in, out multiples of 128, in ≤ 16384; x 16-byte aligned, ldx % 4 == 0; y [M, ldy] (ldy 0 = out, else
+// at multiples of 128 (the Hadamard blocks; an output cut of a rot_out 1 linear at any multiple of 16: rng1 bounds are
+// in tiles); a rank's width need not be an even split (core/weights.h rng<k>).
+// Requirements: in a multiple of 128 (any in: ⌈in/1024⌉ K1024 splits, the last one short when in % 1024 ≠ 0); out a
+// multiple of 128, or of 16 at rot_out 1 (the head: e.g. a vocabulary of 202048 as it is — the last 128-column block
+// short, its missing tiles neither read nor stored; fitq_linear_n's dk members still need 128); x 16-byte aligned, ldx % 4 == 0; y [M, ldy] (ldy 0 = out, else
 // ≥ out and % 4 == 0), 16-byte aligned (fp32) / 8-byte (bf16); streams 16-byte aligned; M ≥ 0.
 #pragma once
+// (the test bindings' guard: switches newer than common-1.6.41 — dk64 … pf8n, dws, a8_xr)
+#define PLUS_FITQ_SWITCHES 2
 #include <cuda_fp16.h>
 #include <cstddef>
 #include <cstdint>
@@ -48,17 +56,21 @@ namespace PLUS_NS {
 
 // FITQ 2.0 codes (the manifest's "code"): value = 0x80 | 2·bits — never equal to an EXL3 width (K2 4 … 10), so an
 // expert table may hold either (kernels/moe with_k2)
-enum FitqCode : int { kFitqFq3p5 = 0x87, kFitqFq5 = 0x8A, kFitqFq6 = 0x8C };
-int fitq_code(const char* name);  // "fq3p5" / "fq5" / "fq6" → its FitqCode; any other name → 0
-int fitq_words(int code);         // uint32 words of one 16×16 tile: 28 / 40 / 48 (0: not a code)
-float fitq_centre(int code);      // c: 21.0 / 114.5 / 120.0
+enum FitqCode : int {
+  kFitqFq2p5 = 0x85, kFitqFq3 = 0x86, kFitqFq3p5 = 0x87, kFitqFq4 = 0x88,
+  kFitqFq4p5 = 0x89, kFitqFq5 = 0x8A, kFitqFq5p5 = 0x8B, kFitqFq6 = 0x8C
+};
+int fitq_code(const char* name);  // "fq2p5" … "fq6" → its FitqCode; any other name → 0
+int fitq_words(int code);         // uint32 words of one 16×16 tile: fq2p5 20, fq3 24, fq3p5 28, fq4 32, fq4p5 36, fq5 40,
+                                  // fq5p5 44, fq6 48 (0: not a code)
+float fitq_centre(int code);      // c: 22.5, 19.0, 21.0, 28.5, 28.5, 114.5, 97.5, 120.0 (the same order)
 // host: a signs record's bits (U32, 1.0 §5.5: element i = bit i % 32 of word i / 32) → fp16 ±1 (bit 1 → −1), elements
 // [i0, i0 + n) (a rank's slice: i0 its first index)
 void fitq_signs(const uint32_t* bits, int i0, int n, half* out);
 
 // One rank's slice of a FITQ 2.0 linear (in = K, out = N; the record's rot_in is 128).
 struct FitqLin {
-  int in = 0, out = 0;                // this rank's input / output width (multiples of 128)
+  int in = 0, out = 0;                // this rank's input / output width (multiples of 128; out of 16 at rot_out 1)
   int code = 0;                       // FitqCode
   int rot_out = 128;                  // 128, or 1 (the head: no output rotation, sout unused)
   float unit = 0.f;                   // the record's unit (an fp32 value)
@@ -76,6 +88,10 @@ struct FitqModel {
   bool a8 = false;     // server.fitq_act "a8": every call A8 (above) instead of A16
   bool a8_pf = false;  // server.fitq_act "a8_prefill": the prompt-chunk calls (kind kExl3Prefill) A8, every other kind
                        // (verify / draft / decode) A16 — a row's bits then depend on its step kind too
+  // off by default (the A8 operand from xh, the form of common-1.6.41 and before — Mistral 5 Flash's): the A8 operand
+  // from the fp32 x_rot as FORMAT.md §4 writes it (fmt_fitq.cuh rot128f) — other numbers (lossy against xh's A8 by a
+  // rounding less), read only by the A8 calls; an engine switches it with its own gate and golden (Muse Glimmer: on)
+  bool a8_xr = false;
   // off by default (the bits stay the decode kernel's): P1401 fitq_dk — A16 calls of 1 … 32 rows with a workspace and
   // ≤ 16384 outputs by fitq_impl.cuh fdk: the EXL3 P1313 / P1320 form (the rows rotated once by a programmatic-dependent
   // kernel, CTA = column block × K1024 split over 1 or 2 row tiles, the weight stream started before the wait with L2
@@ -83,6 +99,36 @@ struct FitqModel {
   // (more outputs) in dec_k's serial order at 2 … 16 rows and by the prefill GEMM above; fitq_linear_n (several calls
   // of one code as one launch of each) — the same chains: same bits
   bool dk = false;
+  // off by default (gemm8c_k a call or member): P1410 fitq_pf8n — the cached A8 prompt GEMM persistent with warps of
+  // whole rows and the epilogue in registers (gemm8r_k), a fitq_linear_n prompt chunk's members in one launch, the
+  // decode cache at K ≥ 2048 (not 3072) — the same chains: same bits
+  bool pf8n = false;
+  // off by default (the rule above as it is): P1404 fitq_dk64 — with dk, A16 calls of 33 … 64 rows by dk's three-kernel
+  // form too (3 or 4 row tiles a CTA: the weight stream read once for all of them) instead of the decode kernel (16-row
+  // CTAs: the weights read once a row tile) — the same chains: same bits. At 4 row tiles the code's 2-word tiles
+  // (fq4p5 … fq6) take 1 CTA an SM (the chains' registers unspilled), fq4 and below 2
+  bool dk64 = false;
+  // off by default: P1406 fitq_dkf — with dk, the three-kernel form's calls with the finish in the GEMM (fitq_impl.cuh
+  // gemm_nf: a column block's splits side by side, the last CTA of each sums their T from +0 in order and runs the
+  // epilogue; no fin_n) — the same chains and sums: same bits
+  bool dkf = false;
+  // off by default: P1407 fitq_dk128 — with dk + dk64 + dkf, A16 calls of 65 … 128 rows by gemm_nf in 2 row blocks
+  // instead of the prompt GEMM — the same chains: same bits
+  bool dk128 = false;
+  // off by default: P1408 fitq_dcs — with dk, its calls of 17 … 64 rows on 1-word tiles (fq4 and below) and ≥ 64
+  // column blocks by the column-serial form (fitq_impl.cuh gemm_cs: a CTA a column block over every K1024 split in
+  // turn, the total in shared memory — no split partials, no finish launch; dec_k serial's sums) — same bits
+  bool dcs = false;
+  // off by default: P1409 fitq_dsw — with dkf, its calls of 49 … 64 rows with the weights streamed by cp.async into a
+  // shared-memory ring a warp (a tile one copy) and decoded there (FTile::frag16s), and taken there (≥ 3 splits) —
+  // same bits
+  bool dsw = false;
+  // off by default: P1411 fitq_dws — with dk, its calls of ≤ 56 rows in one wave of one CTA an SM over the whole k
+  // (fitq_impl.cuh gemm_wc / gemm_wt: dec_k serial's sums — no split partials —, a producer warp's bulk copies of the
+  // CTA's k rows and the A fragments into a shared-memory ring, a consumer warp a column tile decoding from it with the
+  // weights as the MMA's M side: ⌈M / 8⌉ MMAs a tile; on the long, wide calls only — ≥ 48 blocks on ≥ 4 K1024 splits:
+  // gemm_wc whole 128-column blocks on ≥ 64 blocks to 40 rows, gemm_wt even runs of tiles on the rest) — same bits
+  bool dws = false;
 };
 FitqModel fitq_model();  // MODEL: kernels/fitq/fitq.cu
 
@@ -120,8 +166,23 @@ struct FitqCall {
   int ldx;
   bf16* y;
   int ldy;
+  // prompt chunks only (kind kExl3Prefill): the member's y as fp32 here instead of y (y then unused) — each bitwise its
+  // own fp32 fitq_linear call (e.g. a gate ‖ up pair whose SwiGLU reads the fp32 halves); other kinds: not taken
+  float* yf = nullptr;
 };
-bool fitq_linear_n(const FitqCall* c, int n, int kind, int M, cudaStream_t s, void* ws);
+// An A8 operand made by the caller (prompt chunks, the A8 form only: kind kExl3Prefill under FitqModel::a8 / a8_pf):
+// row r at base + r · row_bytes = [a: in int8 (natural k order)][s: in / 128 fp32][S: fp32] — FORMAT.md §4 on the fp32
+// x_rot of the members' x and σ_in, as quant_k makes it (the same a, s and S bits: a writer that calls fmt_fitq.cuh
+// rot128f / quant8 a 128-block a warp, S by 32 chains j over the blocks j, j + 32, … from +0 and the xor butterfly 1 …
+// 16), e.g. written by the step's previous boundary kernel into its own row buffer. row_bytes ≥ in + 4 · in / 128 + 4,
+// a multiple of 16; base 16-byte aligned.
+struct FitqOp8 {
+  const void* base;
+  int row_bytes;
+};
+// op (optional, prompt chunks): the members' A8 operand as given (no quant_k launch) — each y bitwise its own call's
+// (the operand is the same bits); not taken (false) without the A8 form, under a forced kernel other than 0 / 2 / 11
+bool fitq_linear_n(const FitqCall* c, int n, int kind, int M, cudaStream_t s, void* ws, const FitqOp8* op = nullptr);
 size_t fitq_ws_bytes_n(const FitqLin* const* w, int n, int M);
 
 // Shared-memory opt-ins of every kernel; call once before any graph capture (calls do it lazily too)
@@ -134,10 +195,14 @@ void fitq_init();
 // bytes 0: none (the default). Size it ≥ the largest set of linears a lane segment calls.
 void fitq_dcache_init(size_t bytes, cudaStream_t s);
 void fitq_dcache_clear();  // (tests: forget every entry)
+// the cache bytes w's prompt-chunk calls of ≥ 2048 rows take (in · out, or 0: K under the cache's floor — 3072, 2048
+// under FitqModel::pf8n): the model's cache size
+size_t fitq_dcache_bytes(const FitqLin& w);
 
 // ---- tests ---------------------------------------------------------------------------------------------------------
 // xh [M, in] fp16 as every A16 path computes it; Q [in, out] fp16 = q − c as the kernels decode it (row k, column n);
-// the A8 operand of x: a [M, in] int8 (natural k order), s [M][in/128] fp32, S [M] fp32 (the centre sum)
+// the A8 operand of x (from xh, or xr under a8_xr): a [M, in] int8 (natural k order), s [M][in/128] fp32, S [M] fp32
+// (the centre sum)
 void fitq_rotate(const FitqLin& w, const bf16* x, int M, int ldx, half* xh, cudaStream_t s);
 void fitq_rotate(const FitqLin& w, const float* x, int M, int ldx, half* xh, cudaStream_t s);
 void fitq_reconstruct(const FitqLin& w, half* q, cudaStream_t s);
@@ -148,10 +213,19 @@ void fitq_quant8(const FitqLin& w, const bf16* x, int M, int ldx, int8_t* a, flo
 // scale fma — timing only); 11 the A8 prompt GEMM through the decode cache at any M and K: same bits; 6 dk's kernels at
 // any of its calls (A16, 1 … 32 rows, ≤ 16384 outputs, ws) in the three-kernel form (rot_n → gemm_n → fin_n), 15 in the
 // fused form (fk_k: one kernel a call), 16 the decode kernel in its serial order (every split in the CTA, no partials,
-// no finish) — whatever FitqModel::dk (fitqd's 7 / 8 renumbered 15 / 16 at the merge with fitqp's 7 / 8)
+// no finish) — whatever FitqModel::dk (fitqd's 7 / 8 renumbered 15 / 16 at the merge with fitqp's 7 / 8); 17 dk's
+// calls by P1406's gemm_nf (the finish in the GEMM) whatever FitqModel::dkf; 25 every one of dk's calls by P1408's
+// gemm_cs whatever FitqModel::dcs; 32 / 33 dk's calls that P1411's gemm_wc (≤ 40 rows) / gemm_wt (≤ 56) can take by
+// it, whatever FitqModel::dws
 void fitq_test_force(int kernel);
 // dk's GEMM config forced (pf: 0 the rule, 8 / 16 tiles a warp ahead) and its L2 prefetch distance (pfa: k rows, < 0
 // the default 4) — the same bits
 void fitq_test_dk(int pf, int pfa);
+void fitq_test_cfg(int mtb, int mb, int lv);  // P1406's row tiles a CTA at most (0: 3) / CTAs an SM at 1 row tile
+                                              // (0: rule) / the shared-memory weight ring (P1409; 0: off)
+void fitq_test_ring(int slots);  // P1406's ring of split slots forced to `slots` (0: the rule) — the same bits
+void fitq_test_ws(int ko, int pfa);  // P1411's gemm_wc knockouts (force 32): 1 no MMA, 2 the stream alone, 5 no consumers
+                                     // and no A copies — timing only, wrong values; P1411's L2 prefetch depth (k rows
+                                     // past the ring, 0 the default) — the same bits
 
 }  // namespace PLUS_NS
