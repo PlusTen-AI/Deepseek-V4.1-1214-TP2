@@ -75,7 +75,7 @@ port = 8888
 # drafts + 1 rows each) and drafts them in one pass, so the round's rows grow with them, not its count. The engine keeps
 # max(slots × (drafts + 1), decode.copy_rows) logit rows (at most 128). The fixed memory per node beside the KV pool by
 # slot count: serve.model.toml (measure: engine/tests/mem_report.py). More requests than slots wait for one.
-slots = 4
+slots = 8
 # Tokens per request at most (prompt + output), up to the model's limit (server/model.py MAX_CONTEXT). With the KV
 # pool (patches.kv_pool, on by default) this costs no memory up front: the caches come from the pool as a request grows
 # (bytes a token on each node: serve.model.toml), and the HTTP front's max_model_len is this or what the whole pool
