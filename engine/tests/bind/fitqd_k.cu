@@ -143,4 +143,22 @@ double fitqd_probe_seq(const std::vector<const void*>& ptrs, const std::vector<l
   return double(ms) / iters;
 }
 #endif  // PLUS_FITQ_SWITCHES
+#if defined(PLUS_FITQ_SWITCHES) && PLUS_FITQ_SWITCHES >= 3
+// test_fitqd.py --glu: P1412's reference — Muse Glimmer's glue swiglu_f32 (models/muse-glimmer-1.5 kernels/glue
+// glue.cu swiglu_f32_k), its kernel and launch copied as they are, on fitq_linear_n's fp32 gate / up halves
+namespace {
+__global__ void swiglu_ref_k(const float* __restrict__ g, const float* __restrict__ u, size_t n, bf16* __restrict__ o) {
+  for (size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < n; i += size_t(gridDim.x) * blockDim.x) {
+    const float x = g[i];
+    o[i] = __float2bfloat16_rn(__fmul_rn(__fdiv_rn(x, __fadd_rn(1.0f, expf(-x))), u[i]));
+  }
+}
+}  // namespace
+void fitqd_swiglu(const float* g, const float* u, size_t n, bf16* out, cudaStream_t s) {
+  if (!n) return;
+  const size_t blocks = std::min<size_t>((n + 255) / 256, 65535);
+  swiglu_ref_k<<<unsigned(blocks), 256, 0, s>>>(g, u, n, out);
+  CUDA_CHECK(cudaGetLastError());
+}
+#endif
 }  // namespace PLUS_NS

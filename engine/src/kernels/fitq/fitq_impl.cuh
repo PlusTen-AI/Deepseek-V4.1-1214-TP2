@@ -28,7 +28,8 @@
 //   gemm8w_k the A8 prefill GEMM: gemm_k's tile and chains, warp-specialized (a producer warpgroup stages a ring of 3
 //            blocks on mbarriers, the 8 consumer warps decode / multiply / scale without a CTA barrier in the loop)
 //   gemm8c_k gemm8w_k on the decode cache's fragments; gemm8r_k (P1410) persistent, warps of whole rows, the epilogue
-//            in registers, the members of a prompt chunk in one launch
+//            in registers, the members of a prompt chunk in one launch (FitqModel::pf_res SMs left free); gemm8r_k<true>
+//            (fitq_glu_n, P1412) a gate ‖ up pair with the SwiGLU in the epilogue
 // Epilogue (one warp a row's 128 columns): v (A8: v = fma(−c8, S, v)), z = v · fl(s_row · unit), rot_out 128: H128 ·
 // 2^-3.5 · σ_out; fp32 / bf16 / += store.
 // Structure after the EXL3 library's fused kernel (exl3_impl.cuh: CTA = column block × group × 16 rows, A fragments in
@@ -2440,11 +2441,25 @@ __global__ void __launch_bounds__(c8k::NTH, 1) gemm8c_k(Args a) {
 struct Args8N {
   Args a[4];
   int n, cb[5];  // member i: the launch's column blocks cb[i] … cb[i + 1] − 1
+  // P1412 (gemm8r_k<true>, fitq_glu_n): a[0] / a[1] a gate ‖ up pair of the same out — gy [M][gldy] bf16 = the SwiGLU
+  // of the pair's fp32 epilogue values; gws the CTAs' scratch (gridDim · kGluWs floats). Unused by gemm8r_k<false>
+  float* gws;
+  bf16* gy;
+  int gldy;
 };
 namespace r8 {
 constexpr int SMEM = c8k::RING + 2 * c8k::ST * 8;
 static_assert(SMEM <= kSmemBlock, "gemm8r smem");
 }  // namespace r8
+// P1412: a CTA's scratch — each consumer thread's 64 fp32 epilogue values of the gate's tile (8 column tiles × 2 × 4),
+// a value i of thread t at [i][t] (coalesced; written and read back by the same thread only)
+constexpr int kGluWs = 64 * c8k::NC;
+// P1412: the SwiGLU of a gate ‖ up pair's fp32 values, fl(fl(g / fl(1 + e^−g)) · u) (bf16 by the store's RN) — expf
+// (libdevice; the engines build every .cu with one set of nvcc flags, no fast math) and IEEE division: Muse Glimmer's
+// glue swiglu_f32 (muse's gate ‖ up epilogue) operation for operation
+__device__ __forceinline__ float glu_f32(float g, float u) {
+  return __fmul_rn(__fdiv_rn(g, __fadd_rn(1.0f, expf(-g))), u);
+}
 __device__ __forceinline__ void tile8(const Args8N& an, int t, int nrb, int per, int& mi, int& nb, int& m0) {
   const int grp = t / per, rb0 = grp * kGemmGroup, gs = min(kGemmGroup, nrb - rb0);
   const int wi = t % per, cbg = wi / gs;
@@ -2458,8 +2473,14 @@ __device__ __forceinline__ void bfly(float& lo, float& hi) {
   const float a = __fadd_rn(lo, hi), b = __fsub_rn(lo, hi);
   lo = a, hi = b;
 }
+// GLU (P1412, fitq_glu_n): a tile is a pair — the gate's column block nb (a[0]) then the up's nb (a[1]) on the same rows,
+// in gemm8c_k's group order over the gate's column blocks; each member's main loop and epilogue operations as below
+// (same bits as each its own member), then the gate's fp32 values to the CTA's scratch, the up's with them through
+// glu_f32 to gy as bf16 (no fp32 output written)
+template <bool GLU>
 __global__ void __launch_bounds__(c8k::NTH, 1) gemm8r_k(const __grid_constant__ Args8N an) {
   using namespace c8k;
+  constexpr int NM = GLU ? 2 : 1;  // members a tile
   extern __shared__ __align__(128) uint4 sm[];
   unsigned char* smb = reinterpret_cast<unsigned char*>(sm);
   auto Aof = [&](int b) { return smb + b * STAGE; };  // a stage: the rows' block | the fragments | the block scales
@@ -2467,7 +2488,8 @@ __global__ void __launch_bounds__(c8k::NTH, 1) gemm8r_k(const __grid_constant__ 
   auto Sof = [&](int b) { return smb + b * STAGE + A_ST + B_ST; };
   uint64_t* full = reinterpret_cast<uint64_t*>(smb + RING);
   uint64_t* empty = full + ST;
-  const int ncb = an.cb[an.n], nrb = cdiv(an.a[0].M, kGemmRows), per = kGemmGroup * ncb, ntile = nrb * ncb;
+  const int ncb = GLU ? an.cb[1] : an.cb[an.n], nrb = cdiv(an.a[0].M, kGemmRows), per = kGemmGroup * ncb,
+            ntile = nrb * ncb;
   const int M = an.a[0].M, in = an.a[0].in, nkb = in / 128;
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   if (tid == 0) {
@@ -2483,8 +2505,11 @@ __global__ void __launch_bounds__(c8k::NTH, 1) gemm8r_k(const __grid_constant__ 
     int b = 0, kg = 0;
     uint32_t ph = 0;
     for (int t = blockIdx.x; t < ntile; t += gridDim.x) {
-      int mi, nb, m0;
-      tile8(an, t, nrb, per, mi, nb, m0);
+      int mt, nb, m0;
+      tile8(an, t, nrb, per, mt, nb, m0);  // (GLU: the gate's column blocks only — mt 0)
+#pragma unroll 1
+      for (int h = 0; h < NM; ++h) {
+      const int mi = GLU ? h : mt;
       const Args& a = an.a[mi];
       const int out = a.out, rb = a.rb8 ? a.rb8 : in, rb8 = a.rb8;
       const uint8_t* a8 = reinterpret_cast<const uint8_t*>(a.a8);
@@ -2516,6 +2541,7 @@ __global__ void __launch_bounds__(c8k::NTH, 1) gemm8r_k(const __grid_constant__ 
           if (kg >= 2 * ST - 1) ph ^= 1u;
         }
       }
+      }
     }
     cp_wait<0>();
     return;
@@ -2527,8 +2553,11 @@ __global__ void __launch_bounds__(c8k::NTH, 1) gemm8r_k(const __grid_constant__ 
   uint32_t ph = 0;
   bool first = true;
   for (int t = blockIdx.x; t < ntile; t += gridDim.x) {
+#pragma unroll 1
+    for (int hm = 0; hm < NM; ++hm) {
     int mi, nb, m0;
     tile8(an, t, nrb, per, mi, nb, m0);
+    if (GLU) mi = hm;
     float tot[8][2][4] = {}, T[8][2][4] = {};  // [column tile][half][j]: rows 16 w + g (j 0, 1), + 8 (j 2, 3)
 #pragma unroll 1
     for (int kb = 0; kb < nkb; ++kb) {
@@ -2585,7 +2614,7 @@ __global__ void __launch_bounds__(c8k::NTH, 1) gemm8r_k(const __grid_constant__ 
       pdl_wait();  // (the epilogue reads the operand's S and writes y)
       first = false;
     }
-    if (t + int(gridDim.x) >= ntile) pdl_launch();
+    if (t + int(gridDim.x) >= ntile && hm == NM - 1) pdl_launch();
     const Args& a = an.a[mi];
     const int r0 = m0 + 16 * warp + g, c0 = nb * 128 + 2 * t4;
     if (a.c8 != 0.f) {  // (rows past M: computed, not stored — the shuffles below need every lane)
@@ -2654,6 +2683,36 @@ __global__ void __launch_bounds__(c8k::NTH, 1) gemm8r_k(const __grid_constant__ 
           x[2] = __fmul_rn(__fmul_rn(x[2], kHad), o0), x[3] = __fmul_rn(__fmul_rn(x[3], kHad), o1);
         }
     }
+    if constexpr (GLU) {  // P1412: the gate's values kept (the CTA's scratch, this thread's slots), the up's stored with them
+      float* ws = an.gws + size_t(blockIdx.x) * kGluWs + tid;
+      if (hm == 0) {
+#pragma unroll
+        for (int ct = 0; ct < 8; ++ct)
+#pragma unroll
+          for (int h = 0; h < 2; ++h)
+#pragma unroll
+            for (int j = 0; j < 4; ++j) __stcg(ws + ((ct * 2 + h) * 4 + j) * NC, tot[ct][h][j]);
+        continue;
+      }
+#pragma unroll
+      for (int rs = 0; rs < 2; ++rs) {
+        const int row = r0 + 8 * rs;
+        if (row >= M) continue;
+#pragma unroll
+        for (int ct = 0; ct < 8; ++ct)
+#pragma unroll
+          for (int h = 0; h < 2; ++h) {
+            const int col = c0 + 16 * ct + 8 * h;
+            if (col >= a.out) continue;
+            const int i = (ct * 2 + h) * 4 + 2 * rs;
+            const float g0 = __ldcg(ws + i * NC), g1 = __ldcg(ws + (i + 1) * NC);
+            const __nv_bfloat162 w =
+                __floats2bfloat162_rn(glu_f32(g0, tot[ct][h][2 * rs]), glu_f32(g1, tot[ct][h][2 * rs + 1]));
+            *reinterpret_cast<__nv_bfloat162*>(an.gy + size_t(row) * an.gldy + col) = w;
+          }
+      }
+      continue;
+    }
 #pragma unroll
     for (int rs = 0; rs < 2; ++rs) {
       const int row = r0 + 8 * rs;
@@ -2678,6 +2737,7 @@ __global__ void __launch_bounds__(c8k::NTH, 1) gemm8r_k(const __grid_constant__ 
             *reinterpret_cast<__nv_bfloat162*>(static_cast<bf16*>(a.y) + at) = w;
           }
         }
+    }
     }
   }
 }
@@ -2731,7 +2791,8 @@ void init_once() {
       opt((const void*)gemm_k<C, false, 3>, GLay<C, false>::SMEM);
       opt((const void*)gemm8w_k<C>, w8::Lay<C>::SMEM), opt((const void*)gemm8w_k<C, 1>, w8::Lay<C>::SMEM);
       opt((const void*)gemm8w_k<C, 2>, w8::Lay<C>::SMEM);
-      opt((const void*)gemm8c_k, c8k::SMEM), opt((const void*)gemm8r_k, r8::SMEM);
+      opt((const void*)gemm8c_k, c8k::SMEM), opt((const void*)gemm8r_k<false>, r8::SMEM);
+      opt((const void*)gemm8r_k<true>, r8::SMEM);
       auto wc = [&](auto jj) {  // (P1411 form 2: up to 99 KB)
         constexpr int J = decltype(jj)::value;
         opt((const void*)fdk::gemm_wc<C, J>, fdk::dws::kSmem);
@@ -2799,13 +2860,38 @@ const uint4* dcache_get(const uint32_t* t, int in, int out, int M, cudaStream_t 
   launch(dk8_k<C>, dim3(cdiv(warps, 8)), dim3(256), 0, s, t, out, in, reinterpret_cast<uint4*>(g_dc.buf + off));
   return reinterpret_cast<const uint4*>(g_dc.buf + off);
 }
+// P1410's persistent grid: one CTA an SM, less FitqModel::pf_res SMs (P4796; at least one CTA)
+int grid8(int tiles) {
+  const int sm = fdk::sms(), res = std::clamp(fitq_model().pf_res, 0, sm - 1);
+  return std::min(tiles, sm - res);
+}
 // P1410: gemm8r_k over members m[0 … n) (one operand, each its decoded fragments in m[i].bf)
 void launch8n(const Args* m, int n, cudaStream_t s) {
   Args8N an{};
   int cb = 0;
   for (int i = 0; i < n; ++i) an.a[i] = m[i], an.cb[i] = cb, cb += cdiv(m[i].out, 128);
   an.n = n, an.cb[n] = cb;
-  launch(gemm8r_k, dim3(std::min(cdiv(m[0].M, kGemmRows) * cb, fdk::sms())), dim3(c8k::NTH), r8::SMEM, s, an);
+  launch(gemm8r_k<false>, dim3(grid8(cdiv(m[0].M, kGemmRows) * cb)), dim3(c8k::NTH), r8::SMEM, s, an);
+}
+// P1412: gemm8r_k<true> over a gate ‖ up pair m[0], m[1] (the same out; decoded fragments in m[i].bf) → y bf16 (ldy),
+// the CTAs' scratch at gws (≥ fdk::sms() · kGluWs floats: the grid is at most one CTA an SM)
+size_t glu_ws_bytes() { return al16(size_t(fdk::sms()) * kGluWs * 4); }
+void launch8g(const Args* m, bf16* y, int ldy, float* gws, cudaStream_t s) {
+  Args8N an{};
+  const int cb = cdiv(m[0].out, 128);
+  an.a[0] = m[0], an.a[1] = m[1], an.n = 2, an.cb[0] = 0, an.cb[1] = cb, an.cb[2] = 2 * cb;
+  an.gws = gws, an.gy = y, an.gldy = ldy;
+  launch(gemm8r_k<true>, dim3(grid8(cdiv(m[0].M, kGemmRows) * cb)), dim3(c8k::NTH), r8::SMEM, s, an);
+}
+// dcache_n's conditions for members m[0 … n) without launching anything: true = dcache_n takes them
+bool dcache_takes(const Args* m, int n, cudaStream_t s) {
+  if (!g_dc.buf || s != g_dc.s || (g_force != 0 && g_force != 11)) return false;
+  size_t all = 0;
+  for (int i = 0; i < n; ++i) {
+    if (!(g_force == 11 || (m[i].M >= g_cache_rows && m[i].in >= dcache_min_in()))) return false;
+    all += (size_t(m[i].in) * m[i].out + 255) & ~size_t(255);
+  }
+  return all <= g_dc.cap;
 }
 // P1410: a prompt chunk's members' fragments all in the cache at once (one gemm8r_k reads them after every decode): the
 // misses decoded into one span that does not wrap — a wrap clears every entry first, the hits then decoded again —
@@ -2980,6 +3066,43 @@ bool pf_n(const FitqCall* c, int n, int M, cudaStream_t s, void* ws, const FitqO
   return true;
 }
 
+// P1412 (fitq_dense.h fitq_glu_n): pf_n's pair through P1410's cache and gemm8r_k<true> — every condition checked
+// before anything is launched (false: nothing launched)
+bool glu_n(const FitqCall* c, int M, bf16* y, int ldy, cudaStream_t s, void* ws, const FitqOp8* op8in) {
+  if (!ws || !y || M <= kDecMaxM || !a8_for(1) || !fitq_model().pf8n || (g_force != 0 && g_force != 11)) return false;
+  if (op8in && (!op8in->base || op8in->row_bytes % 16 ||
+                op8in->row_bytes < c[0].w->in + 4 * (c[0].w->in / 128) + 4))
+    return false;
+  for (int i = 0; i < 2; ++i) {
+    if (!c[i].w || !c[i].x) return false;
+    check(*c[i].w);
+    if (c[i].x != c[0].x || c[i].ldx != c[0].ldx || c[i].w->in != c[0].w->in || c[i].w->sin != c[0].w->sin ||
+        c[i].w->out != c[0].w->out || c[i].w->out % 128)
+      return false;
+  }
+  if (!ldy) ldy = c[0].w->out;
+  if (ldy < c[0].w->out || ldy % 4) qlog::fail("fitq", "glu: ldy %d for %d outputs", ldy, c[0].w->out);
+  init_once();
+  const FitqLin& w0 = *c[0].w;
+  Args m[2];
+  int code[2];
+  for (int i = 0; i < 2; ++i) {
+    const FitqLin& w = *c[i].w;
+    m[i] = args_of(w, M, c[i].ldx, nullptr, w.out, kF32, c[i].x);  // (the epilogue's fp32 values; y unused)
+    code[i] = w.code;
+    by_code(w.code, [&](auto cc) { m[i].c8 = c8<decltype(cc)::value>(); });
+  }
+  if (!dcache_takes(m, 2, s)) return false;
+  Args op{};
+  uint8_t* p = static_cast<uint8_t*>(ws);
+  if (op8in) op.a8 = static_cast<const int8_t*>(op8in->base), op.rb8 = op8in->row_bytes;  // (given: no quant_k)
+  else p += op8(op, w0, c[0].x, M, c[0].ldx, ws, s);
+  for (int i = 0; i < 2; ++i) m[i].a8 = op.a8, m[i].s8 = op.s8, m[i].S8 = op.S8, m[i].rb8 = op.rb8;
+  if (!dcache_n(m, code, 2, s)) qlog::fail("fitq", "glu: the decode cache refused a pair it takes");
+  launch8g(m, y, ldy, reinterpret_cast<float*>(p), s);
+  return true;
+}
+
 }  // namespace
 
 int fitq_code(const char* n) {
@@ -3070,6 +3193,10 @@ size_t fitq_ws_bytes_n(const FitqLin* const* w, int n, int M) {
   for (int i = 0; i < n; ++i) b = std::max(b, fitq_ws_bytes(*w[i], M));
   return M > 0 && n <= fdk::kMaxN ? std::max(b, fdk::ws_bytes_n(w, n, M)) : b;
 }
+bool fitq_glu_n(const FitqCall* c, int kind, int M, bf16* y, int ldy, cudaStream_t s, void* ws, const FitqOp8* op) {
+  return kind == 1 && c && glu_n(c, M, y, ldy, s, ws, op);
+}
+size_t fitq_ws_bytes_glu(const FitqLin& w, int M) { return M > 0 ? op8_bytes(w, M) + glu_ws_bytes() : 0; }
 void fitq_init() { init_once(); }
 void fitq_dcache_init(size_t bytes, cudaStream_t s) {
   if (g_dc.buf) CUDA_CHECK(cudaFree(g_dc.buf));

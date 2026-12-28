@@ -44,8 +44,8 @@
 // short, its missing tiles neither read nor stored; fitq_linear_n's dk members still need 128); x 16-byte aligned, ldx % 4 == 0; y [M, ldy] (ldy 0 = out, else
 // ≥ out and % 4 == 0), 16-byte aligned (fp32) / 8-byte (bf16); streams 16-byte aligned; M ≥ 0.
 #pragma once
-// (the test bindings' guard: switches newer than common-1.6.41 — dk64 … pf8n, dws, a8_xr)
-#define PLUS_FITQ_SWITCHES 2
+// (the test bindings' guard: switches newer than common-1.6.41 — dk64 … pf8n, dws, a8_xr; 3: fitq_glu_n)
+#define PLUS_FITQ_SWITCHES 3
 #include <cuda_fp16.h>
 #include <cstddef>
 #include <cstdint>
@@ -129,6 +129,11 @@ struct FitqModel {
   // weights as the MMA's M side: ⌈M / 8⌉ MMAs a tile; on the long, wide calls only — ≥ 48 blocks on ≥ 4 K1024 splits:
   // gemm_wc whole 128-column blocks on ≥ 64 blocks to 40 rows, gemm_wt even runs of tiles on the rest) — same bits
   bool dws = false;
+  // 0 by default (the grid as it was: one CTA an SM): P4796 (a model's patch) — the SMs P1410's persistent prompt GEMM
+  // (gemm8r_k, P1412's too) leaves free: grid min(tiles, SMs − pf_res), so the kernels of the collectives a prompt
+  // chunk's lanes run under it (the RDMA all-reduce's add / placement blocks) find SMs while it runs instead of waiting
+  // for its end — the same tiles, chains and epilogues: same bits
+  int pf_res = 0;
 };
 FitqModel fitq_model();  // MODEL: kernels/fitq/fitq.cu
 
@@ -184,6 +189,18 @@ struct FitqOp8 {
 // (the operand is the same bits); not taken (false) without the A8 form, under a forced kernel other than 0 / 2 / 11
 bool fitq_linear_n(const FitqCall* c, int n, int kind, int M, cudaStream_t s, void* ws, const FitqOp8* op = nullptr);
 size_t fitq_ws_bytes_n(const FitqLin* const* w, int n, int M);
+// P1412 (a model's patch; nothing calls it by default): a gate ‖ up pair's SwiGLU in the GEMM — prompt chunks (kind
+// kExl3Prefill) under the A8 form with FitqModel::pf8n, both members taken by the decode cache: c[0] the gate, c[1] the
+// up (one x, one σ_in, the same out, a multiple of 128; their y / yf unused) → y [M, out] bf16 (ldy: 0 = out) =
+// bf16(fl(fl(g / fl(1 + expf(−g))) · u)) of the members' fp32 outputs g, u — in gemm8r_k's epilogue (a CTA a pair of
+// column blocks: the gate's then the up's on the same rows, the gate's fp32 values through a CTA-private scratch in
+// ws), no fp32 halves written. Each g / u is bitwise its fp32 fitq_linear call's, the SwiGLU's operations are Muse
+// Glimmer's glue swiglu_f32 (muse's fused gate ‖ up epilogue): the same bits as fitq_linear_n with yf members then that
+// SwiGLU. op: as fitq_linear_n's. ws ≥ fitq_ws_bytes_glu(gate, the largest M). false = not taken (nothing launched:
+// another kind, the A16 form, pf8n off, M ≤ 64, a member the cache does not take, members not a pair as above).
+bool fitq_glu_n(const FitqCall* c, int kind, int M, bf16* y, int ldy, cudaStream_t s, void* ws,
+                const FitqOp8* op = nullptr);
+size_t fitq_ws_bytes_glu(const FitqLin& w, int M);
 
 // Shared-memory opt-ins of every kernel; call once before any graph capture (calls do it lazily too)
 void fitq_init();

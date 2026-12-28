@@ -16,6 +16,8 @@ are valid tiles; random s_row, signs; the pack's units), against an independent 
             groups: separate calls vs one fitq_linear_n), M 1 / 4 / 16, weights cold (copies cycled past L2)
   --glim    P1410 (FitqModel::pf8n) at Muse Glimmer's TP2 A8 prompt member sets, M 2048 / 4096 / 8192: y off == on
             (bits) and ms a call off / on vs the int8 floor (only this section)
+  --glu     P1412 (fitq_glu_n) at Muse Glimmer's TP2 gate ‖ up: the fused SwiGLU == the glue's SwiGLU of the fp32
+            halves (bits), ms fused vs fp32 pair + SwiGLU; the decode cache's cost at M 2048 (only this section)
   --codes   only these codes' linears (comma list; the fq5 fitq_linear_n plumbing skipped unless fq5 is named)
   --time-codes  with --time: ms at Muse Glimmer's TP2 gate / up shape (6656 → 9984) for these codes instead of Flash's
             shapes (any --codes)
@@ -116,6 +118,8 @@ def main():
     ap.add_argument("--codes", default="", help="only these codes (comma list)")
     ap.add_argument("--glim", action="store_true", help="P1410 at Muse Glimmer's shapes only (bits off == on, ms)")
     ap.add_argument("--time-codes", default="", help="--time at Glimmer's 6656 → 9984 for these codes (comma list)")
+    ap.add_argument("--glu", action="store_true", help="P1412 at Muse Glimmer's gate ‖ up only (bits, ms) + the decode "
+                    "cache's cost")
     a = ap.parse_args()
     sys.path.insert(0, a.fitq2)
     import fitq2 as F2
@@ -125,6 +129,10 @@ def main():
     X.dcache(160 << 20)  # the A8 prompt decode cache (force 11 below: through it at any M; the GEMM ≥ 1024 rows)
     gen = torch.Generator().manual_seed(7)
     bad = []
+    if a.glu:
+        glu_test(X, bad)
+        print("PASS" if not bad else "FAIL:\n  " + "\n  ".join(bad))
+        sys.exit(1 if bad else 0)
     if a.glim:
         glim(X, bad)
         print("PASS" if not bad else "FAIL:\n  " + "\n  ".join(bad))
@@ -552,6 +560,80 @@ def glim(X, bad):
                   flush=True)
         del x6
         torch.cuda.empty_cache()
+    X.set_model(True, False)
+
+
+def glu_test(X, bad):
+    """P1412 fitq_glu_n at Muse Glimmer's TP2 gate ‖ up (6656 → 9984 × 2, a given packed A8 operand as after the
+    boundary): fq4 at M 2048 / 8192, fq4p5 at M 2048 — the fp32 halves of fitq_linear_n P1410 on == off (gemm8r_k<false>
+    == gemm8c_k: the member path's bits after the template), y == the reference SwiGLU (Glimmer's glue swiglu_f32,
+    copied) of those halves (bit); fq4: ms a call of the fused pair vs the fp32 pair + that SwiGLU kernel (cache warm).
+    Then the decode cache's cost at the lane's M 2048: gate (fq4 6656 → 9984) and down (fq4p5 9984 → 6656) bf16 calls
+    warm vs cold (decoded every call)"""
+    X.set_model(True, True)
+    X.dcache(480 << 20)
+
+    def mk(code, K, N, si=None):
+        cv, W, c, unit, wide = CODES[code]
+        st = torch.randint(-2**31, 2**31 - 1, (K // 16, N // 16, W), dtype=torch.int32, device="cuda")
+        sr = torch.rand(N, device="cuda") * 0.02 + 0.005
+        si = si if si is not None else (torch.randint(0, 2, (K,), device="cuda") * 2 - 1).half()
+        so = (torch.randint(0, 2, (N,), device="cuda") * 2 - 1).half()
+        return st, sr, si, so, cv, unit
+
+    def packed(L, x):  # the boundary's operand form (glim's)
+        M, K = x.shape
+        a8_, s8_, S8_ = X.quant8(L[0], L[1], L[2], L[3], L[4], L[5], 128, x)
+        nkb = K // 128
+        opb = torch.zeros(M, 2 * K, dtype=torch.uint8, device="cuda")
+        opb[:, :K] = a8_.view(torch.uint8)
+        opb[:, K:K + 4 * nkb] = s8_.contiguous().view(torch.uint8).reshape(M, 4 * nkb)
+        opb[:, K + 4 * nkb:K + 4 * nkb + 4] = S8_.contiguous().view(torch.uint8).reshape(M, 4)
+        return opb
+
+    for code, Ms in (("fq4", (2048, 8192)), ("fq4p5", (2048,))):
+        si = (torch.randint(0, 2, (6656,), device="cuda") * 2 - 1).half()
+        L = [mk(code, 6656, 9984, si) for _ in range(2)]
+        args = ([l[0] for l in L], [l[1] for l in L], [l[2] for l in L], [l[3] for l in L], L[0][4], L[0][5], 128)
+        for M in Ms:
+            x6 = (torch.randn(M, 6656, device="cuda") * 2).bfloat16()
+            op = packed(L[0], x6)
+            halves = []
+            for on in (False, True):
+                X.set_pf8n(on)
+                X.dcache_clear()
+                halves.append(X.linear_n(*args, [x6, x6], 1, True, op))
+            g, u = halves[1]
+            if not (len(halves[0]) == 2 and all(torch.equal(p, q) for p, q in zip(halves[0], halves[1]))):
+                bad.append(f"P1410 {code} gate|up M {M}: fp32 halves off != on")
+            yref = X.swiglu_ref(g, u, 0)[0]
+            X.dcache_clear()
+            yg = X.glu(*args, x6, op, 0)
+            same = len(yg) == 1 and torch.equal(yg[0], yref)
+            if not same:
+                bad.append(f"P1412 {code} M {M}: y {'not taken' if not yg else 'DIFFERS'}")
+            line = f"glu {code} gate|up 6656→2×9984 M {M:4d}: y {'== (bits)' if same else 'DIFFERS'}"
+            if code == "fq4":
+                it = max(3, int(40 * 2048 / M))
+                tg = X.bench_op(*args, x6, True, op, it)
+                ts = X.swiglu_ref(g, u, it)[1].item()
+                tf = X.glu(*args, x6, op, it)[1].item()
+                fl = 2 * M * 6656 * 19968 / 206e12 * 1e3
+                line += (f" · fp32 pair {tg:7.4f} + swiglu {ts:7.4f} = {tg + ts:7.4f} ({(tg + ts) / fl:.2f}×) → fused "
+                         f"{tf:7.4f} ms ({tf / fl:.2f}×)  floor {fl:7.4f}")
+            print(line, flush=True)
+            del x6, op, g, u, yref, yg, halves
+        del L
+        torch.cuda.empty_cache()
+    for name, code, K, N in (("gate", "fq4", 6656, 9984), ("down", "fq4p5", 9984, 6656)):
+        L = mk(code, K, N)
+        x = (torch.randn(2048, K, device="cuda") * 2).bfloat16()
+        X.dcache_clear()
+        w = X.bench(*L, 128, x, 1, 1, 40)
+        c = X.bench_cold(*L, 128, x, 1, 1, 20)
+        print(f"dcache {name} {code} {K}→{N} M 2048: warm {w:7.4f} · cold {c:7.4f} ms → decode {c - w:7.4f} ms "
+              f"({(c - w) / (K * N / 1e6) * 1e3:.2f} µs / M weights)", flush=True)
+    X.set_pf8n(False)
     X.set_model(True, False)
 
 

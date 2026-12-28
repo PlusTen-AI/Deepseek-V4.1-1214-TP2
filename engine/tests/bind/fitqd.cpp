@@ -16,6 +16,9 @@ void fitqd_set_dcs(bool on);
 void fitqd_set_dsw(bool on);
 void fitqd_set_a8_xr(bool on);
 void fitqd_set_dws(bool on);
+#if defined(PLUS_FITQ_SWITCHES) && PLUS_FITQ_SWITCHES >= 3
+void fitqd_swiglu(const float* g, const float* u, size_t n, bf16* out, cudaStream_t s);
+#endif
 double fitqd_probe_seq(const std::vector<const void*>& ptrs, const std::vector<long>& bytes, int iters, cudaStream_t s);
 double fitqd_probe_pat(const std::vector<const void*>& ptrs, long kb, int KT, int pb, int kpc, int tma, int iters,
                        cudaStream_t s);
@@ -160,6 +163,63 @@ double bench_op(std::vector<torch::Tensor> st, std::vector<torch::Tensor> sr, st
   return double(ms) / iters;
 }
 #endif
+#if defined(PLUS_FITQ_SWITCHES) && PLUS_FITQ_SWITCHES >= 3
+// P1412 (test_fitqd.py --glu): fitq_glu_n on a gate ‖ up pair (st … so: 2 entries, one code / unit / rot_out) and a
+// given packed A8 operand op — y bf16 [M, out] (empty: not taken); iters > 0: ms a call instead (the decode cache warm
+// after the first calls), y returned from the last
+std::vector<torch::Tensor> glu(std::vector<torch::Tensor> st, std::vector<torch::Tensor> sr,
+                               std::vector<torch::Tensor> si, std::vector<torch::Tensor> so, int code, double unit,
+                               int rot_out, torch::Tensor x, torch::Tensor op, int iters) {
+  TORCH_CHECK(st.size() == 2, "a gate ‖ up pair");
+  const int M = int(x.size(0));
+  P::FitqLin w[2];
+  P::FitqCall c[2];
+  for (int i = 0; i < 2; ++i) {
+    w[i] = lin(st[i], sr[i], si[i], so[i], code, unit, rot_out);
+    c[i] = P::FitqCall{&w[i], reinterpret_cast<const bf16*>(x.data_ptr()), int(x.stride(0)), nullptr, 0};
+  }
+  auto y = torch::zeros({M, w[0].out}, x.options().dtype(torch::kBFloat16));
+  auto ws = torch::empty({int64_t(P::fitq_ws_bytes_glu(w[0], M)) + 256}, x.options().dtype(torch::kUInt8));
+  const P::FitqOp8 o8{op.data_ptr(), int(op.stride(0))};
+  auto s = cur();
+  auto yp = reinterpret_cast<bf16*>(y.data_ptr());
+  if (!P::fitq_glu_n(c, 1, M, yp, 0, s, ws.data_ptr(), &o8)) return {};
+  if (iters <= 0) return {y};
+  for (int i = 0; i < 2; ++i) P::fitq_glu_n(c, 1, M, yp, 0, s, ws.data_ptr(), &o8);
+  cudaEvent_t a, b;
+  cudaEventCreate(&a), cudaEventCreate(&b);
+  cudaEventRecord(a, s);
+  for (int i = 0; i < iters; ++i) P::fitq_glu_n(c, 1, M, yp, 0, s, ws.data_ptr(), &o8);
+  cudaEventRecord(b, s);
+  cudaEventSynchronize(b);
+  float ms = 0.f;
+  cudaEventElapsedTime(&ms, a, b);
+  cudaEventDestroy(a), cudaEventDestroy(b);
+  return {y, torch::full({1}, double(ms) / iters, x.options().dtype(torch::kFloat64))};
+}
+// the reference SwiGLU (fitqd_k.cu: Glimmer's glue swiglu_f32 as it is) on fp32 g, u → bf16; iters > 0: ms a call too
+std::vector<torch::Tensor> swiglu_ref(torch::Tensor g, torch::Tensor u, int iters) {
+  TORCH_CHECK(g.scalar_type() == torch::kFloat && u.scalar_type() == torch::kFloat && g.is_contiguous() &&
+              u.is_contiguous() && g.numel() == u.numel(), "fp32 g, u");
+  auto o = torch::empty(g.sizes(), g.options().dtype(torch::kBFloat16));
+  auto s = cur();
+  auto run = [&] {
+    P::fitqd_swiglu(g.data_ptr<float>(), u.data_ptr<float>(), size_t(g.numel()), reinterpret_cast<bf16*>(o.data_ptr()), s);
+  };
+  run();
+  if (iters <= 0) return {o};
+  cudaEvent_t a, b;
+  cudaEventCreate(&a), cudaEventCreate(&b);
+  cudaEventRecord(a, s);
+  for (int i = 0; i < iters; ++i) run();
+  cudaEventRecord(b, s);
+  cudaEventSynchronize(b);
+  float ms = 0.f;
+  cudaEventElapsedTime(&ms, a, b);
+  cudaEventDestroy(a), cudaEventDestroy(b);
+  return {o, torch::full({1}, double(ms) / iters, g.options().dtype(torch::kFloat64))};
+}
+#endif
 // ms an iteration of a timed loop over G groups of n members (st … so: G·n entries, group g = entries g·n … g·n + n − 1;
 // one code / unit / rot_out): iteration i runs group i % G — as one fitq_linear_n call (use_n) or its members'
 // fitq_linear calls in turn (bf16 out, each its own y) — so with G · group bytes ≫ L2 every call reads its weights
@@ -297,6 +357,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("test_dk", [](int pf, int pfa) { PLUS_NS::fitq_test_dk(pf, pfa); });
 #ifdef PLUS_FITQ_SWITCHES
   m.def("test_ring", [](int n) { PLUS_NS::fitq_test_ring(n); });
+#endif
+#if defined(PLUS_FITQ_SWITCHES) && PLUS_FITQ_SWITCHES >= 3
+  m.def("glu", &glu);
+  m.def("swiglu_ref", &swiglu_ref);
+#endif
+#ifdef PLUS_FITQ_SWITCHES
   m.def("test_cfg", [](int mtb, int mb, int lv) { PLUS_NS::fitq_test_cfg(mtb, mb, lv); });
 #endif
   m.def("dcache", [](int64_t bytes) { PLUS_NS::fitq_dcache_init(size_t(bytes), cur()); });
