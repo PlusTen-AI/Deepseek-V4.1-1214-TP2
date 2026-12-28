@@ -156,10 +156,13 @@ Tell the person:
 
 - **Update:** `git pull --ff-only && ./start.sh restart`. A changed `docker/Dockerfile` means a new image tag, built
   at that start; the old tag stays until the person removes it (`docker image ls dsv41-plus` on both machines).
-- **Uncensored variant** (only if the person asks for it; README "Weights"): on both machines `cp -al <pack folder>
-  <pack folder>-ablit` and copy the files of the pack repo's `ablit/` over the copy; then `./start.sh --ablit` (a
-  llama-swap command line the same) takes `<pack folder>-ablit` with `paths.weights` left on the pack — normal
-  `[ablit] on (--ablit) · paths.weights = …-ablit`. Tell the person that refusals are removed and its use is their
+- **Uncensored variant** (only if the person asks for it; README "Weights"): `./start.sh download --ablit` (first
+  `--dry-run`) makes `<pack folder>-ablit` on both machines — the pack folder's files hard-linked, the copy's index and
+  `SHA256SUMS` replaced by the pack repo's `ablit/` ones (at its `main` @ `3953ff76`, not the pinned pack commit) plus
+  its shard and `ABLIT.json`, sha256 checked; never copy `ablit/`'s files over a hard-linked copy by hand (that writes
+  into the pack's own index). It ends with `[ablit] <pack folder>-ablit on both nodes · sidecar … · sha256 ad929b0b25eb`.
+  Then `./start.sh --ablit` (a llama-swap command line the same) takes `<pack folder>-ablit` with `paths.weights` left
+  on the pack — normal `[ablit] on (--ablit) · paths.weights = …-ablit`. Tell the person that refusals are removed and its use is their
   responsibility.
 - **Remove:** `./stop.sh`, then on both machines `docker rmi` the `dsv41-plus` tags and delete the repo folder (its
   `.work/` holds the build, caches and logs). Ask before deleting the pack or the `dsv41-orig` folder.

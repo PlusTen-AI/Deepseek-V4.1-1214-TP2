@@ -995,6 +995,13 @@ class Ctl:
         if not w:
             qlog.fail("download", "set paths.weights in serve.local.toml (where the checkpoint goes, same path on "
                                   f"{self.nodes_txt})")
+        dflt = p["weights_repo"] or ""
+        if variant and dflt and repo != dflt and os.path.basename(w) == dflt.split("/")[-1]:
+            # (a variant from its own repository into the folder named after the default weights' repository)
+            qlog.fail("download", f"{w} is named after {dflt} (the default weights) — the {variant} weights ({repo}) "
+                                  f"go in a folder of their own: set paths.weights to e.g. "
+                                  f"{os.path.join(os.path.dirname(w), repo.split('/')[-1])} (serve.local.toml or "
+                                  "--set), then run it again")
         has = self.sh(hr, f"test -f {q(w)}/{q(MARKER)} && test ! -e {q(w)}/{PARTIAL}").returncode == 0
         src = os.path.join(w, "SOURCE")
         srctxt = self.sh(hr, f"cat {q(src)} 2>/dev/null").stdout

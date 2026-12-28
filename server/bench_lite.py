@@ -396,7 +396,10 @@ if "items" in a.only:
     # together = Σ per stream (the streams start within a second, the prompt being cached); accept from /metrics
     tasks = {x["id"]: x["task"] for x in json.load(open(a.items))["items"]}
     for tid in [x for x in a.item_ids.split(",") if x]:
-        m = fitted(a.ctx, uuid.uuid4().hex[:12], "\n\n" + tasks[tid])
+        # a fixed nonce per task (not random): the same prompt every run, so with the fixed seeds the same replies — decode
+        # numbers comparable across versions (a random nonce changed the reply and its draft acceptance). The prompt is
+        # read once here on purpose (warm), so a cached prefix changes nothing; prefill keeps its random nonce (cold)
+        m = fitted(a.ctx, f"item-{tid}"[:12].ljust(12, "0"), "\n\n" + tasks[tid])
         warm = [None]
         stream(m, 1, 1, warm, 0)
         for n in [int(x) for x in a.streams.split(",") if x]:

@@ -13,7 +13,11 @@
   --ws   P1411 fitq_dws (the warp-specialized turned form, force 31): bits == the decode kernel (force 1) at M 1 … 64
          (fp32 / bf16 / acc out, a 2-slot ring, fitq_linear_n), then cold µs at M 1 … 64, its knockouts (no MMA / the
          stream alone) at M 8 / 32, and the bytes read as plain sequential streams (probe_seq) — against the bytes floor
-  node, dev container:  python3 engine/tests/test_fitqd_dec.py [--time] [--dkf] [--ws]"""
+  --m5f  Mistral 5 Flash's TP2 trunk shapes (M5F_CASES, Flash's flag set: dk on, dk64 / dk128 / dcs / dsw off): P1406 /
+         P1411 / both on (force 0) == the decode kernel (force 1, dk off) at M 1 … 32 (fp32 / bf16 / acc out,
+         fitq_linear_n), then (with --time) cold µs a call of dk alone / +dkf / +dws / both at M 4 / 16 (Flash's c1 / c4
+         verify widths: MTP 3 drafts)
+  node, dev container:  python3 engine/tests/test_fitqd_dec.py [--time] [--dkf] [--ws] [--m5f]"""
 import argparse
 import math
 import os
@@ -32,6 +36,15 @@ from test_fitqd import CODES, rand_lin  # noqa: E402
 CASES = [("attn.qkvg", "fq5p5", 6656, (2048, 128, 128, 2048)), ("attn.o", "fq6", 2048, (6656,)),
          ("attn.o", "fq5p5", 2048, (6656,)), ("ffn.gate", "fq4", 6656, (9984,)), ("ffn.gate", "fq4p5", 6656, (9984,)),
          ("ffn.down", "fq4p5", 9984, (6656,))]
+# Mistral 5 Flash TP2 rank 0 trunk slices (Mia FITQ2 3.5: fq5 trunk, fq6 indexer wq_b; the head > 16384 outputs is not
+# dk's): test_fitqd.py bench_dk's cases without the head
+M5F_CASES = [("gdp.in", "fq5", 5632, (2560, 7680, 3840, 1280)), ("gdp.wo", "fq5", 1280, (5632,)),
+             ("dsa.qkv", "fq5", 5632, (8192, 256, 256)), ("dsa.wo", "fq5", 8192, (5632,)),
+             ("dsa.iq", "fq6", 5632, (1024,)), ("sh.w1", "fq5", 5632, (3584,)), ("sh.w2", "fq5", 3584, (5632,)),
+             ("dense.w1", "fq5", 5632, (11264,)), ("dense.w2", "fq5", 11264, (5632,)),
+             ("moe.down", "fq5", 5632, (1536,)), ("moe.up", "fq5", 1536, (5632,))]
+M5F_M = (1, 4, 5, 8, 12, 13, 16, 17, 20, 24, 28, 32)
+M5F_SETS = (("dk", False, False), ("+dkf", True, False), ("+dws", False, True), ("+dkf+dws", True, True))
 
 
 def main():
@@ -56,6 +69,8 @@ def main():
     ap.add_argument("--wcko", action="store_true", help="gemm_wc (force 32): its stream's knockouts (2 the stream with "
                     "the consumers' hand-off and the A copies, 3 no A copies, 4 no consumers, 5 neither) at M 8 / 32, "
                     "then its cold µs at M 1 … 56 — every case, cold")
+    ap.add_argument("--m5f", action="store_true", help="Mistral 5 Flash's shapes and flags: P1406 / P1411 bits (and "
+                    "--time: cold µs at M 4 / 16)")
     ap.add_argument("--pat", action="store_true", help="the stream's read patterns (probe_pat: pieces of k rows, 16-byte "
                     "loads or bulk copies) and gemm_wc's stream alone at L2-prefetch depths, gate / down fq4p5, cold")
     a = ap.parse_args()
@@ -64,6 +79,13 @@ def main():
     X.set_model(True, False)
     X.set_dk64(True)  # (only read with dk on)
     torch.manual_seed(11)
+    if a.m5f:
+        X.set_dk64(False)
+        bad = [] if a.no_bits else m5f_bits(X)
+        if a.time and not bad:
+            m5f_time(X)
+        print("PASS" if not bad else "FAIL:\n  " + "\n  ".join(bad[:40]))
+        sys.exit(1 if bad else 0)
     if a.nfcfg:
         dkf_cfg(X)
         sys.exit(0)
@@ -170,6 +192,85 @@ def bench(X):
         X.set_dk64(True)
         print(f"time {name:9s} {code} {K}→{'/'.join(map(str, Ns))} (G {G}): " + " · ".join(r) +
               f"  floor {fl * 1e3:6.1f} µs", flush=True)
+        del L
+        torch.cuda.empty_cache()
+
+
+def m5f_flags(X, dk, dkf, dws):
+    """Flash's FitqModel: dk (P1401), dkf (P1406, no dk128), dws (P1411); dk64 / dcs / dsw off"""
+    X.set_dk(dk)
+    X.set_dk64(False)
+    X.set_dkf(dkf, False)
+    X.set_dcs(False)
+    X.set_dsw(False)
+    X.set_dws(dws)
+
+
+def m5f_bits(X):
+    """each M5F_SETS (force 0) == the decode kernel (force 1, dk off) — every member, fp32 / bf16 / acc out;
+    fitq_linear_n == the members' decode-kernel calls"""
+    bad = []
+    for name, code, K, Ns in M5F_CASES:
+        cv, W, c, unit, wide = CODES[code]
+        L = [rand_lin(code, K, N) for N in Ns]
+        x = (torch.randn(32, K) * 2).bfloat16().cuda()
+        for M in M5F_M:
+            y0 = [torch.randn(M, l[0].shape[1] * 16, device="cuda") for l in L]
+            refs = []
+            for l, z0 in zip(L, y0):
+                args = (l[0], l[1], l[2], l[3], cv, unit, 128)
+                for mode in (0, 1, 2):
+                    m5f_flags(X, False, False, False)
+                    X.force(1)
+                    ref = X.linear(*args, x[:M], mode, z0 if mode == 2 else None, 0, True, 0).cpu()
+                    if mode == 1:
+                        refs.append(ref)
+                    X.force(0)
+                    for sn, dkf, dws in M5F_SETS:
+                        m5f_flags(X, True, dkf, dws)
+                        y = X.linear(*args, x[:M], mode, z0 if mode == 2 else None, 0, True, 0).cpu()
+                        if not torch.equal(y, ref):
+                            bad.append(f"{name} {code} {K}→{l[0].shape[1] * 16} M {M} mode {mode} {sn}")
+            if len(L) > 1:
+                X.force(0)
+                for sn, dkf, dws in M5F_SETS:
+                    m5f_flags(X, True, dkf, dws)
+                    ys = X.linear_n([l[0] for l in L], [l[1] for l in L], [l[2] for l in L], [l[3] for l in L], cv,
+                                    unit, 128, [x[:M]] * len(L), 0)
+                    if not ys:
+                        bad.append(f"{name} M {M} {sn}: fitq_linear_n not taken")
+                    elif not all(torch.equal(y.cpu(), o) for y, o in zip(ys, refs)):
+                        bad.append(f"{name} M {M} {sn}: fitq_linear_n ≠ the members' decode-kernel calls")
+        X.force(0)
+        m5f_flags(X, False, False, False)
+        print(f"bits m5f {name:9s} {code} {K}→{'/'.join(map(str, Ns))}: M {M5F_M[0]} … {M5F_M[-1]} "
+              f"{'= the decode kernel' if not any(b.startswith(name + ' ') for b in bad) else 'DIFFERS'}", flush=True)
+        del L
+    return bad
+
+
+def m5f_time(X):
+    """cold µs a call (G copies ≥ 1 GB cycled) of each M5F_SETS at M 4 / 16 against the bytes floor (237 GB/s)"""
+    for name, code, K, Ns in M5F_CASES:
+        cv, W, c, unit, wide = CODES[code]
+        gb = sum(K * N * W * 4 / 256 + N * 4 for N in Ns)
+        G = max(8, math.ceil(1.0e9 / gb))
+        L = [rand_lin(code, K, N) for _ in range(G) for N in Ns]
+        n = len(Ns)
+        args = ([l[0] for l in L], [l[1] for l in L], [l[2] for l in L], [l[3] for l in L], n, cv, unit, 128)
+        fl = gb / 237e9 * 1e3
+        X.force(0)
+        r = []
+        for M in (4, 16):
+            x = torch.randn(M, K, device="cuda").bfloat16()
+            t = []
+            for sn, dkf, dws in M5F_SETS:
+                m5f_flags(X, True, dkf, dws)
+                t.append(f"{X.bench_n(*args, x, n > 1, 0, max(40, 2 * G)) * 1e3:6.1f}")
+            r.append(f"M {M:2d} " + " / ".join(t))
+        m5f_flags(X, False, False, False)
+        print(f"time m5f {name:9s} {code} {K}→{'/'.join(map(str, Ns))} (G {G}; µs dk / +dkf / +dws / +dkf+dws): " +
+              " · ".join(r) + f"  floor {fl * 1e3:6.1f} µs", flush=True)
         del L
         torch.cuda.empty_cache()
 

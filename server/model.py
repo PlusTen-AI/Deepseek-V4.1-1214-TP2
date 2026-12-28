@@ -171,10 +171,27 @@ EXTRA_FILES = (
 PREFILL_8BIT = ("fp8",)
 PREFILL_ATTN_FP8 = False
 
-# ./start.sh --ablit (server/control.py): the uncensored variant — paths.weights = <pack>-ablit, the pack folder with the
-# pack repo's ablit/ files over a hard-linked copy (README "Weights"); a paths.weights already ending in it stays.
+# ./start.sh --ablit (server/control.py): the uncensored variant — paths.weights = <pack>-ablit: every file of the pack
+# folder as a hard link, with the ablit sidecar of ABLIT_RELEASE (the pack repo's ablit/ at the repo's main — not at the
+# pinned pack revision: Blackfrost's DERISKED edit v2, layers 14–37 attn.wo_b re-encoded into the pack — the shard
+# model-wo_b-ablit.safetensors; its model.safetensors.index.json points those keys at it; ABLIT.json the record;
+# SHA256SUMS the folder's) in place of the copy's index and SHA256SUMS; a paths.weights already ending in -ablit stays,
+# a --set paths.weights wins as always. ./start.sh download --ablit makes the folder on every node (ablit_make: hard
+# links, the four files from Hugging Face, sha256 checked; the original folder only read — the copy's links of the
+# replaced names are removed before the new files go in, so the pack's own index and SHA256SUMS are never written).
+# The start looks at the folder's MARKER only (no ablit_check). README "Weights".
 # → (settings, what to do when that folder is missing)
 ABLIT_SUFFIX = "-ablit"
+ABLIT_RELEASE = ("Plus-Ten/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw", "3953ff76ef9b44de9ec3006c05ede2810848dfc4", "ablit/",
+                 {"model-wo_b-ablit.safetensors": (514450472,
+                                                   "ad929b0b25ebc3c87eafe1a90eee65a56047b86ad67d3903133f228b64f66597"),
+                  "model.safetensors.index.json": (12235416,
+                                                   "c15c5a78ce3ae61e78a4c78db0b5dddfe1b040707a1c7c85e4223dd1a4c4d21d"),
+                  "ABLIT.json": (3856, "0c60ec82fe308b372ac876f3afc9b5d3ad9f3fe333dcbefb9db0d24e7d811308"),
+                  "SHA256SUMS": (7524, "2f8f0ecb9957af15a5393042c468c4bbe476bfeb2c95bf4f9a9494c886f3a415")})
+# (repo, revision, the folder in it, file → (bytes, sha256))
+ABLIT_FILES = tuple(ABLIT_RELEASE[3])
+ABLIT_MARKER = "config.json"  # the pack's marker (server/control.py MARKER)
 
 
 def ablit_sets(S):
@@ -183,8 +200,126 @@ def ablit_sets(S):
         raise ValueError("--ablit: set paths.weights (the pack's folder) first")
     src = w[:-len(ABLIT_SUFFIX)] if w.endswith(ABLIT_SUFFIX) else w
     return ([f"paths.weights={src + ABLIT_SUFFIX}"],
-            f"make it on both nodes: `cp -al {src} {src + ABLIT_SUFFIX}`, then copy the files of the pack repo's ablit/ "
-            "over the copy (README \"Weights\")")
+            f"make it with `./start.sh download --ablit` (hard links of {src}'s files + the pack repo's "
+            f"{ABLIT_RELEASE[2]} @ {ABLIT_RELEASE[1][:7]}, on every node; README \"Weights\")")
+
+
+def _ablit_fetch(name, dst, size, sha):
+    """ABLIT_RELEASE's file `name` into dst (stdlib, streamed; HF_ENDPOINT, HF_TOKEN from the environment — the token
+    only as the header), its size and sha256 checked; → "" or what failed (Hy4.1-flash's)"""
+    import hashlib
+    import time
+    import urllib.request
+    ep = os.environ.get("HF_ENDPOINT", "https://huggingface.co").rstrip("/")
+    url = f"{ep}/{ABLIT_RELEASE[0]}/resolve/{ABLIT_RELEASE[1]}/{ABLIT_RELEASE[2]}{name}"
+    hdr = {"User-Agent": "plus-ablit/1.0"}
+    if os.environ.get("HF_TOKEN"):
+        hdr["Authorization"] = "Bearer " + os.environ["HF_TOKEN"]
+    err = ""
+    for t in range(4):
+        try:
+            h, n = hashlib.sha256(), 0
+            with urllib.request.urlopen(urllib.request.Request(url, headers=hdr), timeout=300) as r, \
+                    open(dst, "wb") as f:
+                for b in iter(lambda: r.read(8 << 20), b""):
+                    h.update(b)
+                    f.write(b)
+                    n += len(b)
+            if n == size and h.hexdigest() == sha:
+                return ""
+            err = f"{name}: {n} B sha256 {h.hexdigest()[:12]}, want {size} B {sha[:12]}"
+        except Exception as e:  # noqa: BLE001 (any network failure: tried again, then said)
+            err = f"{url}: {e}"
+        time.sleep(3 * (t + 1))
+    return err
+
+
+def ablit_make(ctl, args):
+    """./start.sh download --ablit [--dry-run] (control.py; Hy4.1-flash's form): the --ablit folder on every node where
+    it is missing — <folder>.part: hard links of every file of the pack folder (cp -al; the original only read), the
+    copy's own links of the four sidecar names removed (unlinked: the pack's index and SHA256SUMS keep their inode and
+    bytes), the four files (fetched once on the head, copied to the workers) put in, their sha256 checked on that node,
+    renamed into place; a node that has the folder keeps it. → exit code"""
+    import shlex
+    import shutil
+    import subprocess
+    import tempfile
+    import qlog
+    q = shlex.quote
+    other = [a for a in args if a != "--dry-run"]
+    if other:
+        qlog.fail("download", f"download --ablit takes only --dry-run (not {other[0]!r}) — the pack itself: "
+                              "./start.sh download (without --ablit)")
+    w = ctl.S["paths"]["weights"].rstrip("/")
+    src = w[:-len(ABLIT_SUFFIX)] if w.endswith(ABLIT_SUFFIX) else ""
+    if not src:
+        qlog.fail("ablit", f"paths.weights {w} (--set) does not end in {ABLIT_SUFFIX}: download --ablit makes "
+                           f"<pack folder>{ABLIT_SUFFIX} from paths.weights — leave paths.weights at the pack folder")
+    part = w + ".part"
+    st = {}
+    for r in ctl.ranks:
+        st[r] = ctl.sh(r, f"if [ -f {q(w)}/{ABLIT_MARKER} ]; then echo have; elif [ -e {q(w)} ]; then echo other; "
+                          f"elif [ ! -f {q(src)}/{ABLIT_MARKER} ]; then echo nosrc; "
+                          f"elif [ -e {q(src)}/{ABLIT_FILES[0]} ]; then echo ablit; else echo make; fi").stdout.strip()
+        n = ctl.node(r)
+        if st[r] == "nosrc":
+            qlog.fail("ablit", f"{n}: {src} holds no pack (no {ABLIT_MARKER}) — ./start.sh download first (without "
+                               "--ablit)")
+        if st[r] == "other":
+            qlog.fail("ablit", f"{n}: {w} exists without the pack's {ABLIT_MARKER} — move it away, then run again")
+        if st[r] == "ablit":
+            qlog.fail("ablit", f"{n}: {src} has an {ABLIT_FILES[0]} of its own — paths.weights should be the pack "
+                               "folder without the sidecar")
+        if st[r] not in ("have", "make"):
+            qlog.fail("ablit", f"{n}: no answer ({st[r] or 'ssh failed'})")
+    todo = [r for r in ctl.ranks if st[r] == "make"]
+    rel = f"{ABLIT_RELEASE[0]} {ABLIT_RELEASE[2]} @ {ABLIT_RELEASE[1][:7]}"
+    if "--dry-run" in args:
+        for r in ctl.ranks:
+            qlog.info("download", f"dry run · {ctl.node(r)}: {w} " + (
+                "present (kept)" if st[r] == "have" else
+                f"would be made: hard links of {src}'s files + {', '.join(ABLIT_FILES)} from {rel}"))
+        return 0
+    if todo:
+        stage = tempfile.mkdtemp(prefix="plus-ablit-")
+        try:
+            qlog.info("download", f"{rel}: {', '.join(ABLIT_FILES)}")
+            for name, (size, sha) in ABLIT_RELEASE[3].items():
+                err = _ablit_fetch(name, os.path.join(stage, name), size, sha)
+                if err:
+                    qlog.fail("download", err)
+            want = " ".join(v[1] for v in ABLIT_RELEASE[3].values())
+            drop = " ".join(q(os.path.join(part, x)) for x in ABLIT_FILES)
+            for r in todo:
+                n = ctl.node(r)
+                o = ctl.sh(r, f"rm -rf -- {q(part)} && mkdir -p {q(part)} && cp -al -- {q(src)}/. {q(part)}/ && "
+                              f"rm -f -- {drop} && echo ok", timeout=600)
+                if o.stdout.strip() != "ok":
+                    qlog.fail("ablit", f"{n}: hard links of {src} into {part} failed (the same disk?): "
+                                       f"{o.stderr.strip()[-200:]}")
+                files = [os.path.join(stage, x) for x in ABLIT_FILES]
+                if r == 0:
+                    for f in files:
+                        shutil.copyfile(f, os.path.join(part, os.path.basename(f)))
+                else:
+                    sa, t = ctl.data_ssh(r, fast=ctl.world > 2)
+                    c = subprocess.run(["rsync", "-a", "-e", shlex.join(sa), *files, f"{t}:{part}/"],
+                                       stdin=subprocess.DEVNULL, capture_output=True, text=True)
+                    if c.returncode:
+                        qlog.fail("ablit", f"copy of the sidecar to {n} failed: {c.stderr.strip()[-200:]}")
+                sums = " ".join(q(os.path.join(part, x)) for x in ABLIT_FILES)
+                o = ctl.sh(r, f"[ \"$(for f in {sums}; do sha256sum < \"$f\" | cut -c1-64; done | xargs)\" = {q(want)} ] "
+                              f"&& mv -T -- {q(part)} {q(w)} && echo ok", timeout=300)
+                if o.stdout.strip() != "ok":
+                    qlog.fail("ablit", f"{n}: the sidecar's sha256 in {part} is not the release's, or the rename "
+                                       f"failed: {o.stderr.strip()[-200:]}")
+                qlog.info("download", f"{n}: {w} made")
+        finally:
+            shutil.rmtree(stage, ignore_errors=True)
+    qlog.ok("ablit", f"{w} on {ctl.nodes_txt} · sidecar {rel} · sha256 {ABLIT_RELEASE[3][ABLIT_FILES[0]][1][:12]}" +
+            ("" if todo else " · present (nothing made)"))
+    return 0
+
 
 # memory: the start check reads MemAvailable (GB10's CUDA reclaims the page cache), kvguard / /health / mem_free too
 MEM_FIELD = "MemAvailable"

@@ -41,7 +41,7 @@ cp serve.local.toml.example serve.local.toml   # the worker, its CX7 address, th
 ./stop.sh          # drains, stops both, reports that nothing is left behind
 ```
 
-**Engine: Plus 1.0.23** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
+**Engine: Plus 1.0.24** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
 
 ## Why this engine
 
@@ -81,10 +81,12 @@ original run with DeepSeek's `inference/model.py`.
   `model-00047-of-00048.safetensors` and `model-00048-of-00048.safetensors`, in a folder `dsv41-orig` beside the pack's
   folder, on both Sparks, on a local NVMe disk. The engine does not start without them.
 - `./start.sh download` fetches the pack and the two shards (sha256 checked) and copies them to the worker.
-- **Uncensored variant** (`ablit/` in the pack's repo): Blackfrost's DERISKED refusal edit (layers 14–39 `attn.wo_b`)
-  re-encoded into this pack — a sidecar shard and its index. `cp -al` the pack folder, copy `ablit/`'s files over
-  the copy, point `paths.weights` at it. Refusals are removed: what you generate and how you use it is your own
-  responsibility (see `ablit/README.md`).
+- **Uncensored variant** (`ablit/` in the pack's repo, at its `main` @ `3953ff76` — not at the pinned pack commit
+  `b25bfb59`): Blackfrost's DERISKED refusal edit (layers 14–37 `attn.wo_b`) re-encoded into this pack — a sidecar
+  shard (514 MB) and its index. `./start.sh download --ablit` makes `<paths.weights>-ablit` on both Sparks: every file
+  of the pack folder hard-linked (nothing copied, the pack's own files never written) with the copy's index and
+  `SHA256SUMS` replaced by `ablit/`'s, plus its shard and `ABLIT.json`, sha256 checked; `./start.sh --ablit` serves it.
+  Refusals are removed: what you generate and how you use it is your own responsibility (see `ablit/README.md`).
 
 ## Performance
 
@@ -138,8 +140,9 @@ only what differs in `serve.local.toml` ([serve.local.toml.example](serve.local.
 | `server.prefill_8bit` | `"off"` | `"fp8"`: [FP8 prompt chunks](#fp8-prompt-chunks) |
 | `decode.draft` | `true` | Speculative decoding with DSpark (`false`: plain decoding) |
 
-`./start.sh --ablit` serves the [uncensored variant](#weights): `paths.weights` + `-ablit` (the folder made from the
-pack's `ablit/`; the start stops with how to make it when it is missing). `--set` still wins.
+`./start.sh --ablit` serves the [uncensored variant](#weights): `paths.weights` + `-ablit` (the folder
+`./start.sh download --ablit` makes from the pack's `ablit/`; the start stops with that command when it is missing).
+`--set` still wins.
 
 API: `/v1/chat/completions` (streaming, thinking, tools, images), `/v1/completions`, `/v1/models`, `/tokenize`,
 `/detokenize`, `/version`, `/health`, `/metrics` (vLLM's names). Thinking is on by default; `reasoning_effort` `none`

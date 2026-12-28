@@ -18,6 +18,9 @@ are valid tiles; random s_row, signs; the pack's units), against an independent 
             (bits) and ms a call off / on vs the int8 floor (only this section)
   --glu     P1412 (fitq_glu_n) at Muse Glimmer's TP2 gate ‖ up: the fused SwiGLU == the glue's SwiGLU of the fp32
             halves (bits), ms fused vs fp32 pair + SwiGLU; the decode cache's cost at M 2048 (only this section)
+  --m5f-pf  P1410 (FitqModel::pf8n) at Mistral 5 Flash's TP2 A8 prompt calls (a8_xr off, Flash's form; the GDP input and
+            DSA q ‖ k ‖ v groups as one fitq_linear_n each, the single linears the cache takes), M 2048 / 8192: y off ==
+            on (bits) and ms a call off / on (cache warm) vs the int8 floor (only this section)
   --codes   only these codes' linears (comma list; the fq5 fitq_linear_n plumbing skipped unless fq5 is named)
   --time-codes  with --time: ms at Muse Glimmer's TP2 gate / up shape (6656 → 9984) for these codes instead of Flash's
             shapes (any --codes)
@@ -116,6 +119,7 @@ def main():
     ap.add_argument("--pf-time", action="store_true", help="prompt-chunk ms only (A8 GEMM at Flash's shapes, the GDP "
                     "input's four as one call vs four)")
     ap.add_argument("--codes", default="", help="only these codes (comma list)")
+    ap.add_argument("--m5f-pf", action="store_true", help="P1410 at Mistral 5 Flash's shapes only (bits off == on, ms)")
     ap.add_argument("--glim", action="store_true", help="P1410 at Muse Glimmer's shapes only (bits off == on, ms)")
     ap.add_argument("--time-codes", default="", help="--time at Glimmer's 6656 → 9984 for these codes (comma list)")
     ap.add_argument("--glu", action="store_true", help="P1412 at Muse Glimmer's gate ‖ up only (bits, ms) + the decode "
@@ -131,6 +135,10 @@ def main():
     bad = []
     if a.glu:
         glu_test(X, bad)
+        print("PASS" if not bad else "FAIL:\n  " + "\n  ".join(bad))
+        sys.exit(1 if bad else 0)
+    if a.m5f_pf:
+        m5f_pf(X, bad)
         print("PASS" if not bad else "FAIL:\n  " + "\n  ".join(bad))
         sys.exit(1 if bad else 0)
     if a.glim:
@@ -488,6 +496,62 @@ def bench_dk(X):
                   flush=True)
         del L
         torch.cuda.empty_cache()
+
+
+def m5f_pf(X, bad):
+    """P1410 fitq_pf8n at Mistral 5 Flash's TP2 A8 prompt-chunk calls (rank 0 slices, Mia FITQ2 3.5's codes; the A8
+    operand from xh — a8_xr off, Flash's form): the GDP input (fq5 5632 → 2560 / 7680 / 3840 / 1280) and DSA q ‖ k ‖ v
+    (fq5 5632 → 8192 / 256 / 256) as one fitq_linear_n each (bf16 out, the operand made inside), the single linears of
+    K ≥ 3072 (the cache's: dsa.wo, dsa.iq fq6, sh.w1 / w2, dense w1 / w2, moe.down) at M 2048 (a lane) / 8192 — y off
+    (gemm8c_k a member) == on (gemm8r_k), bit for bit; ms a call with the cache warm vs the int8 floor 2·M·K·N / 206 TOPS"""
+    X.set_model(True, True)
+    X.set_a8_xr(False)
+    X.dcache(480 << 20)
+
+    def mk(code, K, N, si=None):
+        cv, W, c, unit, wide = CODES[code]
+        st = torch.randint(-2**31, 2**31 - 1, (K // 16, N // 16, W), dtype=torch.int32, device="cuda")
+        sr = torch.rand(N, device="cuda") * 0.02 + 0.005
+        si = si if si is not None else (torch.randint(0, 2, (K,), device="cuda") * 2 - 1).half()
+        so = (torch.randint(0, 2, (N,), device="cuda") * 2 - 1).half()
+        return st, sr, si, so, cv, unit
+
+    sig = lambda: (torch.randint(0, 2, (5632,), device="cuda") * 2 - 1).half()  # noqa: E731
+    groups = [("gdp.in", [mk("fq5", 5632, n, s_) for s_ in [sig()] for n in (2560, 7680, 3840, 1280)]),
+              ("dsa.qkv", [mk("fq5", 5632, n, s_) for s_ in [sig()] for n in (8192, 256, 256)])]
+    singles = [("dsa.wo", mk("fq5", 8192, 5632), 8192), ("dsa.iq", mk("fq6", 5632, 1024), 5632),
+               ("sh.w1", mk("fq5", 5632, 3584), 5632), ("sh.w2", mk("fq5", 3584, 5632), 3584),
+               ("dense.w1", mk("fq5", 5632, 11264), 5632), ("dense.w2", mk("fq5", 11264, 5632), 11264),
+               ("moe.down", mk("fq5", 5632, 1536), 5632)]
+    for M in (2048, 8192):
+        cases = []
+        for name, L in groups:
+            x = (torch.randn(M, 5632, device="cuda") * 2).bfloat16()
+            args = ([l[0] for l in L], [l[1] for l in L], [l[2] for l in L], [l[3] for l in L], L[0][4], L[0][5], 128)
+            N = sum(l[0].shape[1] * 16 for l in L)
+            cases.append((name, 5632, N, lambda args=args, x=x, n=len(L): X.linear_n(*args, [x] * n, 1, False),
+                          lambda it, args=args, x=x, n=len(L): X.bench_n(*args[:4], n, *args[4:], x, True, 1, it)))
+        for name, L, K in singles:
+            x = (torch.randn(M, K, device="cuda") * 2).bfloat16()
+            cases.append((name, K, L[0].shape[1] * 16, lambda L=L, x=x: [X.linear(*L, 128, x, 1, None, 1, True, 0)],
+                          lambda it, L=L, x=x: X.bench(*L, 128, x, 1, 1, it)))
+        for name, K, N, run, tm in cases:
+            it = max(3, int(40 * 2048 / M))
+            ys, ts = [], []
+            for on in (False, True):
+                X.set_pf8n(on)
+                X.dcache_clear()
+                ys.append([t.cpu() for t in run()])
+                ts.append(tm(it))
+            X.set_pf8n(False)
+            same = len(ys[0]) == len(ys[1]) and all(torch.equal(p, q) for p, q in zip(ys[0], ys[1]))
+            if not same:
+                bad.append(f"P1410 m5f {name} M {M}: y off != on")
+            fl = 2 * M * K * N / 206e12 * 1e3
+            print(f"m5f-pf {name:9s} {K:5d}→{N:5d} M {M:4d}: off {ts[0]:7.4f} → on {ts[1]:7.4f} ms ({ts[0] / fl:.2f}× → "
+                  f"{ts[1] / fl:.2f}×)  floor {fl:7.4f}  y {'== (bits)' if same else 'DIFFERS'}", flush=True)
+    X.set_model(True, False)
+    torch.cuda.empty_cache()
 
 
 def glim(X, bad):

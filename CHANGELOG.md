@@ -2,6 +2,11 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.0.24 — 2026-12-28
+- `./start.sh download --ablit` makes the uncensored variant's folder on every node (Hy4.1-flash's form): `<paths.weights>-ablit` = the pack folder's files hard-linked, the copy's own links of `model.safetensors.index.json` and `SHA256SUMS` removed before the pack repo's `ablit/` files (at `3953ff76`: the shard, its index, `ABLIT.json`, `SHA256SUMS`; sha256 checked) go in — the hand procedure it replaces (`cp -al`, then copying `ablit/` over the copy) wrote through the hard links into the pack's own index and `SHA256SUMS`. README / AGENTS: `ablit/` is at the repo's main, not the pinned pack commit; layers 14–37 (v2)
+- common: `./start.sh download`: a variant from its own repository into the folder named after the default weights' repository stops; bench_lite's decode items use a fixed prompt a task (decode numbers comparable across versions); FITQ unit tests at Mistral 5 Flash's shapes — outputs unchanged
+- image `dsv41-plus:7cf8afc4` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.0.23 — 2026-12-28
 - common: common FITQ: fused SwiGLU prompt GEMM (fitq_glu_n) and FitqModel::pf_res — off by default
 - image `dsv41-plus:7cf8afc4` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
