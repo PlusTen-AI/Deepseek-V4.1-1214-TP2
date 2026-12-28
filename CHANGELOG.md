@@ -2,6 +2,11 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.0.25 — 2026-12-28
+- decode: copy drafts in rounds of several requests too (`decode.copy_shared`, on; the engine call `spec_round_copy`): each request whose reply repeats its history verifies its copied tokens in the shared round in place of its DSpark drafts, accepted by the same rule (P811: kept while the target's draw equals them — greedy and sampled replies keep plain decoding's tokens). P805's round takes a copy whole and counts its rows (`model/spec_len.h`), its cost table reaching the logit rows (`server/model.py` draft_args); rounds without a copy keep their lengths. Before, copies ran only while one request decoded
+- common: copy drafts in shared rounds (the engine call `spec_round_copy`); 12-bit prefill linear split forms (P779 / P780, Hy4.1 only) and a FITQ A8 prompt GEMM with the clamped squared ReLU in its store (`fitq_linear_relu2c`, Mistral 5 Flash only) — off by default, outputs unchanged
+- image `dsv41-plus:7cf8afc4` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.0.24 — 2026-12-28
 - `./start.sh download --ablit` makes the uncensored variant's folder on every node (Hy4.1-flash's form): `<paths.weights>-ablit` = the pack folder's files hard-linked, the copy's own links of `model.safetensors.index.json` and `SHA256SUMS` removed before the pack repo's `ablit/` files (at `3953ff76`: the shard, its index, `ABLIT.json`, `SHA256SUMS`; sha256 checked) go in — the hand procedure it replaces (`cp -al`, then copying `ablit/` over the copy) wrote through the hard links into the pack's own index and `SHA256SUMS`. README / AGENTS: `ablit/` is at the repo's main, not the pinned pack commit; layers 14–37 (v2)
 - common: `./start.sh download`: a variant from its own repository into the folder named after the default weights' repository stops; bench_lite's decode items use a fixed prompt a task (decode numbers comparable across versions); FITQ unit tests at Mistral 5 Flash's shapes — outputs unchanged

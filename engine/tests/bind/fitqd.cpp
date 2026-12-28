@@ -19,6 +19,9 @@ void fitqd_set_dws(bool on);
 #if defined(PLUS_FITQ_SWITCHES) && PLUS_FITQ_SWITCHES >= 3
 void fitqd_swiglu(const float* g, const float* u, size_t n, bf16* out, cudaStream_t s);
 #endif
+#if defined(PLUS_FITQ_SWITCHES) && PLUS_FITQ_SWITCHES >= 4
+void fitqd_relu2c(const bf16* x, int M, int n, bf16* y, float c, cudaStream_t s);
+#endif
 double fitqd_probe_seq(const std::vector<const void*>& ptrs, const std::vector<long>& bytes, int iters, cudaStream_t s);
 double fitqd_probe_pat(const std::vector<const void*>& ptrs, long kb, int KT, int pb, int kpc, int tma, int iters,
                        cudaStream_t s);
@@ -220,6 +223,53 @@ std::vector<torch::Tensor> swiglu_ref(torch::Tensor g, torch::Tensor u, int iter
   return {o, torch::full({1}, double(ms) / iters, g.options().dtype(torch::kFloat64))};
 }
 #endif
+#if defined(PLUS_FITQ_SWITCHES) && PLUS_FITQ_SWITCHES >= 4
+template <class F>
+double timed_loop(F&& f, int iters) {
+  auto s = cur();
+  for (int i = 0; i < 2; ++i) f();
+  cudaEvent_t a, b;
+  cudaEventCreate(&a), cudaEventCreate(&b);
+  cudaEventRecord(a, s);
+  for (int i = 0; i < iters; ++i) f();
+  cudaEventRecord(b, s);
+  cudaEventSynchronize(b);
+  float ms = 0.f;
+  cudaEventElapsedTime(&ms, a, b);
+  cudaEventDestroy(a), cudaEventDestroy(b);
+  return double(ms) / iters;
+}
+// P1413 (test_fitqd.py --relu2c): fitq_linear_relu2c on one linear (kind 1, the operand made inside) — y bf16 [M, out]
+// (empty: not taken); iters > 0: + ms a call (the decode cache warm after the first calls)
+std::vector<torch::Tensor> relu2c(torch::Tensor st, torch::Tensor sr, torch::Tensor si, torch::Tensor so, int code,
+                                  double unit, int rot_out, torch::Tensor x, double c, int iters) {
+  auto w = lin(st, sr, si, so, code, unit, rot_out);
+  const int M = int(x.size(0));
+  auto y = torch::zeros({M, w.out}, x.options().dtype(torch::kBFloat16));
+  auto ws = torch::empty({int64_t(P::fitq_ws_bytes(w, M)) + 256}, x.options().dtype(torch::kUInt8));
+  auto run = [&] {
+    return P::fitq_linear_relu2c(w, 1, reinterpret_cast<const bf16*>(x.data_ptr()), M, int(x.stride(0)),
+                                 reinterpret_cast<bf16*>(y.data_ptr()), float(c), cur(), ws.data_ptr());
+  };
+  if (!run()) return {};
+  if (iters <= 0) return {y};
+  const double ms = timed_loop(run, iters);
+  return {y, torch::full({1}, ms, x.options().dtype(torch::kFloat64))};
+}
+// the reference relu2c (fitqd_k.cu: Flash's glue k_relu2c as it is) on a bf16 [M, n] → a new tensor; iters > 0: + ms
+std::vector<torch::Tensor> relu2c_ref(torch::Tensor h, double c, int iters) {
+  TORCH_CHECK(h.scalar_type() == torch::kBFloat16 && h.is_contiguous() && h.size(1) % 8 == 0, "bf16 [M, n % 8]");
+  auto o = torch::empty_like(h);
+  auto run = [&] {
+    P::fitqd_relu2c(reinterpret_cast<const bf16*>(h.data_ptr()), int(h.size(0)), int(h.size(1)),
+                    reinterpret_cast<bf16*>(o.data_ptr()), float(c), cur());
+  };
+  run();
+  if (iters <= 0) return {o};
+  const double ms = timed_loop(run, iters);
+  return {o, torch::full({1}, ms, h.options().dtype(torch::kFloat64))};
+}
+#endif
 // ms an iteration of a timed loop over G groups of n members (st … so: G·n entries, group g = entries g·n … g·n + n − 1;
 // one code / unit / rot_out): iteration i runs group i % G — as one fitq_linear_n call (use_n) or its members'
 // fitq_linear calls in turn (bf16 out, each its own y) — so with G · group bytes ≫ L2 every call reads its weights
@@ -361,6 +411,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 #if defined(PLUS_FITQ_SWITCHES) && PLUS_FITQ_SWITCHES >= 3
   m.def("glu", &glu);
   m.def("swiglu_ref", &swiglu_ref);
+#endif
+#if defined(PLUS_FITQ_SWITCHES) && PLUS_FITQ_SWITCHES >= 4
+  m.def("relu2c", &relu2c);
+  m.def("relu2c_ref", &relu2c_ref);
 #endif
 #ifdef PLUS_FITQ_SWITCHES
   m.def("test_cfg", [](int mtb, int mb, int lv) { PLUS_NS::fitq_test_cfg(mtb, mb, lv); });

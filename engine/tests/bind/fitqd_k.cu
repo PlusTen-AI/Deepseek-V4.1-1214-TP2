@@ -161,4 +161,35 @@ void fitqd_swiglu(const float* g, const float* u, size_t n, bf16* out, cudaStrea
   CUDA_CHECK(cudaGetLastError());
 }
 #endif
+#if defined(PLUS_FITQ_SWITCHES) && PLUS_FITQ_SWITCHES >= 4
+// test_fitqd.py --relu2c: P1413's reference — Mistral 5 Flash's glue relu2c (models/mistral-5-flash kernels/glue glue.cu
+// relu2c_v / k_relu2c, = kernels/gemm/gemm_fmt.cuh relu2c), its kernel and launch copied as they are (out of place)
+namespace {
+__device__ __forceinline__ float relu2c_v(float h, float c, float ci) {
+  const float cl = __fmul_rn(c, tanhf(__fmul_rn(h, ci)));
+  const float r = cl != cl ? cl : fmaxf(cl, 0.f);
+  return __fmul_rn(r, r);
+}
+__global__ void __launch_bounds__(256) relu2c_ref_k(const bf16* x, long ldx, bf16* y, long ldy, int n8, float c,
+                                                     float ci) {
+  const uint4* xr = reinterpret_cast<const uint4*>(x + size_t(blockIdx.x) * ldx);
+  uint4* yr = reinterpret_cast<uint4*>(y + size_t(blockIdx.x) * ldy);
+  for (int v = threadIdx.x; v < n8; v += blockDim.x) {
+    uint4 u = xr[v];
+    __nv_bfloat162* p = reinterpret_cast<__nv_bfloat162*>(&u);
+#pragma unroll
+    for (int k = 0; k < 4; k++) {
+      const float2 f = __bfloat1622float2(p[k]);
+      p[k] = __floats2bfloat162_rn(relu2c_v(f.x, c, ci), relu2c_v(f.y, c, ci));
+    }
+    yr[v] = u;
+  }
+}
+}  // namespace
+void fitqd_relu2c(const bf16* x, int M, int n, bf16* y, float c, cudaStream_t s) {
+  if (M <= 0) return;
+  relu2c_ref_k<<<M, 256, 0, s>>>(x, n, y, n, n / 8, c, float(1.0 / double(c)));
+  CUDA_CHECK(cudaGetLastError());
+}
+#endif
 }  // namespace PLUS_NS

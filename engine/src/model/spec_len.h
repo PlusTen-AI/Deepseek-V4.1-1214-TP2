@@ -29,6 +29,10 @@ struct SpecLenSeq {
   int n_conf = 0;
   int drafts = 0;  // drafted
   int cap = 0;     // > 0: at most cap tokens this round
+  // a copy in a shared round (P168, decode.copy_shared — the binding's spec_round_copy): its drafts are copied tokens
+  // without confidences, verified whole (P804: ≤ cap − 1); with P805 its rows count in the round (each copied token
+  // as one expected token) and the others' rows are picked beside them
+  bool copy = false;
 };
 
 inline float spec_sigm(float x) { return 1.f / (1.f + std::exp(-x)); }
@@ -42,7 +46,7 @@ inline std::vector<int> spec_lengths(const std::vector<SpecLenSeq>& q, bool conf
   for (int b = 0; b < B; b++) {
     n[b] = q[b].drafts;
     if (q[b].cap > 0 && cap_verify) n[b] = std::max(0, std::min(n[b], q[b].cap - 1));
-    if (!conf_gate || gate == 0.f || q[b].n_conf < q[b].drafts) {
+    if (q[b].copy || !conf_gate || gate == 0.f || q[b].n_conf < q[b].drafts) {
       k[b] = n[b];
     } else if (gate > 0.f) {
       float s = 1.f;
@@ -56,6 +60,8 @@ inline std::vector<int> spec_lengths(const std::vector<SpecLenSeq>& q, bool conf
   }
   int R = B;
   float E = float(B);
+  for (int b = 0; b < B; b++)  // (copies: their rows whole)
+    if (q[b].copy) R += n[b], E += float(n[b]);
   const float* ms = table.data() + size_t(B - 1) * W;
   std::vector<float> p(B, 1.f);
   std::vector<int> nx(B, 0), pick;
@@ -66,7 +72,7 @@ inline std::vector<int> spec_lengths(const std::vector<SpecLenSeq>& q, bool conf
     int c = -1;
     float g = -1.f;
     for (int i = 0; i < B; i++)
-      if (nx[i] < n[i] && nx[i] < q[i].n_conf) {
+      if (!q[i].copy && nx[i] < n[i] && nx[i] < q[i].n_conf) {
         const float v = p[i] * spec_sigm(q[i].conf[nx[i]]);
         if (v > g) g = v, c = i;
       }
@@ -76,7 +82,7 @@ inline std::vector<int> spec_lengths(const std::vector<SpecLenSeq>& q, bool conf
     pick.push_back(c);
     best = E / ms[R], bm = pick.size();
   }
-  std::fill(k.begin(), k.end(), 0);
+  for (int b = 0; b < B; b++) k[b] = q[b].copy ? n[b] : 0;
   for (size_t i = 0; i < bm; i++) k[pick[i]]++;
   return k;
 }

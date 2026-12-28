@@ -44,8 +44,9 @@
 // short, its missing tiles neither read nor stored; fitq_linear_n's dk members still need 128); x 16-byte aligned, ldx % 4 == 0; y [M, ldy] (ldy 0 = out, else
 // ≥ out and % 4 == 0), 16-byte aligned (fp32) / 8-byte (bf16); streams 16-byte aligned; M ≥ 0.
 #pragma once
-// (the test bindings' guard: switches newer than common-1.6.41 — dk64 … pf8n, dws, a8_xr; 3: fitq_glu_n)
-#define PLUS_FITQ_SWITCHES 3
+// (the test bindings' guard: switches newer than common-1.6.41 — dk64 … pf8n, dws, a8_xr; 3: fitq_glu_n; 4:
+// fitq_linear_relu2c)
+#define PLUS_FITQ_SWITCHES 4
 #include <cuda_fp16.h>
 #include <cstddef>
 #include <cstdint>
@@ -201,6 +202,14 @@ size_t fitq_ws_bytes_n(const FitqLin* const* w, int n, int M);
 bool fitq_glu_n(const FitqCall* c, int kind, int M, bf16* y, int ldy, cudaStream_t s, void* ws,
                 const FitqOp8* op = nullptr);
 size_t fitq_ws_bytes_glu(const FitqLin& w, int M);
+// P1413 (a model's patch; nothing calls it by default): one linear's bf16 output with the clamped squared ReLU applied
+// in gemm8r_k's store — prompt chunks (kind kExl3Prefill) under the A8 form with FitqModel::pf8n, the linear taken by
+// the decode cache: y [M, out] (ldy: 0 = out) = bf16(relu2c(fp32(bf16(v)))) with relu2c(h) = r · r, r = max(0, c ·
+// tanhf(h · fl(1/c))) (NaN kept) — kernels/gemm/gemm_fmt.cuh relu2c's operations (Mistral's fork mlp.py), the same bits
+// as the bf16 fitq_linear call followed by a pass of that relu2c over its output. ws: fitq_ws_bytes(w, M). false = not
+// taken (nothing launched: another kind, the A16 form, pf8n off, M ≤ 64, c 0, the cache does not take it).
+bool fitq_linear_relu2c(const FitqLin& w, int kind, const bf16* x, int M, int ldx, bf16* y, float c, cudaStream_t s,
+                        void* ws, int ldy = 0);
 
 // Shared-memory opt-ins of every kernel; call once before any graph capture (calls do it lazily too)
 void fitq_init();

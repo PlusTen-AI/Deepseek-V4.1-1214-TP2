@@ -96,7 +96,9 @@ def draft_args(S):
     dspark_cost.check_verify(v)
     if v == "gate":
         return {"gate": float(dc.get("gate", 0.0)), "fixed": DRAFTS}
-    rmax = dspark_cost.rmax_of(slots, DRAFTS)
+    # (decode.copy_shared: a shared round's copies reach the logit rows — max(slots × (drafts + 1), copy_rows); the
+    # table's values for R ≤ slots × (drafts + 1) are the same either way)
+    rmax = dspark_cost.rmax_of(slots, DRAFTS, dc["copy_rows"] if dc.get("copy") and dc.get("copy_shared") else 0)
     return {"gate": -1.0, "fixed": DRAFTS, "round_cost": round_cost(slots, rmax), "rmax": rmax}
 
 

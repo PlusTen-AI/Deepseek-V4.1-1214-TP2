@@ -439,6 +439,7 @@ std::vector<int> DsvDraft::lengths(const std::vector<SpecSeq*>& seqs) const {
   for (size_t b = 0; b < seqs.size(); b++) {
     const SpecSeq& q = *seqs[b];
     v[b] = SpecLenSeq{q.conf.data(), int(q.conf.size()), int(q.drafts.size()), q.cap};
+    v[b].copy = q.conf.empty() && !q.drafts.empty();  // (spec_round_copy: copied tokens; DSpark drafts carry conf)
   }
   return spec_lengths(v, patch::on(patch::conf_gate), gate_, patch::on(patch::cap_verify), patch::on(patch::verify_joint),
                       rcost_, rcost_rmax_);

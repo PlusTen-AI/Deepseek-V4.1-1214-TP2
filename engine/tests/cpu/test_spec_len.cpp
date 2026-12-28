@@ -63,6 +63,22 @@ int main() {
   CHECK(spec_lengths({seq(c1)}, true, -1.f, true, true, table(1, 2, 35.f, 4.f), 2)[0] <= 1, "table rows: R ≤ rmax");
   CHECK(spec_lengths({seq(c1), seq(c1)}, true, -1.f, true, true, table(1, rmax, 35.f, 4.f), rmax)[0] == 5,
         "table without B 2: every draft");
+  {  // a copy in a shared round (spec_round_copy): copied tokens, no confidences — whole (≤ cap − 1), counted in R
+    SpecLenSeq cp{nullptr, 0, 20, 0};
+    cp.copy = true;
+    SpecLenSeq cc = cp;
+    cc.cap = 9;
+    const int rm = 40;
+    const auto t = table(2, rm, 35.f, 4.f);
+    const auto k = spec_lengths({seq(c1), cp}, true, -1.f, true, true, t, rm);
+    const auto k1 = spec_lengths({seq(c1), seq(c1)}, true, -1.f, true, true, t, rm);
+    CHECK(k[1] == 20, "copy: every copied token (%d)", k[1]);
+    CHECK(k[0] <= k1[0], "copy rows count in the round: %d (without the copy %d)", k[0], k1[0]);
+    CHECK(spec_lengths({seq(c1), cc}, true, -1.f, true, true, t, rm)[1] == 8, "copy at cap 9: 8");
+    CHECK(spec_lengths({seq(c1), cc}, true, 0.5f, true, true, {}, 0)[1] == 8, "copy, gate > 0: whole (cap 9: 8)");
+    const auto ks = spec_lengths({seq(c1), cp}, true, -1.f, true, true, table(2, 12, 35.f, 4.f), 12);
+    CHECK(ks[0] == 5 && ks[1] == 20, "rows past the table: every draft (%d / %d)", ks[0], ks[1]);
+  }
   std::printf("[spec_len] %s\n", bad ? "FAILED" : "all passed");
   return bad != 0;
 }

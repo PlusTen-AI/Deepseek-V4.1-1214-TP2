@@ -21,6 +21,8 @@ are valid tiles; random s_row, signs; the pack's units), against an independent 
   --m5f-pf  P1410 (FitqModel::pf8n) at Mistral 5 Flash's TP2 A8 prompt calls (a8_xr off, Flash's form; the GDP input and
             DSA q ‖ k ‖ v groups as one fitq_linear_n each, the single linears the cache takes), M 2048 / 8192: y off ==
             on (bits) and ms a call off / on (cache warm) vs the int8 floor (only this section)
+  --relu2c  P1413 (fitq_linear_relu2c) at Mistral 5 Flash's TP2 shared / dense w1: the fused clamped ReLU² == Flash's
+            glue relu2c pass (copied) over the bf16 call's output (bits), ms fused vs GEMM + pass (only this section)
   --codes   only these codes' linears (comma list; the fq5 fitq_linear_n plumbing skipped unless fq5 is named)
   --time-codes  with --time: ms at Muse Glimmer's TP2 gate / up shape (6656 → 9984) for these codes instead of Flash's
             shapes (any --codes)
@@ -124,6 +126,7 @@ def main():
     ap.add_argument("--time-codes", default="", help="--time at Glimmer's 6656 → 9984 for these codes (comma list)")
     ap.add_argument("--glu", action="store_true", help="P1412 at Muse Glimmer's gate ‖ up only (bits, ms) + the decode "
                     "cache's cost")
+    ap.add_argument("--relu2c", action="store_true", help="P1413 at Mistral 5 Flash's shared / dense w1 only (bits, ms)")
     a = ap.parse_args()
     sys.path.insert(0, a.fitq2)
     import fitq2 as F2
@@ -135,6 +138,10 @@ def main():
     bad = []
     if a.glu:
         glu_test(X, bad)
+        print("PASS" if not bad else "FAIL:\n  " + "\n  ".join(bad))
+        sys.exit(1 if bad else 0)
+    if a.relu2c:
+        relu2c_test(X, bad)
         print("PASS" if not bad else "FAIL:\n  " + "\n  ".join(bad))
         sys.exit(1 if bad else 0)
     if a.m5f_pf:
@@ -624,6 +631,48 @@ def glim(X, bad):
                   flush=True)
         del x6
         torch.cuda.empty_cache()
+    X.set_model(True, False)
+
+
+def relu2c_test(X, bad):
+    """P1413 fitq_linear_relu2c at Mistral 5 Flash's TP2 A8 prompt calls (a8_xr off, P1410 on): shared w1 (fq5 5632 →
+    3584) and dense w1 (fq5 5632 → 11264) at M 2048 (a lane) / 8192 — y == the bf16 fitq_linear call then the reference
+    relu2c (Flash's glue k_relu2c, copied; c 16) over its output, bit for bit, incl. values past the clamp (x · 4); ms a
+    call of the fused GEMM vs the GEMM + that pass (cache warm)"""
+    X.set_model(True, True)
+    X.set_a8_xr(False)
+    X.set_pf8n(True)
+    X.dcache(480 << 20)
+    for name, N in (("sh.w1", 3584), ("dense.w1", 11264)):
+        cv, W, c, unit, wide = CODES["fq5"]
+        st = torch.randint(-2**31, 2**31 - 1, (5632 // 16, N // 16, W), dtype=torch.int32, device="cuda")
+        sr = torch.rand(N, device="cuda") * 0.02 + 0.005
+        si = (torch.randint(0, 2, (5632,), device="cuda") * 2 - 1).half()
+        so = (torch.randint(0, 2, (N,), device="cuda") * 2 - 1).half()
+        L = (st, sr, si, so, cv, unit)
+        for M in (2048, 8192):
+            x = (torch.randn(M, 5632, device="cuda") * 4).bfloat16()
+            X.dcache_clear()
+            h = X.linear(*L, 128, x, 1, None, 1, True, 0)
+            yref = X.relu2c_ref(h, 16.0, 0)[0]
+            X.dcache_clear()
+            yf = X.relu2c(*L, 128, x, 16.0, 0)
+            same = len(yf) == 1 and torch.equal(yf[0], yref)
+            if not same:
+                bad.append(f"P1413 {name} M {M}: y {'not taken' if not yf else 'DIFFERS'}")
+            it = max(3, int(40 * 2048 / M))
+            tg = X.bench(*L, 128, x, 1, 1, it)
+            tr = X.relu2c_ref(h, 16.0, it)[1].item()
+            tf = X.relu2c(*L, 128, x, 16.0, it)[1].item() if yf else float("nan")
+            fl = 2 * M * 5632 * N / 206e12 * 1e3
+            clamp = float((h.float().abs() * (1 / 16) > 1).float().mean())
+            print(f"relu2c {name:8s} 5632→{N:5d} M {M:4d}: y {'== (bits)' if same else 'DIFFERS'} · GEMM {tg:7.4f} + pass "
+                  f"{tr:7.4f} = {tg + tr:7.4f} ({(tg + tr) / fl:.2f}×) → fused {tf:7.4f} ms ({tf / fl:.2f}×)  floor "
+                  f"{fl:7.4f} · |h| > c: {100 * clamp:.1f} %", flush=True)
+            del x, h, yref, yf
+        del L, st
+        torch.cuda.empty_cache()
+    X.set_pf8n(False)
     X.set_model(True, False)
 
 

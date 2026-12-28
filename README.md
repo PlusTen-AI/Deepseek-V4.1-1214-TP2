@@ -41,7 +41,7 @@ cp serve.local.toml.example serve.local.toml   # the worker, its CX7 address, th
 ./stop.sh          # drains, stops both, reports that nothing is left behind
 ```
 
-**Engine: Plus 1.0.24** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
+**Engine: Plus 1.0.25** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
 
 ## Why this engine
 
@@ -50,7 +50,7 @@ cp serve.local.toml.example serve.local.toml   # the worker, its CX7 address, th
   DeepSeek's own `inference/model.py`, and every weight runs exactly as the pack stores it.
 - **Drafting that never changes a reply.** DeepSeek's own DSpark drafter writes ahead, as many drafts as its
   confidence and the load are worth, by one rule at every temperature; replies that repeat earlier text get copy
-  drafts. The target checks every token, so the reply is the one plain decoding gives. Deterministic and
+  drafts, also while other requests decode beside them. The target checks every token, so the reply is the one plain decoding gives. Deterministic and
   batch-invariant: the same reply alone or next to three others.
 - **Fits in two Sparks.** The original checkpoint (~510 GB) does not; the 203 GB pack does, at a KL of 0.0143 from
   the original. The Engram tables stream from NVMe instead of filling memory.

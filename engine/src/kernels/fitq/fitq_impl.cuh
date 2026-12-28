@@ -85,6 +85,9 @@ struct Args {
   // A8 prompt, an operand given packed by rows (fitq_linear_n's FitqOp8): row r at a8 + r · rb8 = [a: in bytes][s: in /
   // 128 fp32][S fp32]; 0: the separate arrays above (every other call)
   int rb8;
+  // P1413 (fitq_linear_relu2c; gemm8r_k's bf16 store only): c, fl(1/c) of the clamped squared ReLU on the bf16 output
+  // (0: none — every other call)
+  float act_c, act_ci;
 };
 __device__ __forceinline__ const uint8_t* a8_row(const Args& a, int r) {
   return reinterpret_cast<const uint8_t*>(a.a8) + size_t(r) * (a.rb8 ? a.rb8 : a.in);
@@ -2454,6 +2457,13 @@ static_assert(SMEM <= kSmemBlock, "gemm8r smem");
 // P1412: a CTA's scratch — each consumer thread's 64 fp32 epilogue values of the gate's tile (8 column tiles × 2 × 4),
 // a value i of thread t at [i][t] (coalesced; written and read back by the same thread only)
 constexpr int kGluWs = 64 * c8k::NC;
+// P1413: the clamped squared ReLU of a bf16 output h (kernels/gemm/gemm_fmt.cuh gk::relu2c, verbatim — Mistral's fork
+// mlp.py: c · tanh(h · ci) (tanhf = libdevice), max(0, ·) with NaN kept, squared; the caller rounds to bf16)
+__device__ __forceinline__ float relu2c_f(float h, float c, float ci) {
+  const float cl = __fmul_rn(c, tanhf(__fmul_rn(h, ci)));
+  const float r = cl != cl ? cl : fmaxf(cl, 0.f);
+  return __fmul_rn(r, r);
+}
 // P1412: the SwiGLU of a gate ‖ up pair's fp32 values, fl(fl(g / fl(1 + e^−g)) · u) (bf16 by the store's RN) — expf
 // (libdevice; the engines build every .cu with one set of nvcc flags, no fast math) and IEEE division: Muse Glimmer's
 // glue swiglu_f32 (muse's gate ‖ up epilogue) operation for operation
@@ -2733,7 +2743,11 @@ __global__ void __launch_bounds__(c8k::NTH, 1) gemm8r_k(const __grid_constant__ 
             o.x = __fadd_rn(o.x, v0), o.y = __fadd_rn(o.y, v1);
             *p = o;
           } else {
-            const __nv_bfloat162 w = __floats2bfloat162_rn(v0, v1);
+            __nv_bfloat162 w = __floats2bfloat162_rn(v0, v1);
+            if (a.act_c != 0.f) {  // P1413: relu2c on the bf16 values (the separate pass's operations)
+              const float2 h = __bfloat1622float2(w);
+              w = __floats2bfloat162_rn(relu2c_f(h.x, a.act_c, a.act_ci), relu2c_f(h.y, a.act_c, a.act_ci));
+            }
             *reinterpret_cast<__nv_bfloat162*>(static_cast<bf16*>(a.y) + at) = w;
           }
         }
@@ -3103,6 +3117,25 @@ bool glu_n(const FitqCall* c, int M, bf16* y, int ldy, cudaStream_t s, void* ws,
   return true;
 }
 
+// P1413 (fitq_dense.h fitq_linear_relu2c): one linear's prompt chunk through P1410's cache and gemm8r_k with relu2c on
+// its bf16 store — every condition checked before anything is launched (false: nothing launched)
+bool relu2c_1(const FitqLin& w, const bf16* x, int M, int ldx, bf16* y, int ldy, float c, cudaStream_t s, void* ws) {
+  if (!ws || !y || c == 0.f || M <= kDecMaxM || !a8_for(1) || !fitq_model().pf8n || g_force != 0) return false;
+  check(w);
+  if (!ldy) ldy = w.out;
+  if (ldy < w.out || ldy % 4) qlog::fail("fitq", "relu2c: ldy %d for %d outputs", ldy, w.out);
+  init_once();
+  Args m = args_of(w, M, ldx, y, ldy, kBF16, x);
+  int code = w.code;
+  by_code(code, [&](auto cc) { m.c8 = c8<decltype(cc)::value>(); });
+  if (!dcache_takes(&m, 1, s)) return false;
+  m.act_c = c, m.act_ci = float(1.0 / double(c));  // (fl(1/c): the separate pass's argument)
+  op8(m, w, x, M, ldx, ws, s);
+  if (!dcache_n(&m, &code, 1, s)) qlog::fail("fitq", "relu2c: the decode cache refused a linear it takes");
+  launch8n(&m, 1, s);
+  return true;
+}
+
 }  // namespace
 
 int fitq_code(const char* n) {
@@ -3197,6 +3230,10 @@ bool fitq_glu_n(const FitqCall* c, int kind, int M, bf16* y, int ldy, cudaStream
   return kind == 1 && c && glu_n(c, M, y, ldy, s, ws, op);
 }
 size_t fitq_ws_bytes_glu(const FitqLin& w, int M) { return M > 0 ? op8_bytes(w, M) + glu_ws_bytes() : 0; }
+bool fitq_linear_relu2c(const FitqLin& w, int kind, const bf16* x, int M, int ldx, bf16* y, float c, cudaStream_t s,
+                        void* ws, int ldy) {
+  return kind == 1 && relu2c_1(w, x, M, ldx, y, ldy, c, s, ws);
+}
 void fitq_init() { init_once(); }
 void fitq_dcache_init(size_t bytes, cudaStream_t s) {
   if (g_dc.buf) CUDA_CHECK(cudaFree(g_dc.buf));

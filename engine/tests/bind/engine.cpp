@@ -295,6 +295,35 @@ std::vector<int> spec_copy(int slot, const std::vector<int>& copy, int cap, int 
   return sp.copy(g_tg, *v[0], c, follow, dn);
 }
 
+// *opt* decode.copy_shared (P168 copy drafts in shared rounds; docs/iface.md — ERNIE / Qwen3.8's form): spec_round with
+// copies[i] (not empty) verified in place of sequence i's drafts — under the round's accept as a one-token draft (P811:
+// kept while the target's draw equals it; off: a one-hot q), so greedy sequences keep plain decoding's tokens and
+// sampled ones its distribution; no confidences (model/spec_len.h takes a copy whole, ≤ cap − 1, its rows counted in
+// P805's round), ≤ kSpecRows − 1 of them; every sequence's next drafts as spec_round makes them
+std::vector<std::vector<int>> spec_round_copy(const std::vector<int>& slots, bool draft_next, const std::vector<int>& caps,
+                                              const std::vector<std::vector<int>>& copies) {
+  if (!patch::on(patch::copy_draft)) qlog::fail("spec", "spec_round_copy with P168 copy_draft off");
+  if (copies.size() != slots.size()) qlog::fail("spec", "spec_round_copy: %zu copies for %zu slots", copies.size(), slots.size());
+  auto v = seqs_of(slots);
+  Spec& sp = spec();
+  long rows = 0;
+  for (size_t i = 0; i < v.size(); i++) {
+    SpecSeq& q = *v[i];
+    if (!copies[i].empty()) {
+      const int k = int(copies[i].size());
+      if (sp.gm_on(q.slot)) qlog::fail("spec", "spec_round_copy: slot %d is constrained (P808)", q.slot);
+      if (k > kSpecRows - 1 || (i < caps.size() && caps[i] > 0 && k > caps[i] - 1) || q.pos + k >= E->cfg().ctx)
+        qlog::fail("spec", "spec_round_copy: slot %d: %d copied tokens (cap %d, ≤ %d, position %d of %d)", q.slot, k,
+                   i < caps.size() ? caps[i] : 0, kSpecRows - 1, q.pos, E->cfg().ctx);
+      q.drafts = copies[i], q.conf.clear(), q.qp.clear(), q.src_ok = true;
+      sp.qd.at(q.slot) = Spec::QDraw{};  // (one-hot q: not drawn)
+    }
+    rows += 1 + long(q.drafts.size());
+  }
+  if (rows > E->cfg().logit_rows) qlog::fail("spec", "spec_round_copy: %ld rows > logit_rows %d", rows, E->cfg().logit_rows);
+  return spec_round(slots, draft_next, caps);
+}
+
 std::map<std::string, double> spec_stats(bool reset) {
   if (!g_spec) return {};
   const SpecStats s = g_spec->stats;
@@ -460,6 +489,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("spec_round", &spec_round, py::arg("slots"), py::arg("draft_next") = true, py::arg("caps") = std::vector<int>{});
   m.def("spec_copy", &spec_copy, py::arg("slot"), py::arg("copy"), py::arg("cap") = 0, py::arg("follow") = -1,
         py::arg("draft_next") = true);
+  m.def("spec_round_copy", &spec_round_copy, py::arg("slots"), py::arg("draft_next"), py::arg("caps"),
+        py::arg("copies"));  // *opt* decode.copy_shared
   m.def("spec_draft", [](const std::vector<int>& slots) {
     auto v = seqs_of(slots);
     py::gil_scoped_release nogil;

@@ -100,6 +100,12 @@ gate = 0.0
 # with or without the field (test_sched pred: 191 / 200 tokens from a right prediction, 0 from a wrong one, tokens
 # equal in every case); not part of the cache key. On here.
 prediction = true
+# Copy drafts in rounds of several requests too (common decode.copy_shared, default off; the binding's spec_round_copy):
+# each request whose reply repeats its history verifies its copied tokens in the shared round in place of its DSpark
+# drafts (at most the logit rows / the round's requests − 1), the others their drafts — under the round's acceptance,
+# so greedy replies keep plain decoding's tokens and sampled ones its distribution. P805's round counts a copy's rows
+# whole (model/spec_len.h) and its table reaches the logit rows (server/model.py draft_args). On here.
+copy_shared = true
 
 [thinking]
 # Thinking is on unless a request turns it off (reasoning_effort none, enable_thinking false). The six efforts are the

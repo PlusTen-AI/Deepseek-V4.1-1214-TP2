@@ -21,6 +21,9 @@ byte; ms per call.
          ms against the byte floor (237 GB/s).
   parts  the shared gate ‖ up as one lin_forward_parts call == two lin_forward calls at M 1 … 8192 (P115 off).
   deep   P777: decode 12-bit grids ≤ one CTA an SM, off == on at M 1 / 8 / 32 / 64; ms on at 1 / 8 / 32 (off: recorded).
+  s2     (--only s2) P779 lin12_cl_sum (split 2) / P780 lin12_seq (splits 3+ forced): == the current path at M 300 / 2048 / 8192
+         (GLU, bf16, add, fp32 shapes); ms: Hy4.1's GLU 768 × 3072 S 2 and idx.proj 144 × 3072 S 8 at 2048, router
+         512 × 3072 S 4 at 1024.
   cmp    (--only cmp, timing only) the 12-bit copy's prefill kernel (P098, P775) vs the bf16 copy's (P004 / the base
          K-split kernel) at M 8192 on Hy4.1's BF16 shapes (rank halves), each pair bitwise equal; TF/s against bf16 103.
 --build: compile only."""
@@ -325,6 +328,53 @@ if "deep" in only:
             LM.patch_set("lin_dec_deep", False)
         if r:
             say(f"deep {name} {n}×{k} on: " + " · ".join(r) + f" µs · floor {fl:.1f} µs")
+
+# ---- speed2 (--only s2): P779 lin12_cl_sum (P775's split-2 sum, every partner value read at once) and P780 lin12_seq
+#      (Row8's chains in turn, no cluster: the engine's rule takes split 8; forced here for 3 / 4 / 5 too) — each bitwise the current path (P775 on, P900's table) at
+#      M 300 / 2048 / 8192; ms at the engine's rows: the shared gate ‖ up GLU (split 2) and idx.proj (144 × 3072 split 8
+#      fp32) a lane's 2048, the router (512 × 3072 split 4 fp32, P261 SP) 1024
+if "s2" in only:
+    def reset():
+        LM.patch_set("lin12_cl_sum", False), LM.patch_set("lin12_seq", False), LM.p098_tile(-1)
+
+    def form(name):  # after reset: "p779" / "p780", " Row" / " Small" forces the cluster's tile
+        reset()
+        LM.patch_set("lin12_cl_sum" if name.startswith("p779") else "lin12_seq", True)
+        if name.endswith("Row") or name.endswith("Small"):
+            LM.p098_tile(0 if name.endswith("Row") else 1)
+
+    LM.patch_set("lin12_split_pf", True)
+    MS = (300, 2048, 8192)
+    fl = lambda M, n, k, c=1: c * 2 * M * n * k / 103e12 * 1e3
+    for n, k, sp, kind in ((768, 3072, 0, "glu"), (768, 3072, 0, "bf16"), (768, 3072, 0, "add"), (1024, 4096, 2, "f32"),
+                           (512, 3072, 3, "bf16"), (512, 3072, 4, "bf16"), (256, 2560, 5, "bf16"), (256, 2560, 8, "bf16"),
+                           (512, 3072, 4, "add"), (512, 3072, 4, "glu"), (144, 3072, 0, "f32"), (512, 3072, 0, "f32")):
+        w = (torch.randn(n, k) * 0.02).bfloat16()
+        h = make(w, ONLY, sp)
+        h2 = make((torch.randn(n, k) * 0.02).bfloat16(), ONLY, sp) if kind == "glu" else None
+        S = LM.info(h)[2]
+        x = x_of(k)
+        add = (torch.randn(8192, n, device=dev) * 0.5).bfloat16().contiguous()
+        call = ((lambda M: LM.run_add(h, x, add, M)) if kind == "add" else (lambda M: LM.run_glu(h, h2, x, M))
+                if kind == "glu" else (lambda M: run(h, x, M, kind == "f32")))
+        forms = ("p780",) if S >= 3 else ("p779",) if kind in ("f32", "add") else ("p779 Row", "p779 Small")
+        for M in MS:
+            reset()
+            ref = call(M)
+            for f in forms:
+                form(f)
+                check(f"s2 {kind} {n}×{k} S {S} M {M} {f} == current", same(call(M), ref))
+        Mt = {(768, "glu"): 2048, (144, "f32"): 2048, (512, "f32"): 1024}.get((n, kind))
+        if not a.no_time and Mt:
+            bench = ((lambda: min(LM.bench_glu(h, h2, x, Mt, 20) for _ in range(3))) if kind == "glu"
+                     else (lambda: ms([[h]], x, Mt, True)))
+            r = []
+            for f in ("current", forms[0]):
+                reset() if f == "current" else form(f)
+                r.append(f"{f} {bench():.3f}")
+            say(f"s2 {kind} {n}×{k} S {S} M {Mt}: " + " · ".join(r) + f" ms · floor {fl(Mt, n, k, 2 if kind == 'glu' else 1):.3f}")
+    reset()
+    LM.patch_set("lin12_split_pf", False)
 
 say(f"{'all ok' if not fails else 'FAILED: ' + ', '.join(fails)}")
 sys.exit(1 if fails else 0)

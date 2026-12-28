@@ -17,7 +17,9 @@
 // bf16 copy's). With P098 on, a Lin that has both copies also takes that prefill kernel at M > 64. That kernel takes
 // K splits with fp32 outputs (summed through y); P775 lin12_split_pf adds those with bf16 outputs (before: 64-row passes
 // of the decode kernel) and runs the fp32 ones the same way — the splits as CTAs of a cluster, summed through
-// distributed shared memory in split order (same bits).
+// distributed shared memory in split order (same bits). P779 lin12_cl_sum: that sum at split 2 with every partner value
+// read at once (same additions); P780 lin12_seq: 8 splits without a cluster — a CTA's warps chain the splits
+// in turn, the running sum v = P0, v += P1, … kept beside them (same bits).
 // P774 lin12_exc: at upload, a matrix whose 12-bit copy would carry more than 16·k / 1024 exceptions in a 16-row tile
 // (0.1 % of its values) keeps the bf16 copy instead (kPack12Only → the bf16 copy alone, kPack12Both → no 12-bit copy):
 // the decode kernel walks a tile's exceptions one by one, so such a copy is slower than the bf16 bytes (same bits).

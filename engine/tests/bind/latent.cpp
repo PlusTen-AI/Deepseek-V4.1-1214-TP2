@@ -126,5 +126,15 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     attn_merge2(ptr<const float>(pa), ptr<const float>(pb), ptr<const float>(sink), M, ptr<bf16>(o), ptr<float>(o32),
                 cur());
   });
+#if __has_include("model/pf_res.h")  // Hy4.1: P4803 dsa_hsplit's core (kv: this rank's split-2 cache; peer: the other's)
+  m.def("core_hs", [](int64_t q, int H, int h0, int64_t sink, int64_t list, int ld, int64_t krow, int kp0, int64_t peer,
+                      int64_t rows, int M, int64_t kv, int64_t crows, int rank, int64_t o, int64_t ws, bool exact_p) {
+    AttnCache c;
+    c.kv = ptr<bf16>(kv), c.rows = crows, c.ring = 0, c.split = 2, c.rank = rank;
+    attn_core_hs(ptr<const bf16>(q), H, h0, ptr<const float>(sink), ptr<const int>(list), ld, ptr<const bf16>(krow), kp0,
+                 ptr<const bf16>(peer), ptr<const AttnRow>(rows), M, c, ptr<bf16>(o), ptr<int>(ws), cur(), exact_p);
+  });
+  m.def("hs_ws", [](int M) { return (int64_t)attn_core_hs_ws(M); });
+#endif
 #endif
 }
