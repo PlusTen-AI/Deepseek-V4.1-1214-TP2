@@ -12,6 +12,9 @@
 // P808 tool_grammar (off until a binding calls gm_set — the server's call grammar for tool_choice required / named and
 // auto's calls): a slot's pending masks limit its next draw to the ids they allow — first()'s row, or a round's (or
 // copy round's) verify rows, one mask a row along the drafts; used once by that draw.
+// P813 spec_tree (off until the model's drafter fills SpecSeq::side and its target gives tree_verify / tree_commit):
+// tree rounds — core/tree.h. The accept's kernels then run on units (a chain sequence one; a tree sequence its spine
+// and one a side row, no drafts); a round without a tree sequence sends the arrays and calls of before.
 #pragma once
 #include <cuda_runtime.h>
 
@@ -20,6 +23,7 @@
 
 #include "core/step.h"    // StepInputs
 #include "core/strict.h"  // P807
+#include "core/tree.h"    // P813
 #include "kernels/sample/sample.h"
 
 namespace PLUS_NS {
@@ -44,6 +48,15 @@ struct SpecSeq {
   bool src_ok = false;
   std::vector<int> drafts;
   std::vector<float> conf, qp;
+  // P813 spec_tree (core/tree.h; the model's drafter fills it when the model's patch asks — empty: a chain round): the
+  // side candidates of these drafts (best-first; parents: 0 the root, 1 … |drafts| the drafts, more: side nodes) and
+  // the ones the round verifies (side_use: indices, increasing — the model's lengths rule sets it, core/tree.h
+  // tree_rows; no lengths hook: all). A sequence with penalties or P808 masks verifies its chain only.
+  TreeSide side;
+  std::vector<int> side_use;
+  // P813: the drafts after the round's verified ones taken as side rows (core/tree.h tree_layout kw: d_{k+1} … — the
+  // walk accepts them as any side node; the lengths rule sets it, TreeRowPick::walk; 0: none)
+  int spine_walk = 0;
   bool penal() const { return pen.cnt && (rep != 1.f || freq != 0.f || pres != 0.f); }
 };
 
@@ -170,6 +183,7 @@ struct SpecPick {
 struct SpecStats {
   double ms_verify = 0, ms_accept = 0, ms_commit = 0, ms_draft = 0;
   long rounds = 0, seqs = 0, rows = 0, verified = 0, accepted = 0, emitted = 0;
+  long tree_seqs = 0, side_rows = 0, side_kept = 0;  // P813: sequence-rounds with side rows, their side rows, kept ones
 };
 
 // what the round loop needs from the model
@@ -197,6 +211,38 @@ struct SpecTarget {
   std::function<const SparseCand*()> cands;
   std::function<const float*()> full;
   std::function<void(float* rows, int n)> halves;
+  // P812 dist_sample (optional; null: every verify gives full rows — the model sets them while its patch is on). A
+  // verify run while Spec::part_only is true skips the logit rows' gather and leaves this rank's vocabulary part:
+  // part() after it → that verify's rows [R][ld] of ids off … off + vp − 1 (writable: the round's penalties and P807
+  // masks go into them), full() → the gather it skipped, now (the full rows [R][V], as a verify without part_only gives
+  // them — from the parts as they are then). xchg(send, recv, bytes): every rank's `bytes` (a multiple of 16) from send
+  // into recv + r·bytes, rank order — an all-gather on the engine stream, every rank at the same call.
+  struct Part {
+    float* x;
+    int ld, off, vp;
+  };
+  std::function<Part()> part;
+  std::function<void(const void* send, void* recv, size_t bytes)> xchg;
+  // P813 spec_tree (optional; null: no tree round — every sequence verifies its chain). A round with a tree sequence
+  // (SpecSeq::side: core/tree.h) verifies through tree_verify in place of verify — verify's rows (ids, slot, ss) but
+  // pos[r] = the row's position (its sequence's pos + its depth: side rows share positions with spine rows) and tr (each
+  // row's parent and the rows of its sequence it sees; chain sequences as chains) — and commits through tree_commit:
+  // commit's arguments + path[b], the kept rows of sequence b as indices into its rows (increasing, path[b][0] = 0,
+  // keep[b] of them). Spec::sparse / pen_on / strict_live / part_only hold for tree_verify as for verify.
+  // The target's contract: row r of sequence b is computed as if the committed prefix (positions < p0) were followed
+  // by its ancestors' rows only, in order: its K / V / state written at the sequence's position p0 + (r − ss[b]) (its
+  // index: unique — rows ss[b] … ss[b] + n − 1 take p0 … p0 + n − 1, as n chain rows would; reserve covers them),
+  // rotated at its position pos[r]; its attention (and a sparse indexer's selection) over the committed positions < p0
+  // and the positions p0 + i of the bits i of tr.anc[r]. A chain's rows (anc: every row ≤ r, pos = p0 + i) are verify's
+  // rows. tree_commit makes positions p0 … p0 + keep − 1 hold the kept rows — row path[j] → position p0 + j (in place
+  // where path[j] == j: the spine's part always) — for everything a later step reads (caches, windows, indexer keys,
+  // the drafter's context rows of those positions, states), as commit does for a chain.
+  std::function<const float*(const std::vector<int>& ids, const std::vector<int>& pos, const std::vector<int>& slot,
+                             const std::vector<int>& ss, const SpecTree& tr)>
+      tree_verify;
+  std::function<void(const std::vector<SpecSeq*>&, const std::vector<int>& p0, const std::vector<int>& n,
+                     const std::vector<int>& keep, const std::vector<std::vector<int>>& path)>
+      tree_commit;
 };
 
 class Spec {
@@ -211,13 +257,19 @@ class Spec {
   // the first token from a logits row (penalties, then sampled with q's parameters, counter q.pos): sets q.last
   int first(SpecSeq& q, float* row);
   // one round of every sequence (gate_on: draft s verified only while Π_{j≤s} σ(conf_j) ≥ gate — a stopping time of
-  // the drafts: exact for drawn and greedy drafts)
+  // the drafts: exact for drawn and greedy drafts). P813: a sequence with side candidates (SpecSeq::side, a target
+  // with tree_verify / tree_commit) verifies its side rows beside its drafts — core/tree.h (layout, accept, size)
   std::vector<std::vector<int>> round(const SpecTarget& t, const std::vector<SpecSeq*>& seqs, bool draft_next,
                                       bool gate_on, float gate);
   // a copy round of one sequence: then the drafts unless every copied token and then `follow` (≥ 0) came out
   std::vector<int> copy(const SpecTarget& t, SpecSeq& q, const std::vector<int>& copy, int follow, bool draft_next);
   SpecStats stats;
   std::vector<int> verified;  // the last round's (or copy round's) verified drafts per sequence, in its order
+  // the last round's (or copy round's) emitted tokens' rows of its verify step, per sequence in its order: token j of
+  // sequence b was drawn from row ss_b + j (P813: its path's row ss_b + path_b[j]) — tok_lp's records (lp_bind.h Glp)
+  std::vector<std::vector<int>> emit_rows;
+  // P813: the last round's side rows per sequence (verified beside the drafts; 0: a chain) and kept side rows
+  std::vector<int> side_rows, side_kept;
 
   // prob drafts: per slot how its current drafts were drawn (prob: from q with these parameters — the round's temp /
   // top_p / top_k; mp: the min_p of the draws, spec_accept's q_min_p), their q rows; sparse (P019): drawn from
@@ -253,6 +305,12 @@ class Spec {
   // itself — pen_rows on its logit rows (x [R][ld], this rank's vocabulary part [off, off + Vb))
   bool sparse = false, pen_on = false;
   void pen_rows(float* x, int ld, int off, int Vb, int R, cudaStream_t s) const;
+  // P812 (SpecTarget::part): true while a round's verify may leave each rank's vocabulary part (round() decides it
+  // from the round's sampling settings before the verify: kernels/sample dist_mode — one form for the whole round —, no
+  // P808 masks, P811's coupled draws untruncated); the accept then runs on the parts (spec_accept_dist, or P811's
+  // gumbel_part_rows + gumbel_pick) — the same tokens — and a round with a sequence the parts cannot decide (a
+  // non-finite row) takes full() and the full kernels
+  bool part_only = false;
   int world() const { return W_; }
   // drafts a round at most — the stride of a slot's q rows in qs / qc (a drafter with fewer drafts writes at this
   // stride: a model with two drafters sizes the loop by the longer one)
@@ -310,6 +368,15 @@ class Spec {
   void gm_apply(float* x, int ld, const std::vector<int>& rows, const std::vector<const uint32_t*>& masks);
   cudaEvent_t ev_[5];
   void time_round(int B, int M);
+  // P812: spec_accept_dist's workspace and q-row pointers (made at the first part round), the gumbel records
+  void* dws_ = nullptr;
+  StepInputs dqp_;
+  bool dqp_on_ = false;
+  GumbelRec* grec_ = nullptr;  // [1 + world][rows]: this rank's records, then every rank's
+  // the accept of a part round (B sequences, M rows, ND drafts; qrows: draft j's q-row part or null) → nacc / next;
+  // false: a sequence needs the full rows
+  bool dist_accept(const SpecTarget& tg, const SpecTarget::Part& pt, int B, int M, int ND, bool sampled, bool trunc,
+                   bool anyq, const std::vector<const float*>& qrows, std::vector<int>& nacc, std::vector<int>& next);
   // P811: the per-row draw arrays (temp, top_k, top_p, min_p, seed, ctr, token) [rows], one pinned copy a round, and
   // sample_rows_gumbel's workspace (made at the first gumbel draw)
   StepInputs gdr_;

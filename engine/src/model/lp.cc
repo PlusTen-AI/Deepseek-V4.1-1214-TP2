@@ -41,4 +41,16 @@ LpOut Engine::prompt_lp(int row0, const std::vector<int>& targets, int top) {
   }, row0, targets, top, s_);
 }
 
+// *opt* logit_bias / tok_lp / tok_lp_out (kernels/lp/tok_lp.h): the logit rows step() leaves — lg_'s full rows
+// (head_gather) or (P812) this rank's part in lg_half_; tail in step(). The DSpark drafter's head writes its own rows.
+TokLp& Engine::tok_lp() {
+  if (!tl_) tl_ = std::make_unique<TokLp>(c_.slots, c_.logit_rows, kVocab, kVocabR, c_.rank * kVocabR);
+  return *tl_;
+}
+
+LpOut Engine::tok_lp_rows(const std::vector<int>& rows, const std::vector<int>& targets, int top) {
+  if (!lp_) lp_ = std::make_unique<Lp>(*comm_, kVocab, kVocabR, c_.rank * kVocabR);
+  return tok_lp().records(*lp_, rows, targets, top, s_);
+}
+
 }  // namespace PLUS_NS

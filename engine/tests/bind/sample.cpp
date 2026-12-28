@@ -2,7 +2,7 @@
 // hooks (cut, weights, cap), cluster-size hook, P016 switches (patch, exact classification), timing; P019 sparse_logits
 // (cands, sample_sparse, accept_sparse, slow-path counter, sparse_ok, bench_sparse); min_p (optional min_p / q_min_p
 // arguments, the ex2 probe weight_monotone); penalties (penalty.cu: pen_reset, pen_prompt, pen_add, penalize,
-// pen_bench); P811 spec_gumbel (gumbel, gumbel_part, gumbel_pick). Tests: engine/tests/test_sample.py, test_penalty.py (common; any engine's export builds it — the one patch
+// pen_bench); P811 spec_gumbel (gumbel, gumbel_part, gumbel_pick); P812 dist_sample (accept_dist). Tests: engine/tests/test_sample.py, test_penalty.py (common; any engine's export builds it — the one patch
 // it names, P016 block_verify, is in every engine's patches.def).
 #include <ATen/CPUGeneratorImpl.h>
 #include <ATen/cuda/CUDAContext.h>
@@ -73,7 +73,7 @@ std::vector<torch::Tensor> sample(torch::Tensor logits, torch::Tensor temp, torc
 // (call n: drafts[n], ctr[n]).
 std::vector<torch::Tensor> accept(torch::Tensor pl, torch::Tensor p_start, torch::Tensor ql, torch::Tensor q_start,
                                   torch::Tensor drafts, torch::Tensor temp, torch::Tensor seed, torch::Tensor ctr,
-                                  OptT top_k, OptT top_p, OptT min_p, OptT q_min_p) {
+                                  OptT top_k, OptT top_p, OptT min_p, OptT q_min_p, OptT q_top_k, OptT q_top_p) {
   dev(pl, torch::kFloat32, "p_logits"), dev(ql, torch::kFloat32, "q_logits"), dev(p_start, torch::kInt32, "p_start");
   dev(q_start, torch::kInt32, "q_start"), dev(drafts, torch::kInt32, "drafts"), dev(temp, torch::kFloat32, "temp");
   dev(seed, torch::kInt64, "seed"), dev(ctr, torch::kInt64, "ctr");
@@ -91,7 +91,8 @@ std::vector<torch::Tensor> accept(torch::Tensor pl, torch::Tensor p_start, torch
                      drafts.data_ptr<int>() + n * Q, B, V, temp.data_ptr<float>(), tk.data_ptr<int>(),
                      tp.data_ptr<float>(), mp, qmp, u64p(seed),
                      u64p(ctr) + size_t(n) * B, n_acc.data_ptr<int>() + size_t(n) * B, next.data_ptr<int>() + size_t(n) * B,
-                     st());
+                     st(), q_top_k ? topk_t(q_top_k, B).data_ptr<int>() : nullptr,
+                     q_top_p ? topp_t(q_top_p, B).data_ptr<float>() : nullptr);
   return {n_acc, next};
 }
 
@@ -549,9 +550,69 @@ torch::Tensor gumbel_pick(torch::Tensor rec) {
   return tok;
 }
 
+// P812 spec_accept_dist on one GPU: the vocabulary in `world` parts, each rank's phases on its part (pl's columns,
+// copied; q rows read in place at the part's offset), the exchanges as copies (rank order) between the phases —
+// the engine's loop (core/spec Spec::dist_accept) with the all-gathers made here. prob [ND]: draft j's q row is ql
+// row j (else one-hot: no row); trunc: form T (top_k / top_p). → n_acc, next [B] of rank 0 (every rank's must be the
+// same: checked).
+std::vector<torch::Tensor> accept_dist(torch::Tensor pl, torch::Tensor p_start, torch::Tensor ql, torch::Tensor q_start,
+                                       torch::Tensor drafts, torch::Tensor temp, torch::Tensor seed, torch::Tensor ctr,
+                                       OptT min_p, OptT q_min_p, std::vector<bool> prob, int world, OptT top_k,
+                                       OptT top_p, bool trunc) {
+  dev(pl, torch::kFloat32, "p_logits"), dev(ql, torch::kFloat32, "q_logits"), dev(p_start, torch::kInt32, "p_start");
+  dev(q_start, torch::kInt32, "q_start"), dev(drafts, torch::kInt32, "drafts"), dev(temp, torch::kFloat32, "temp");
+  dev(seed, torch::kInt64, "seed"), dev(ctr, torch::kInt64, "ctr");
+  const int B = int(temp.numel()), V = int(pl.size(1)), ND = int(drafts.numel()), M = int(pl.size(0));
+  TORCH_CHECK(world >= 1 && V % (4 * world) == 0 && int(prob.size()) == ND && ql.size(1) == V, "world / V / prob");
+  TORCH_CHECK(p_start.numel() == B + 1 && q_start.numel() == B + 1 && ctr.numel() == B && seed.numel() == B, "counts");
+  const int Vp = V / world, R = M + ND;
+  auto o = pl.options();
+  auto mp = min_p ? *min_p : torch::zeros({B}, o);
+  const float* qmp = minp_p(q_min_p, B, "q_min_p");
+  dev(mp, torch::kFloat32, "min_p");
+  const bool sampled = bool((temp > 0).any().item<bool>());
+  auto tk = topk_t(top_k, B), tp = topp_t(top_p, B);
+  std::vector<torch::Tensor> part(world), ws(world), qp(world), na(world), nx(world);
+  std::vector<PLUS_NS::DistAccept> d(world);
+  for (int r = 0; r < world; r++) {
+    part[r] = pl.narrow(1, int64_t(r) * Vp, Vp).contiguous();
+    ws[r] = torch::zeros({int64_t(PLUS_NS::dist_ws_bytes(R, B, world))}, o.dtype(torch::kUInt8));
+    std::vector<int64_t> ptr(size_t(std::max(ND, 1)), 0);
+    for (int j = 0; j < ND; j++)
+      if (prob[j]) ptr[j] = int64_t(reinterpret_cast<uintptr_t>(ql.data_ptr<float>() + int64_t(j) * V + int64_t(r) * Vp));
+    qp[r] = torch::tensor(ptr, torch::dtype(torch::kInt64)).to(o.device());
+    na[r] = torch::full({B}, -7, o.dtype(torch::kInt32)), nx[r] = torch::full({B}, -7, o.dtype(torch::kInt32));
+    PLUS_NS::DistAccept& a = d[r];
+    a.p = part[r].data_ptr<float>(), a.ldp = Vp, a.q = reinterpret_cast<const float* const*>(qp[r].data_ptr<int64_t>());
+    a.off = r * Vp, a.Vp = Vp, a.V = V, a.world = world, a.B = B, a.M = M, a.ND = ND;
+    a.p_start = p_start.data_ptr<int>(), a.q_start = q_start.data_ptr<int>(), a.drafts = drafts.data_ptr<int>();
+    a.temp = temp.data_ptr<float>(), a.min_p = mp.data_ptr<float>(), a.q_min_p = qmp;
+    a.seed = u64p(seed), a.ctr = u64p(ctr), a.sampled = sampled;
+    a.top_k = tk.data_ptr<int>(), a.top_p = tp.data_ptr<float>(), a.trunc = trunc;
+    a.ws = ws[r].data_ptr(), a.rows = R, a.seqs = B, a.n_acc = na[r].data_ptr<int>(), a.next = nx[r].data_ptr<int>();
+  }
+  const int np = PLUS_NS::dist_phases(d[0]);
+  for (int ph = 0; ph < np; ph++) {
+    std::vector<PLUS_NS::DistX> x(world);
+    for (int r = 0; r < world; r++) x[r] = PLUS_NS::spec_accept_dist(ph, d[r], st());
+    for (int r = 0; r < world; r++)
+      for (int k = 0; k < world; k++)
+        CUDA_CHECK(cudaMemcpyAsync(static_cast<uint8_t*>(x[r].recv) + size_t(k) * x[k].bytes, x[k].send, x[k].bytes,
+                                   cudaMemcpyDeviceToDevice, st()));
+  }
+  for (int r = 0; r < world; r++) PLUS_NS::spec_accept_dist(np, d[r], st());
+  for (int r = 1; r < world; r++)
+    TORCH_CHECK(torch::equal(na[r], na[0]) && torch::equal(nx[r], nx[0]), "accept_dist: rank ", r, " differs from rank 0");
+  return {na[0], nx[0]};
+}
+
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+  m.def("accept_dist", &accept_dist, py::arg("pl"), py::arg("p_start"), py::arg("ql"), py::arg("q_start"),
+        py::arg("drafts"), py::arg("temp"), py::arg("seed"), py::arg("ctr"), py::arg("min_p"), py::arg("q_min_p"),
+        py::arg("prob"), py::arg("world"), py::arg("top_k") = py::none(), py::arg("top_p") = py::none(),
+        py::arg("trunc") = false);
   m.def("gumbel", &gumbel, py::arg("logits"), py::arg("temp"), py::arg("seed"), py::arg("ctr"), py::arg("top_k") = py::none(),
         py::arg("top_p") = py::none(), py::arg("min_p") = py::none(), py::arg("trunc") = false);
   m.def("gumbel_part", &gumbel_part);
@@ -581,7 +642,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("top_p") = py::none(), py::arg("min_p") = py::none());
   m.def("accept", &accept, py::arg("pl"), py::arg("p_start"), py::arg("ql"), py::arg("q_start"), py::arg("drafts"),
         py::arg("temp"), py::arg("seed"), py::arg("ctr"), py::arg("top_k") = py::none(), py::arg("top_p") = py::none(),
-        py::arg("min_p") = py::none(), py::arg("q_min_p") = py::none());
+        py::arg("min_p") = py::none(), py::arg("q_min_p") = py::none(), py::arg("q_top_k") = py::none(),
+        py::arg("q_top_p") = py::none());
   m.def("cut", &cut, py::arg("logits"), py::arg("temp"), py::arg("top_k") = py::none(), py::arg("top_p") = py::none(),
         py::arg("min_p") = py::none());
   m.def("weights", &weights);

@@ -252,9 +252,47 @@ fetch_urls = true
 # time turns it on in its serve.model.toml.
 host_tz = false
 start_timeout = 900     # ./start.sh: seconds to wait until every rank is ready
-# Optional API key: clients then send "Authorization: Bearer <key>" for /v1/*. Put it in serve.local.toml or the
+# Optional API key: clients then send "Authorization: Bearer <key>" for /v1/*. Several keys apart by commas: each one a
+# caller of its own (/v1/responses keeps each caller's stored responses apart). Put it in serve.local.toml or the
 # environment (XX_SERVER_API_KEY), not on a command line.
 api_key = ""
+# /v1/responses (OpenAI's Responses API on the chat path, server/responses.py): a response sent with store true (the
+# default) is kept in the head's memory — GET /v1/responses/{id}, previous_response_id — for its caller (its API key;
+# without api_key every caller shares one space). One buffer of this many MiB is taken at start, before the KV pool (the
+# server's memory does not grow with it; 0 = none kept: such responses say store false); the records are written round
+# it, the oldest written over first, each kept at most responses_store_seconds. A restart loses them all.
+responses_store_mib = 64       # memory for stored /v1/responses (MiB, taken at start). Raise it when many callers or
+                               # long agent runs chain with previous_response_id and old ids start to come back 404
+                               # (written over); 0 = keep nothing (every response says store false).
+responses_store_seconds = 3600 # how long a stored response can be fetched or continued (s). Raise it when clients come
+                               # back to a conversation after a long pause and previous_response_id is already gone.
+
+[prefix]
+# Prefixes on disk: an idle conversation's reusable prefix (its KV and its prompt-end checkpoint, P146) is saved on each
+# node's local disk, and a later request that starts with the same text is restored from it instead of prefilled — when
+# reading it is faster than the prefill it saves (measured as it serves). Every slot takes part; saves and restores run
+# beside the decode steps (background copies). Running requests stay in memory only; prompts with images or video are
+# not saved (read as before). A node's part that is missing, from another version (weights, engine, KV layout, patches)
+# or damaged sends every node to a normal prefill. Files stay across restarts, at most disk_gib a node (least recently
+# used out). Privacy: the conversations' KV is on disk (folders 0700, files 0600) until it ages out or is deleted.
+# true = on (an engine turns it on in its serve.model.toml once its check passed); false = nothing saved or restored, the
+# files already there left as they are. Memory: on, 16 MiB of pinned host memory a node (the transfers' buffers), out of
+# the KV pool's budget — the pool is that much smaller (kv_pool_gib's cap too), the reserve (memory_free_gib) and the
+# floors stay as they are; the start's memory checks count it. An idle conversation stays in the KV pool (resident_gib
+# below), then its files' pages in the OS page cache (clean, given back whenever memory is needed), then on disk only.
+enabled = false
+# The folder, the same path on every node (each node keeps its own part there): "" = <work>/prefix (paths.work). Set it
+# to put the files on another disk (a full path, made and mounted by ./start.sh).
+dir = ""
+# Disk a node gives the files at most (GiB; least recently used conversations out). Lower it when the disk is short of
+# room: the start turns saving off (one [prefix] line) when a node's free space, with these files, is below this + 20.
+disk_gib = 64.0
+# The KV pool memory idle conversations keep (GiB; -1 = no limit: they stay until a request needs the room — as Mia's
+# SESSION_RESIDENT_GIB unset). No memory beyond the pool (its size is fixed at start): idle conversations give their room
+# back first, least recently used, and a running reply's growth takes it at once. Lower it when memory is tight or many
+# requests come at once — a new request finds the room free instead of waiting for an idle conversation's save (≤ 5 s),
+# more restores from disk; 0 = an idle conversation goes to disk at once (saved, then its pool room given back).
+resident_gib = -1.0
 
 [decode]
 # Speculative decoding with the model's drafter (serve.model.toml; server/model.py DRAFTS drafts a round): every round

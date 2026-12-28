@@ -192,6 +192,38 @@ class Caches {
   size_t share_maps(long q) const;
   size_t share_copies(long q) const;
 
+  // ---- [prefix] disk prefixes (server/diskcache.py; engine/tests/bind/disk_bind.h) -----------------------------------
+  // A checkpoint on disk is this rank's bytes of it: the positional rows of positions [a, b) of a slot's arrays (a a
+  // multiple of disk_align(); b one too, or the checkpoint's q — then up to span(q)'s hi: the bytes a restore keeps) and
+  // the checkpoint's own bytes (ckpt_bytes(q), move()'s layout) split by where move() puts them in a slot. The same
+  // calls on a slot that took positions [0, q) (disk_reserve) give where the bytes go back: piece i ↔ piece i.
+  // tag: kind << 24 | layer << 8 | part (0 positional rows, 1 state page, 2 ring rows, 3 open row / page)
+  struct DiskSpan {
+    uint32_t tag;
+    uint8_t* p;
+    size_t bytes;
+  };
+  struct DiskCk {
+    size_t off;      // in the checkpoint buffer
+    uint8_t* live;   // in the slot
+    size_t bytes;
+    uint32_t tag;
+  };
+  std::string disk_layout() const;  // the kinds (names, row bytes, ratios, pages, splits, rings, states), rank, world
+  long disk_align() const;          // a segment boundary is a multiple of it (every positional kind's whole rows / pages)
+  std::vector<DiskSpan> disk_rows(int slot, long a, long b) const;
+  std::vector<DiskCk> disk_ck(int slot, long q) const;  // (a peer's open page of a split kind: left out)
+  // tests (disk_hash): the positional bytes that hold positions below q only — disk_rows(slot, 0, q) less what a row or
+  // page at q also holds (an open entry of a ratio > 1 kind: in disk_ck; a row ≥ q in q's page: another state's)
+  std::vector<DiskSpan> disk_rows_below(int slot, long q) const;
+  uint8_t* ckpt_ptr(int id) const;  // buffer id's bytes (null: nothing mapped)
+  // empty slot dst (reset) takes positions [0, q): its chunks mapped (zeroed) — KvFull before anything changed
+  void disk_reserve(int dst, long q, cudaStream_t s);
+  // the safety net of a disk job that reads a slot's rows below its q and a buffer (or writes a slot): a call that would
+  // unmap or rewrite them first calls disk_guard(slot, id, keep) — slot (−1: none) keeps its rows below `keep`, buffer
+  // id (−1: none) is saved over / dropped; the binding stops the job there (the server stops it before; this is the net)
+  std::function<void(int slot, int id, long keep)> disk_guard;
+
  private:
   struct Kind {
     std::string name;

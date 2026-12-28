@@ -27,6 +27,12 @@ text. <｜end▁of▁sentence｜> (config eos 1) ends the reply. A reply cut by 
 gives no calls (those already closed in it too) and only the content before the block, the finish staying "length" —
 Meta's muse-inference rule (serving/tool_parsers/atem.py detect_and_parse), also the engines' for Mistral 5
 Nano and Muse Glimmer here.
+Streamed with tools (more than one call allowed): the block's first invoke goes out as it decodes — Mia's
+DeepSeek-V4.1 0048 (by nuk3s; common proto/stream.LiveCalls): its header once its name is whole, each parameter's key,
+a string="true" value as JSON-escaped pieces while it decodes, a string="false" one when it closes, the closing brace
+and the block's later invokes at the block's end, where the parse checks what went out (the pieces join to its
+arguments byte for byte; a block it refuses: no more pieces, its text as content, a warning). Not streamed, or one
+call: as before.
 
 Delimiters by provenance: </think>, <｜end▁of▁sentence｜>, <think> and every ｜DSML｜ of a call block count only when
 the model drew them as their own token ids; the same letters written as BPE text are text. That is how the encoder
@@ -70,7 +76,7 @@ import re
 
 from dsv41_proto import encoding as enc
 from dsv41_proto.tokens import PromptTokenizer
-from proto.stream import Detok, qlog
+from proto.stream import Detok, LiveCalls, Pairs, qlog
 
 # ---- the frame's names (chat.py, proto/render.py; the Jinja path is not used here) ----------------------------------
 EFFORT_LEVEL = {"minimal": "minimal", "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "max"}
@@ -182,6 +188,30 @@ def template_vars(thinking, level):  # (the Jinja frame's hook; not used by this
 
 def tool_kwargs(body, kw):
     return kw
+
+
+_RF = "\x00response_format"  # (template_kwargs' key for the schema: no client key can be it)
+
+
+def _schema_for_prompt(rf):
+    """response_format → the schema the encoder writes as its "## Response Format" (encoding.py response_format_template:
+    the system message's), as TensorFold's DeepSeek renderer does (deepseek_schema.zig schemaFor, on by default —
+    TF_DSV41_SCHEMA_PROMPT; Mia's recipes keep it): json_object → {"type": "object"}, json_schema → its schema (a
+    string parsed); anything else → None"""
+    if not isinstance(rf, dict):
+        return None
+    if rf.get("type") == "json_object":
+        return {"type": "object"}
+    js = rf.get("json_schema") if rf.get("type") == "json_schema" else None
+    if not isinstance(js, dict):
+        return None
+    sc = js.get("schema") if js.get("schema") is not None else js.get("json_schema")
+    if isinstance(sc, str):
+        try:
+            sc = json.loads(sc)
+        except ValueError:
+            return None
+    return sc if sc is not None else None
 
 
 def normalize_tools(tools):
@@ -307,20 +337,30 @@ class Chat:
                          "top_p": gc.get("top_p", 1.0)}
 
     def template_kwargs(self, body):
-        return dict(body.get("chat_template_kwargs") or {})
+        """chat_template_kwargs, and response_format's schema for the encoder's "## Response Format" (_RF)"""
+        kw = dict(body.get("chat_template_kwargs") or {})
+        kw.pop(_RF, None)
+        rf = _schema_for_prompt(body.get("response_format"))
+        if rf is not None:
+            kw[_RF] = rf
+        return kw
 
     def render(self, messages, tools=None, thinking=True, level=EFFORT_DEFAULT, kwargs=None,
                add_generation_prompt=True):
         """→ Rendered. messages / tools: normalize_messages / normalize_tools' (tools ride on a leading system
         message); level: thinking_mode's (None when off); kwargs: chat_template_kwargs (drop_thinking)."""
         msgs = copy.deepcopy(list(messages))
-        if tools:
+        kw = kwargs or {}
+        rf = kw.get(_RF)
+        if tools or rf is not None:  # (both on the leading system message — TensorFold's dsv41 template.zig:342-347)
             if not msgs or msgs[0].get("role") != "system":
                 msgs.insert(0, {"role": "system", "content": ""})
-            msgs[0]["tools"] = copy.deepcopy(tools)
+            if tools:
+                msgs[0]["tools"] = copy.deepcopy(tools)
+            if rf is not None:
+                msgs[0]["response_format"] = rf
         if not add_generation_prompt and msgs and msgs[-1].get("role") == "assistant":
             msgs[-1]["wo_eos"] = True  # continue the last assistant turn
-        kw = kwargs or {}
         mode = "thinking" if thinking else "chat"
         effort = EFFORT_VALUE[level if level in EFFORT_VALUE else EFFORT_DEFAULT]
         try:
@@ -485,6 +525,126 @@ class Chat:
         return self._gvocab, sorted(self.eos)
 
 
+M_P_OPEN = f"<{M_DSML}{enc.tool_parameter_tag_name}"   # "<｜DSML｜ parameter" (markers)
+M_P_END = f"/{M_DSML}{enc.tool_parameter_tag_name}"     # the parse's parameter end ("/｜DSML｜ parameter")
+M_I_END = f"</{M_DSML}{enc.tool_call_tag_name}"         # the parse's invoke end ("</｜DSML｜ invoke")
+
+
+class _Live:
+    """The first invoke of a " calls" block as it decodes (Mia's DeepSeek-V4.1 0048, proto/stream.LiveCalls): its
+    header once its name is whole ( name="…">\n and the start of a parameter or of its end after it), each
+    parameter's key as it opens, a string="true" value as JSON-escaped pieces while it decodes (a tail that may begin
+    its closer waits), a string="false" value when its parameter closes as the parse writes it (as written when strict
+    JSON, else as a JSON string: parse_block's fallback); the closing brace waits for the block's end (its parse).
+    Read only in the encoder's own spelling (parse_tool_calls' >\n between the tags); anything else — or a parameter
+    written twice (the parse refuses the block) — stops the pieces, and the parse at the block's end decides. The later
+    invokes of a block go out at its end (Mia's). block: the block's marked text after its opening, as it grows."""
+
+    WINDOW = 4096  # a tag's text read at once (a header longer than this is not the encoder's: the pieces stop)
+
+    def __init__(self, live, index):
+        self.live, self.index, self.pairs = live, index, Pairs(live, index)
+        self.pos, self.stage, self.keys, self.string = 0, "lead", set(), False
+        self.vat = self.scan = 0  # a value's first unsent character, where its end's search resumes (in the block)
+
+    def feed(self, ev, block):
+        while self.stage not in ("off", "end"):
+            st = self.stage
+            if st == "value":  # up to the parse's parameter end ("/｜DSML｜ parameter", a "<" before it)
+                k = block.find(M_P_END, max(self.pos, self.scan))
+                if k < 0:
+                    self.scan = max(self.pos, len(block) - len(M_P_END) + 1)
+                    if self.string:  # (a tail that may begin the closer waits)
+                        end = len(block) - _hold(block[-len(M_P_END) - 1:], ["<" + M_P_END])
+                        if end > self.vat:
+                            self.pairs.text(ev, block[self.vat:end].translate(_UNMARK))
+                            self.vat = end
+                    return
+                if k == self.pos or block[k - 1] != "<":
+                    self.stage = "off"
+                    return
+                if self.string:
+                    self.pairs.text(ev, block[self.vat:k - 1].translate(_UNMARK))
+                    self.pairs.close(ev)
+                else:
+                    v = block[self.pos:k - 1].translate(_UNMARK)
+                    self.pairs.value(ev, v if _strict_json(v) else enc.to_json(v))
+                self.pos = k + len(M_P_END)
+                self.stage = "sep"
+                continue
+            rest = block[self.pos:self.pos + self.WINDOW]
+            if st in ("lead", "sep", "iend"):  # ">\n" (then the invoke's opening, first)
+                want = ">\n" + (M_INVOKE if st == "lead" else "")
+                if len(rest) < len(want):
+                    if not want.startswith(rest):
+                        self.stage = "off"
+                    return
+                if not rest.startswith(want):
+                    self.stage = "off"
+                    return
+                self.pos += len(want)
+                self.stage = {"lead": "name", "sep": "params", "iend": "end"}[st]
+            elif st == "name":  # ' name="X">\n', then a parameter or the invoke's end
+                if not rest.startswith(' name="'):
+                    if not ' name="'.startswith(rest):
+                        self.stage = "off"
+                    return
+                j = rest.find('">\n', 7)
+                if j < 0:
+                    if len(rest) == self.WINDOW:
+                        self.stage = "off"
+                    return
+                after = rest[j + 3:]
+                if not after:
+                    return
+                if not (M_P_OPEN.startswith(after[:len(M_P_OPEN)]) or M_I_END.startswith(after[:len(M_I_END)])):
+                    self.stage = "off"
+                    return
+                name = rest[7:j]
+                if any(m in name for m in MARK.values()) or _LIT in name:
+                    self.stage = "off"
+                    return
+                try:
+                    ns, bare = enc._split_tool_name(name)
+                except AssertionError:
+                    self.stage = "off"
+                    return
+                self.live.head(ev, self.index, bare, **({"namespace": ns} if ns is not None else {}))
+                self.pos += j + 3
+                self.stage = "params"
+            elif st == "params":  # a parameter's opening, or the invoke's end
+                if rest.startswith(M_I_END):
+                    self.pos += len(M_I_END)
+                    self.stage = "iend"
+                    continue
+                if not rest.startswith(M_P_OPEN):
+                    if not (M_P_OPEN.startswith(rest) or M_I_END.startswith(rest)):
+                        self.stage = "off"
+                    return
+                h = rest[len(M_P_OPEN):]
+                if not h.startswith(' name="'):
+                    if not ' name="'.startswith(h):
+                        self.stage = "off"
+                    return
+                hits = [(h.find(t, 7), t) for t in ('" string="true">', '" string="false">')]
+                hits = [x for x in hits if x[0] >= 0]
+                if not hits:
+                    if M_P_END in h or M_I_END in h or len(rest) == self.WINDOW:
+                        self.stage = "off"
+                    return
+                j, t = min(hits)
+                key = h[7:j]
+                if key in self.keys or any(m in key for m in MARK.values()) or _LIT in key:
+                    self.stage = "off"  # (a parameter twice: the parse refuses the block)
+                    return
+                self.keys.add(key)
+                self.string = t == '" string="true">'
+                self.pairs.key(ev, key, self.string)
+                self.pos += len(M_P_OPEN) + j + len(t)
+                self.vat = self.scan = self.pos
+                self.stage = "value"
+
+
 def _hold(buf, pats):
     """the length of buf's longest suffix that is a proper prefix of one of pats (text that may still become one)"""
     best = 0
@@ -501,7 +661,7 @@ class Parser:
     ("tool", call). tools: the request's tool list (None: call blocks stay text); suppress: tool_choice "none" (a block
     the model writes anyway is dropped); max_calls: parallel_tool_calls false / named → the first call only."""
 
-    def __init__(self, chat, thinking, tools=None, suppress=False, max_calls=None):
+    def __init__(self, chat, thinking, tools=None, suppress=False, max_calls=None, stream=False):
         self.c, self.tools, self.suppress = chat, (tools or None), bool(tools) and suppress
         self.names = {enc._tool_name_for_encoding(dict(t["function"], namespace=t.get("namespace")))
                       for t in self.tools or ()}  # (the request's names as the encoder writes them: "ns::name")
@@ -509,6 +669,9 @@ class Parser:
         self.det = Detok(chat, skip=False)
         self.buf, self.block, self.start, self.end = "", "", "", None
         self.ncall, self.max_calls, self.first = 0, max_calls, True
+        # a streamed reply's calls as they decode (_Live; Mia's 0048): its tools offered, not suppressed, not one call
+        self.live = LiveCalls(stream and self.tools is not None and not self.suppress and max_calls is None)
+        self.lv = None
 
     def _emit(self, ev, kind, txt):
         txt = txt.translate(_UNMARK)  # (the parser's markers back to their letters)
@@ -533,6 +696,7 @@ class Parser:
                 return
             if qlog:
                 qlog.warn("parse", f"tool block kept as text: {e}")
+            self.live.drop("a block the parse refuses")
             self._emit(ev, "content", start + self.block)
             return
         if self.suppress:
@@ -548,9 +712,17 @@ class Parser:
             call = {"id": f"chatcmpl-tool-{os.urandom(16).hex()}", "type": "function", "function": c["function"]}
             if c.get("namespace") is not None:
                 call["namespace"] = c["namespace"]
-            ev.append(("tool_delta", dict(call, index=self.ncall)))
-            ev.append(("tool", call))
+            if self.live.streamed(self.ncall):  # (its header and pieces went out: the rest, then the call)
+                self.live.done(ev, self.ncall, call)
+            else:
+                ev.append(("tool_delta", dict(call, index=self.ncall)))
+                ev.append(("tool", call))
             self.ncall += 1
+
+    def _live_block(self):
+        """a call block opens: its first invoke streams as it decodes when the reply's calls stream live — the
+        encoder's block name only (the V4 / V3.2 names: at the block's end, as before)"""
+        self.lv = _Live(self.live, self.ncall) if self.live.on and self.start == M_BLOCKS[0][0] else None
 
     def _run(self, ev, final):
         while True:
@@ -572,6 +744,7 @@ class Parser:
                     k, s, e = blk
                     self._emit(ev, "reasoning", b[:k])
                     self.buf, self.block, self.start, self.end, self.state = b[k + len(s):], "", s, e, "block"
+                    self._live_block()
                     continue
                 if i >= 0 and (j < 0 or i < j):
                     self._emit(ev, "reasoning", b[:i])
@@ -597,6 +770,7 @@ class Parser:
                         self.state = "done"
                     else:
                         self.buf, self.block, self.start, self.end, self.state = b[i + len(s):], "", s, e, "block"
+                        self._live_block()
                     continue
                 h = _hold(b, [s for s, _ in M_BLOCKS]) if self.tools is not None else 0
                 if final:  # the end: a block's opening cut short (its DSML tag written) is dropped, any other tail is text
@@ -610,6 +784,8 @@ class Parser:
             if self.state == "block":
                 self.block += b
                 self.buf = ""
+                if self.lv is not None:  # (the block's first call as it decodes)
+                    self.lv.feed(ev, self.block)
                 i, j = self.block.find(self.end), self.block.find(M_EOS)
                 if i >= 0 and (j < 0 or i < j):
                     rest = self.block[i + len(self.end):]
@@ -622,6 +798,7 @@ class Parser:
                     # detect_and_parse)
                     if qlog:
                         qlog.warn("parse", "tool block cut by max_tokens: every call of the reply dropped")
+                    self.live.drop("cut by max_tokens")
                     self.block, self.state = "", "after"
                 elif j >= 0 or final:  # the reply ended (its end token) inside the block: every invoke closed → the
                     # calls, as deepseek-recipe streams each invoke at its close; one left open (deepseek-recipe would
@@ -632,6 +809,7 @@ class Parser:
                     if opened > closed:
                         if qlog:
                             qlog.warn("parse", "the reply ended inside a tool call: every call of the reply dropped")
+                        self.live.drop("the reply ended inside it")
                     elif opened:
                         self.block = self.block.rstrip("\n") + "\n" + self.end
                         self._calls(ev, self.start, self.end)

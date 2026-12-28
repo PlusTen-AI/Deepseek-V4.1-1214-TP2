@@ -144,6 +144,9 @@ struct PColl {
   // rows a later op's all-reduce carries in the same call (the op then writes into that buffer). Its buffers stay in
   // the op's reads / writes (conservative)
   int off = 0;
+  // a patch id (patches.def; 0: none): the collective is issued only while it is on — off, every plan has the op as
+  // one without a collective (the plans of the base, unchanged by a collective a patch adds). The inverse of `off`
+  int need = 0;
   // kAllReduce with f32, lanes + sp: a patch id (patches.def; 0: none). While it is on, the fp32 all-reduce becomes an
   // fp32 reduce-scatter (PComm::reduce_scatter_f32) under the bf16 rule — every later read of its buffer, until it is
   // written again, by an SP op: rank r's part of each lane gets the all-reduce's bytes (the same fp32 adds), the others

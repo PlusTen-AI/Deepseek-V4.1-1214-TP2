@@ -372,3 +372,7 @@ THINK_OFF = (("effort none", {"reasoning_effort": "none"}), ("enable_thinking fa
 # first turn's prompt is read again up to the reply's start
 REUSE_SHORT = 1
 ANSWER_FRAME = 0
+
+# [prefix] (server/diskcache.py): the prefill rate a restore from disk is weighed against before the server measured its
+# own (a cold prompt's tok/s, 128K, README 1.0.13)
+PREFIX_PREFILL_TPS = 3962

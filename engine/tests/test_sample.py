@@ -10,7 +10,8 @@ block rule, output distribution, enumeration identity in fractions, gain on refe
 P019 sparse_logits (test_p019_*): sample_cands == a sorted reference, sample_rows_sparse / spec_accept_sparse == the
 full kernels bitwise on halved rows (dense markers exactly where the sparse conditions fail), the dense flag, timing.
 P811 spec_gumbel (test_p811_gumbel): Gumbel draws vs a float64 reference, frequencies, halves + pick == the full
-row, greedy / degenerate rows, invariance.
+row, greedy / degenerate rows, invariance. P812 dist_sample (test_p812_dist): spec_accept_dist on 2 / 4 vocabulary
+parts == spec_accept on the full rows bitwise, dense markers exactly on non-finite sampled rows.
 
 Statistics: Pearson chi-square over the bins expecting ≥ 5 (the rest pooled into one bin, or — if the pool expects
 < 5 — a Poisson upper-tail test of its count), p-value from the regularised incomplete gamma; a case passes at
@@ -1988,6 +1989,144 @@ def test_p811_gumbel(ctx):
     ok &= inv
     msgs.append(f"alone == batched {inv}")
     return {"ok": ok, "msg": " · ".join(msgs)}
+
+
+def test_p812_dist(ctx):
+    """P812 spec_accept_dist == spec_accept bitwise (n_acc, next) on the same rows (the reference with q_top_k 0 /
+    q_top_p 1: drafts drawn at the temperature only, as the parts take them), the vocabulary in 2 and 4 parts (the
+    binding's accept_dist: each rank's phases on its part, the exchanges as copies). P016 off, on, and on with
+    force_exact. Form U (untruncated targets): Part 1: 60 calls of B = 1 … 4 sequences, k_b = 0 … 16 (T > 0: ≤ 15), T 0 / 0.7 / 1 / 1.5, min_p and
+    q_min_p 0 / 0.005 / 0.1 per sequence, ~30 % of the sequences with one-hot drafts (greedy drafts, copies: no q row),
+    rows (_seq) reference · N(0, 2²) with q = p + N(0, σ²) · small-integer ties, q = p bitwise on some rows (Σr = 0),
+    drafts from q plus random and out-of-range ones (prob drafts), degenerate rows (NaN / ±inf / all −inf, not
+    reference): kSparseDense exactly for a sampled sequence with a non-finite row, greedy ones compared whatever the
+    rows; 4 counters a call. Part 2: 24 calls of B = 4 reference sequences, k = 1 … 8, drafts drawn from q = targets +
+    N(0, σ²), σ 0.3 / 0.7 / 1.5 / 3 (every τ), T 0.7 / 1, min_p 0 / 0.005, 16 counters a call. Form T (truncated
+    targets, P019's records): part 1's 48 calls with (top_k, top_p) from P019_KP per sequence (greedy ones mixed in;
+    dense exactly where a target row's part is flagged — greedy too — or a drawn draft row is non-finite), part 2's 24
+    with (64, 0.95) · (20, 0.95) · (2, 1)."""
+    m = _mod(ctx)
+    gen = torch.Generator().manual_seed(810)
+    real = _real_rows(ctx)
+    nr = real.shape[0]
+    st = {"n": 0, "bad": 0, "marks": 0, "wrong": 0}
+    taus, fails = {}, []
+    MP = (0.0, 0.005, 0.1)
+
+    def run(seqs, ci, N, W, mps, qmps, onehot, trunc=False):
+        args, ks = _bv_call(m, gen, seqs, (ci + 300) << 36)
+        P, ps, Q, qs, dr, temp, seed, ctr, tk, tp = args
+        prob, q0 = [], 0
+        Q = Q.clone()
+        dr = dr.clone()
+        for b, k in enumerate(ks):
+            for j in range(q0, q0 + k):
+                if onehot[b]:
+                    d = int(dr[j]) % V
+                    dr[j] = d
+                    Q[j] = -INF
+                    Q[j, d] = 0.0
+                prob.append(not onehot[b])
+            q0 += k
+        mpt = torch.tensor(mps, dtype=torch.float32, device="cuda")
+        qmpt = torch.tensor(qmps, dtype=torch.float32, device="cuda")
+        pf_, qf_ = ~torch.isfinite(P.max(1).values), ~torch.isfinite(Q.max(1).values)
+        if trunc:  # form T: P019's record flag of a target row's part (NaN / ±inf; ninf_ok: a part of −inf only)
+            parts = P.view(P.shape[0], W, V // W)
+            pf_ = ((torch.isnan(parts) | (parts == INF)).any(2) | (parts == -INF).all(2)).any(1)
+        dense, p0, q0 = [], 0, 0
+        for b, k in enumerate(ks):
+            d = bool(pf_[p0:p0 + k + 1].any()) and (trunc or float(temp[b]) > 0)
+            d = d or (float(temp[b]) > 0 and not onehot[b] and bool(qf_[q0:q0 + k].any()))
+            dense.append(d)
+            p0, q0 = p0 + k + 1, q0 + k
+        dn = torch.tensor(dense, device="cuda")
+        for on, fx in ((False, 0), (True, 0), (True, 1)):
+            with _Block(m, on):
+                pf = m.force_exact(fx)
+                for n in range(N):
+                    c = ctr + (n << 44)
+                    qz = torch.zeros_like(tk)
+                    na, nx = m.accept(P, ps, Q, qs, dr, temp, seed, c, top_k=tk, top_p=tp, min_p=mpt, q_min_p=qmpt,
+                                      q_top_k=qz, q_top_p=torch.ones_like(tp))
+                    da, dx = m.accept_dist(P, ps, Q, qs, dr, temp, seed, c, mpt, qmpt, prob, W, tk, tp, trunc)
+                    na, nx = na.view(-1), nx.view(-1)
+                    mk = (da == DENSE) & (dx == DENSE)
+                    st["wrong"] += int((mk != dn).sum())
+                    st["marks"] += int((mk & dn).sum())
+                    diff = ((da != na) | (dx != nx)) & ~dn
+                    st["n"] += int((~dn).sum())
+                    st["bad"] += int(diff.sum())
+                    if bool(diff.any()) and len(fails) < 10:
+                        b = int(diff.nonzero()[0])
+                        fails.append(f"case{ci} W{W} T{int(trunc)} P016 {on} fx{fx} b{b} k{ks[b]} T{float(temp[b])} "
+                                     f"({int(tk[b])},{float(tp[b])}) mp{mps[b]} "
+                                     f"qmp{qmps[b]} oh{onehot[b]} full ({int(na[b])},{int(nx[b])}) dist ({int(da[b])},"
+                                     f"{int(dx[b])})")
+                    if on and not fx:
+                        for b, k in enumerate(ks):
+                            if not dense[b] and float(temp[b]) > 0:
+                                t = int(na[b])
+                                taus[(k, t)] = taus.get((k, t), 0) + 1
+                m.force_exact(pf)
+
+    for ci in range(60):
+        kind = ("ref", "rand", "ties")[ci % 3]
+        W = (2, 4)[(ci // 3) % 2]
+        seqs, mps, qmps, oh = [], [], [], []
+        for b in range(1 + ci % 4):
+            T = P019_T[int(torch.randint(0, 4, (1,), generator=gen))]
+            k = int(torch.randint(0, 17 if T == 0 else 16, (1,), generator=gen))
+            seqs.append((*_seq(gen, V, k, kind, real), T, None, None))
+            mps.append(MP[int(torch.randint(0, 3, (1,), generator=gen))])
+            qmps.append(MP[int(torch.randint(0, 3, (1,), generator=gen))])
+            oh.append(float(torch.rand(1, generator=gen)) < 0.3)
+        run(seqs, ci, 4, W, mps, qmps, oh)
+    n1 = st["n"]
+    for ci in range(24):
+        sig = (0.3, 0.7, 1.5, 3.0)[ci % 4]
+        seqs = []
+        for b in range(4):
+            k = 1 + (ci + 3 * b) % 8
+            P = real[(int(torch.randint(0, nr, (1,), generator=gen)) + torch.arange(k + 1)) % nr].cpu()
+            seqs.append((P, P[:k] + torch.randn(k, V, generator=gen) * sig, (0.7, 1.0)[b % 2], None, None))
+        mp = (0.0, 0.005)[(ci // 4) % 2]
+        run(seqs, 100 + ci, 16, (2, 4)[(ci // 8) % 2], [mp] * 4, [0.0] * 4, [False] * 4)
+    n2 = st["n"]
+    for ci in range(48):  # form T: truncated target rows (P019's settings), q untruncated / one-hot, greedy mixed in
+        kind = ("ref", "rand", "ties")[ci % 3]
+        W = (2, 4)[(ci // 3) % 2]
+        seqs, mps, qmps, oh = [], [], [], []
+        for b in range(1 + ci % 4):
+            T = P019_T[int(torch.randint(0, 4, (1,), generator=gen))]
+            k = int(torch.randint(0, 17 if T == 0 else 16, (1,), generator=gen))
+            tk, tp = P019_KP[int(torch.randint(0, len(P019_KP), (1,), generator=gen))]
+            seqs.append((*_seq(gen, V, k, kind, real), T, tk, tp))
+            mps.append(MP[int(torch.randint(0, 3, (1,), generator=gen))])
+            qmps.append(MP[int(torch.randint(0, 3, (1,), generator=gen))])
+            oh.append(float(torch.rand(1, generator=gen)) < 0.3)
+        run(seqs, 200 + ci, 4, W, mps, qmps, oh, trunc=True)
+    for ci in range(24):  # form T on reference rows: (64, 0.95) (Muse Glimmer's served settings), (20, 0.95), (2, 1)
+        sig = (0.3, 0.7, 1.5, 3.0)[ci % 4]
+        tk, tp = ((64, 0.95), (20, 0.95), (2, 1.0))[(ci // 4) % 3]
+        seqs = []
+        for b in range(4):
+            k = 1 + (ci + 3 * b) % 8
+            P = real[(int(torch.randint(0, nr, (1,), generator=gen)) + torch.arange(k + 1)) % nr].cpu()
+            seqs.append((P, P[:k] + torch.randn(k, V, generator=gen) * sig, (0.7, 1.0)[b % 2], tk, tp))
+        run(seqs, 300 + ci, 16, (2, 4)[(ci // 12) % 2], [0.0] * 4, [0.0] * 4, [False] * 4, trunc=True)
+    ks_hit = sorted({k for k, _ in taus})
+    full = sum(1 for k in ks_hit if all((k, t) in taus for t in range(k + 1)))
+    n, bad, marks, wrong = st["n"], st["bad"], st["marks"], st["wrong"]
+    ctx.detail(f"sample p812 dist: {n} compared ({n1} part 1, {n2} form U), mismatches {bad} {fails}, dense markers "
+               f"{marks}, wrong "
+               f"{wrong}; (k, tau) {sorted(taus.items())}")
+    return {"ok": bad == 0 and wrong == 0 and n > 0,
+            "msg": f"parts == full rows (n_acc, next) bitwise {n - bad:,}/{n:,} ({n2:,} form U, {n - n2:,} form T; 2 / 4 "
+                   f"parts; P016 off·on·forced exact; 60 + 48 calls B=1…4, k=0…16, 4 T, min_p / q_min_p 0·0.005·0.1, "
+                   f"one-hot drafts, reference·random·ties·q=p·degenerate rows, 4 counters; form T (k,p) "
+                   f"{len(P019_KP)} settings; reference σ 0.3…3 24 + 24 calls k=1…8 16 counters) · dense markers "
+                   f"{marks:,} (wrong {wrong}) · k with every τ 0…k seen {full}/{len(ks_hit)}"}
 
 
 class Ctx:

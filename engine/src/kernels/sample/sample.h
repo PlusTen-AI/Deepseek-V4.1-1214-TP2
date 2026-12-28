@@ -322,6 +322,68 @@ void gumbel_part_rows(const float* x, long ldx, int R, int Vp, int off, const fl
                       const uint64_t* ctr, GumbelRec* rec, void* ws, cudaStream_t s);
 void gumbel_pick(const GumbelRec* rec, int W, long ld, int R, int* token, cudaStream_t s);
 
+// ---- P812 dist_sample: spec_accept from each rank's vocabulary part (kernels/sample/p812_dist.cuh) ------------------
+// lm_head is vocabulary-split (rank q holds ids [q·Vp, (q+1)·Vp)). Every quantity spec_accept's result depends on is a
+// fold over the vocabulary — a row's maximum (the argmax order above), the integer sums W' of its kept weights, a draft
+// token's kept weight, a residual row's taken sums S_p / S_q (P016's form, the base rule's with α = W'q, β = W'p), and
+// the index-order search of the draw — and the full kernels already compute each from exact partials of contiguous
+// chunks (a cluster CTA's chunk is scheduling only). A rank's part is one more chunk boundary: each rank reduces its
+// part, the ranks' small records are all-gathered (rank order) and every rank folds them alike, so n_acc / next are
+// bitwise spec_accept's on the full rows (the same integers, tests, Philox draws, P016's chain and rows, the same
+// block_verify switch). Two forms (DistAccept::trunc, the caller's choice from dist_mode):
+//   U (untruncated)  T > 0 with no top-k / top-p on the target rows (trunc_params: kk = 0, pp = 1; min_p any — its kept
+//                    set is {w ≥ t_mp}, a function of the row maximum alone): four exchanges of 16-byte records a row
+//                    (maxima; W' and the draft's weight; the residual rows' taken sums; the drawn token, found by the
+//                    rank whose part holds the draw);
+//   T (truncated)    T > 0 with 1 ≤ kk ≤ kSparseK (P019's reach: top-k, then top-p, min_p): the target rows' P019
+//                    records (sample_cands of each part) and the drawn drafts' maxima in one exchange, their W' in a
+//                    second; the decisions then from the kept sets (≤ 64 tokens) and the draft rows read whole.
+// Both: greedy sequences any top_k / top_p (U: any rows — the argmax order's fold is exact for NaN / ±inf too; T: the
+// records' top); a prob draft's q rows untruncated (drawn at the temperature only; q_min_p any), whole rows on every
+// rank (q[j] points at this rank's part of one, ids off …: its row is q[j] − off); one-hot drafts (q[j] null: a greedy
+// draft, a copied token) inside [0, V); a finite c; k_b ≤ kSparseMaxK drafts when T > 0.
+// Data: a sampled sequence whose rows have a non-finite maximum (NaN / +inf, all −inf) — T: any flagged record (P019's
+// flag, ninf_ok: also a part of −inf only) of its target rows, greedy too — gets n_acc = next = kSparseDense (the
+// caller takes the full rows). Phases on the stream: phase k < dist_phases(a) launches its kernels and returns the
+// exchange after it (send: this rank's `bytes`; the caller all-gathers them in rank order: recv + r·bytes = rank r's
+// send), phase dist_phases(a) writes n_acc / next. Penalties / P807 masks are applied to the parts before (they change
+// logits only). Deterministic and batch-invariant as spec_accept.
+struct DistX {
+  const void* send;
+  void* recv;
+  size_t bytes;
+};
+struct DistAccept {
+  const float* p;           // this rank's part of the target rows: row r at p + r·ldp, Vp floats (16-B aligned)
+  long ldp;
+  const float* const* q;    // device [ND] (above)
+  int off, Vp, V, world;    // ids off … off + Vp − 1 of V; world ranks (rank = off / Vp)
+  int B, M, ND;             // sequences, target rows (p_start[B]), drafts (q_start[B])
+  const int *p_start, *q_start, *drafts;               // device [B + 1], [B + 1], [ND]
+  const float *temp, *min_p, *q_min_p;                 // device [B]; q_min_p: prob drafts' (null: 0)
+  const int* top_k;                                     // device [B] (form T)
+  const float* top_p;                                   // device [B] (form T)
+  bool trunc;               // form T (above); target rows then at ldp = Vp
+  const uint64_t *seed, *ctr;                          // device [B]
+  bool sampled;             // some sequence has temp > 0
+  void* ws;                 // dist_ws_bytes(rows ≥ M + ND, seqs ≥ B, world)
+  int rows, seqs;           // ws capacities
+  int *n_acc, *next;        // device [B]
+};
+size_t dist_ws_bytes(int rows, int seqs, int world);
+int dist_phases(const DistAccept& a);  // U: 4 (1 without a sampled sequence), T: 2
+DistX spec_accept_dist(int phase, const DistAccept& a, cudaStream_t s);
+// The parameter part of the conditions (host), a sequence's sampling → 0 greedy (either form), 1 form U, 2 form T,
+// −1 neither (the full rows). A drawn draft's q: dist_mode of its draws' settings must be 1 (drawn untruncated).
+inline int dist_mode(float temp, int top_k, float top_p, int V) {
+  if (!(temp > 0.f)) return 0;
+  const float c = 1.44269504088896341f / temp;  // IEEE fp32 division, as the kernels' temp_scale
+  if (!(c - c == 0.f)) return -1;
+  const int kk = top_p <= 0.f ? 1 : top_k > 0 && top_k < V ? top_k : 0;  // (trunc_params)
+  if (kk == 0) return top_p < 1.f ? -1 : 1;
+  return kk <= kSparseK ? 2 : -1;
+}
+
 // ---- test hooks --------------------------------------------------------------------------------------------------
 // CTAs per row cluster for later calls (0 = automatic: the rows' clusters spread over the SMs, at least 4096 logits
 // per CTA, at most the device's largest cluster — 12 on GB10). Scheduling only — results never depend on it. Returns

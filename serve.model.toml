@@ -25,6 +25,10 @@ world = 2
 weights_repo = "Plus-Ten/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw"   # the 2.8 bpw EXL3 pack (Hugging Face)
 weights_revision = "b25bfb59af62433a810043576d39719cfe533993"
 image = "dsv41-plus"
+# the Engram shards (server/model.py EXTRA_FILES, mounted at /engram/<file>): "" = beside the pack,
+# ../dsv41-orig/model-0004{7,8}-of-00048.safetensors; else a full path, the same on every node
+engram_l1 = ""
+engram_l14 = ""
 
 [server]
 # context: the model's 1,048,576 (the card: "context_window 1M tokens")
@@ -85,6 +89,17 @@ prefill_8bit = "off"
 # the cause was not found; an engine call without progress for 120 s now logs where each rank stands (the longest
 # normal call, an 8,192-row chunk at ~1M context, takes a few seconds)
 stall_s = 120
+
+[prefix]
+# Idle conversations' prefixes on each node's disk, restored instead of prefilled (common serve.toml explains it). On:
+# the 12-28 TP2 check (engine/tests/disk_check.py, C–D, the served pool, MemAvailable after it not below the start without
+# the prefix) — a 131,070-token point's bytes below it = the source's = a cold read's on both ranks, the same greedy
+# tokens after it; one rank's damaged part → both read from 0; four slots each saved and restored the same, three
+# decoding beside a restore 62.2 → 62.9 ms a round. With the 16 MiB buffers (8 × 2 MiB, the 12-28 arms): saved in 0.05 s
+# (0.12 GB a rank), restored in 0.005 s from the page cache / 0.03 s from the disk against a 38.4 s prefill; decode beside
+# a save 40.1 ms a round as without. Fixed cost: 16 MiB of pinned host memory, out of the KV pool (kv_pool_gib 1.74 →
+# 1.72); an idle conversation stays in the pool (resident_gib), then the page cache, then disk.
+enabled = true
 
 [decode]
 # How many drafts a round verifies (lossless either way):

@@ -11,6 +11,9 @@ MIT License (server/dsv41_proto/LICENSE.DeepSeek, a copy of the checkpoint's LIC
   The license's terms apply to these portions.
 
 This product includes code ported from or written after:
+  Deepseek-V4.1-1214-TP2 pull request #2 by oneES1 (https://github.com/PlusTen-AI/Deepseek-V4.1-1214-TP2/pull/2),
+    Apache-2.0 — the Responses API's design (server/responses.py: the store's size and time bounds, its eviction)
+    and its test scenarios (server/test_sched.py resp); written anew on the chat path, no code copied.
   ExLlamaV3 (https://github.com/turboderp-org/exllamav3, dev @ 2d79ab5, v1.7.1), MIT License, Copyright (c) 2025
     Turboderp — the EXL3 format and its decode, the mul1 codebook and the half-bit rates included:
     engine/src/kernels/expert/fmt_exl3.cuh, the tiling of engine/src/kernels/exl3/ (exl3_impl.cuh, exl3_tiled.cuh,

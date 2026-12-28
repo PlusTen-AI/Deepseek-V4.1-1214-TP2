@@ -143,6 +143,8 @@ except settings.SettingsError as e:
 if model.ENGINE_GIB <= 0 or TOKEN_BYTES <= 0:
     qlog.fail("serve", "MODEL: server/model.py ENGINE_GIB / TOKEN_BYTES (/ SLOT_BYTES) not filled in")
 ENGINE_GIB = settings.engine_gib(model, sv["chunk"], 0, WORLD)
+if S.get("prefix", {}).get("enabled"):  # [prefix]: its pinned buffers (core/disk_io.h kWorkers × kPiece = 16 MiB, taken
+    ENGINE_GIB += 16 / 1024             # before the pool, out of its budget)
 MEM_FIELD = getattr(model, "MEM_FIELD", "MemAvailable")
 # server.memory_hard_floor_gib (0 = none): below server.memory_floor_gib; with it the engine also checks each rank after
 # its KV pool (cfg.extra below: the engine's post-load check) against what the rank still takes after start beside the
@@ -324,6 +326,11 @@ import uvicorn  # noqa: E402
 from app import Front, build  # noqa: E402
 
 front = Front(sv["api_key"])
+# /v1/responses' stored responses: their buffer taken now, before the engine and its KV pool (the pool sizes itself on
+# the memory left; the server's memory does not grow with them — server/responses.py Store)
+import responses  # noqa: E402
+
+STORE = responses.Store(float(sv["responses_store_mib"]), float(sv["responses_store_seconds"]))
 logging.basicConfig(filename=f"{LOG}/http.log", level=logging.INFO)  # uvicorn's lines: log file only
 http = uvicorn.Server(uvicorn.Config(front, host=sv["host"], port=sv["port"], log_config=None, access_log=False,
                                      lifespan="off"))
@@ -397,6 +404,41 @@ if sv["checkpoint_inside"] and not hasattr(eng, "fill_ckpt"):
     qlog.warn("serve", "server.checkpoint_inside: this engine has no fill_ckpt — a planned checkpoint ends the fill")
 if sv["checkpoint_last"] and not hasattr(eng, "ckpt_save_at"):
     qlog.warn("serve", "server.checkpoint_last: this engine has no ckpt_save_at — the prompt's last row runs alone")
+# [prefix] (diskcache.py): each rank's folder, its worker threads and pinned buffers before the pool sizes around them
+PX, DISK, DISK_ROOT = S.get("prefix", {}), None, None
+if PX.get("enabled") and hasattr(eng, "disk_init") and KV_POOL and int(sv["checkpoints"]) > 0 and \
+        bool(getattr(eng, "ckpt_on", lambda: False)()):
+    import diskcache  # noqa: E402
+    layout, align = eng.disk_layout()
+    pstate = {n: bool(eng.patch_on(n)) for n in sorted(settings.patch_names(ROOT))}
+    vparts = {"format": diskcache.diskfmt.FORMAT, "model": names.SHORT, "world": WORLD, "sources": digest()["sources"],
+              "weights": diskcache.weights_id(a.model), "layout": layout, "patches": json.dumps(pstate, sort_keys=True),
+              "kv": json.dumps({"prefill_8bit": P8, "prefill_attn_fp8": PA8, "fitq_act": FA,
+                                "model": S.get("model", {})}, sort_keys=True, default=str)}
+    VKEY = diskcache.version_key(vparts)
+    base = PX.get("dir") or "/work/prefix"
+    DISK_ROOT = f"{base}/{names.SHORT}/w{WORLD}/{VKEY.hex()}"
+    if diskcache.SEGMENT % int(align):
+        qlog.warn("prefix", f"segment {diskcache.SEGMENT} is not a multiple of the caches' {align} — off")
+    else:
+        ok, why, free, held, fixed = m.disk_init(DISK_ROOT, VKEY.hex(), float(PX["disk_gib"]) + diskcache.FREE_MARGIN_GIB,
+                                                 diskcache.SEGMENT)
+        if ok:  # (its pinned memory out of the KV pool's budget: memory_free_gib and the floors stay as they are)
+            cap0 = float(sv["kv_pool_gib"])
+            if cap0 > 0:
+                sv["kv_pool_gib"] = round(max(0.25, cap0 - fixed), 3)
+            qlog.ok("prefix", f"on · {base} · cap {float(PX['disk_gib']):g} GiB a node · free {free:.0f} GiB (with "
+                              f"{held:.1f} GiB of prefix files) · resident "
+                              + (f"{float(PX['resident_gib']):g} GiB" if float(PX["resident_gib"]) >= 0 else "no limit")
+                              + f" · {fixed * 1024:.0f} MiB pinned host memory out of the KV pool ("
+                              + (f"cap {cap0:g} → {sv['kv_pool_gib']:g} GiB)" if cap0 > 0 else "sized after it)"))
+            DISK = True
+        else:
+            qlog.warn("prefix", f"saving off: {why} (cap {float(PX['disk_gib']):g} + {diskcache.FREE_MARGIN_GIB:g} GiB "
+                                f"margin; [prefix] disk_gib / dir)")
+elif PX.get("enabled"):
+    qlog.warn("prefix", "[prefix] enabled, but " + ("this engine has no disk calls" if not hasattr(eng, "disk_init")
+                                                     else "it needs the KV pool and checkpoints (P125, P146)"))
 # P125: last thing before serving (after draft_init when the server drafts): every rank runs the serving paths once
 # (with draft rounds: logit_rows = slots × (block + 1) ≥ 2 · slots), so their lazy allocations are taken, then the pool
 # takes the room left (the same chunk count on all)
@@ -419,15 +461,25 @@ sched = Scheduler(m, chat.eos, sv["slots"], sv["context"], sv["chunk"], think_en
                   ck_inside=bool(sv["checkpoint_inside"]), gather_ms=float(sv["prefill_gather_ms"]),
                   ck_last=bool(sv["checkpoint_last"]),
                   pack_rows=int(sv["prefill_pack_rows"]), gather_idle_ms=float(sv["prefill_gather_idle_ms"]),
-                  decode_rounds=int(sv["decode_rounds"]), prediction=PRED)
+                  decode_rounds=int(sv["decode_rounds"]), prediction=PRED, vocab=int(facts["vocab"]))
+if DISK:  # [prefix]: rank 0's books of the saved points (every rank's leftovers reconciled with them)
+    sched.disk = diskcache.DiskCache(m, eng, DISK_ROOT, VKEY, WORLD, bool(getattr(model, "CKPT_AT_LCP", False)),
+                                     float(PX["disk_gib"]), float(PX["resident_gib"]),
+                                     float(getattr(model, "PREFIX_PREFILL_TPS", 0) or 0))
 SERVED = sv["served_name"] or names.SERVED  # the model name in the API (empty setting: plus.toml served)
 GUIDE = None
 if settings.patch_on(eng, "tool_grammar"):  # P808: tool_choice required / named under the call's grammar (grammar.py)
     import grammar  # noqa: E402
     GUIDE, why = grammar.make(chat, facts["vocab"], eng)
     (qlog.ok if GUIDE is not None else qlog.warn)("grammar", f"P808 tool_grammar · {why}")
+# response_format (json_object / json_schema): any engine with spec_mask whose chat has grammar_vocab, in an image with
+# xgrammar — its compiler P808's, or made at the first such request (grammar.make_json); else the field stays a 400
+import grammar  # noqa: E402
+JGUIDE, why = grammar.make_json(chat, facts["vocab"], eng, GUIDE)
+if JGUIDE is not None:
+    qlog.ok("grammar", f"response_format · {why}")
 front.app = build(chat, sched, SERVED, kv.max_tokens(), S["thinking"], int(sv["max_tokens"]), guide=GUIDE,
-                  vocab=int(facts["vocab"]))
+                  vocab=int(facts["vocab"]), jguide=JGUIDE, store=STORE)
 d = chat.defaults
 pool = (f"KV pool {kv.total * 2 / 1024:.1f} GiB · ≤ {kv.max_tokens():,} tokens a request" if kv.pool else
         f"{sv['context'] // 1024}K each")
@@ -441,6 +493,8 @@ qlog.ok("serve", f"http://{sv['host']}:{sv['port']}/v1 · {SERVED} · {sv['slots
 front.state = "ready"
 
 sched.run()  # returns after a drain
+if sched.disk is not None:  # [prefix]: a running save is not kept (a load's request is gone)
+    sched.disk.stop(sched)
 front.state = "stopped"
 time.sleep(0.5)  # the last chunks of cut requests
 closing.set()

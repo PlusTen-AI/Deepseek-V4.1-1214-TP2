@@ -3,6 +3,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <numeric>
 
 #include "core/log.h"
 #include "model/patches.h"
@@ -282,6 +283,7 @@ void Caches::upload(Kind& k, cudaStream_t s) {  // (pageable source: staged at t
 }
 
 void Caches::reset(int slot, cudaStream_t s) {
+  if (disk_guard) disk_guard(slot, -1, 0);
   sync();
   CUDA_CHECK(cudaStreamSynchronize(s));
   if (pool_) {
@@ -394,6 +396,7 @@ void Caches::move(int slot, long q, uint8_t* ck, bool save, cudaStream_t s) {
 }
 
 bool Caches::ckpt_save(int slot, int id, long q, cudaStream_t s) {
+  if (disk_guard) disk_guard(-1, id, 0);
   auto& e = ck_.at(id);
   // a buffer still mapped for this checkpoint's bytes is overwritten in stream order, its chunks kept (no unmap / map /
   // access call a save: only a restore or a share reads a checkpoint, both on this stream); else it starts over
@@ -500,6 +503,7 @@ long Caches::ckpt_restore(int slot, int id, long hist, cudaStream_t s) {
   for (const auto& x : ck_)
     if (x.slot == slot && x.pos > q && x.id >= 0) back += pool_->mapped(x.id) / C;
   if (copies > pool_->free_chunks() + back) return -1;
+  if (disk_guard) disk_guard(slot, -1, q);
   for (auto& x : k_)  // pending records belong to the state the checkpoint replaces: dropped, never replayed
     if (x.state && x.rec_rows && x.hkeep[slot]) x.hkeep[slot] = 0, upload(x, s);
   sync();
@@ -567,9 +571,97 @@ long Caches::ckpt_share(int dst, int id, long src_hist, cudaStream_t s) {
 }
 
 void Caches::ckpt_drop(int id) {
+  if (disk_guard) disk_guard(-1, id, 0);
   auto& e = ck_.at(id);
   if (e.id >= 0 && pool_->mapped(e.id)) sync();
   ck_free(e);
+}
+
+// ---- [prefix] disk prefixes ------------------------------------------------------------------------------------------
+std::string Caches::disk_layout() const {
+  std::string s = "caches 1 · rank " + std::to_string(rank_) + " · world " + std::to_string(world_) + " · slack " +
+                  std::to_string(slack_);
+  for (const auto& k : k_) {
+    char b[256];
+    std::snprintf(b, sizeof b, " · %s %s %zu × %d layers, ratio %d, page %d, split %d, ring %ld, pages %d, records %d × %zu",
+                  k.name.c_str(), k.state ? "state" : k.ring ? "ring" : "pos", k.row, k.layers, k.ratio, k.page_rows,
+                  k.split, k.ring, k.pages, k.rec_rows, k.rec_bytes);
+    s += b;
+  }
+  return s;
+}
+
+long Caches::disk_align() const {
+  long a = 1;
+  for (const auto& k : k_)
+    if (!k.state && !k.ring) a = std::lcm(a, long(k.ratio) * (k.page_rows ? long(k.page_rows) * k.split : 1L));
+  return a;
+}
+
+std::vector<Caches::DiskSpan> Caches::disk_rows(int slot, long a, long b) const {
+  std::vector<DiskSpan> out;
+  if (slot < 0 || slot >= S_ || a < 0 || b < a || a % disk_align())
+    qlog::fail("prefix", "rows of slot %d [%ld, %ld) (align %ld)", slot, a, b, disk_align());
+  size_t lo0, hi0, lo1, hi1;
+  for (int j = 0; j < int(k_.size()); j++) {
+    const Kind& k = k_[j];
+    if (k.state || k.ring) continue;
+    span(k, a, lo0, hi0), span(k, b, lo1, hi1);  // (a aligned: hi0 = lo0, the rows below a)
+    if (hi1 <= hi0) continue;
+    for (int L = 0; L < k.layers; L++)
+      out.push_back(DiskSpan{uint32_t(j) << 24 | uint32_t(L & 0xffff) << 8, base(k, L) + size_t(k.stride) * slot + hi0,
+                             hi1 - hi0});
+  }
+  return out;
+}
+
+std::vector<Caches::DiskSpan> Caches::disk_rows_below(int slot, long q) const {
+  std::vector<DiskSpan> out;
+  size_t lo, hi;
+  for (int j = 0; j < int(k_.size()); j++) {
+    const Kind& k = k_[j];
+    if (k.state || k.ring) continue;
+    span(k, q, lo, hi);  // [0, lo): whole rows / pages below q's entry (page)
+    size_t n = lo;
+    if (k.ratio == 1 && k.page_rows && q % k.page_rows && (q / k.page_rows) % k.split == rank_ % k.split)
+      n += size_t(q % k.page_rows) * k.row;  // (q's page here: its rows below q)
+    for (int L = 0; n && L < k.layers; L++)
+      out.push_back(DiskSpan{uint32_t(j) << 24 | uint32_t(L & 0xffff) << 8, base(k, L) + size_t(k.stride) * slot, n});
+  }
+  return out;
+}
+
+std::vector<Caches::DiskCk> Caches::disk_ck(int slot, long q) const {  // (move()'s walk)
+  std::vector<DiskCk> out;
+  size_t o = 0;
+  for (int j = 0; j < int(k_.size()); j++) {
+    const Kind& k = k_[j];
+    const uint32_t t = uint32_t(j) << 24;
+    if (k.state) {
+      for (int L = 0; L < k.layers; L++, o += k.row)
+        out.push_back(DiskCk{o, k.mem[L] + size_t(k.stride) * slot + size_t(k.hlive[slot]) * k.row, k.row,
+                             t | uint32_t(L & 0xffff) << 8 | 1});
+    } else if (k.ring) {
+      const size_t n = ring_rows_bytes(k, q);
+      for (int L = 0; L < k.layers; L++, o += n)
+        if (n) out.push_back(DiskCk{o, base(k, L) + size_t(k.stride) * slot, n, t | uint32_t(L & 0xffff) << 8 | 2});
+    } else if (k.ratio > 1 && q % k.ratio) {
+      for (int L = 0; L < k.layers; L++, o += open_bytes(k))
+        if (uint8_t* p = open_at(k, L, slot, q)) out.push_back(DiskCk{o, p, open_bytes(k), t | uint32_t(L & 0xffff) << 8 | 3});
+    }
+  }
+  return out;
+}
+
+uint8_t* Caches::ckpt_ptr(int id) const {
+  const Ck& e = ck_.at(id);
+  return e.id >= 0 && pool_->mapped(e.id) ? static_cast<uint8_t*>(pool_->ptr(e.id)) : nullptr;
+}
+
+void Caches::disk_reserve(int dst, long q, cudaStream_t s) {
+  if (!pool_ || dst < 0 || dst >= S_ || q < 1 || q > max_pos_) qlog::fail("prefix", "reserve slot %d for %ld", dst, q);
+  if (held(dst) || ckpt_held(dst) || cover_[dst]) qlog::fail("prefix", "reserve: slot %d is not empty (reset it first)", dst);
+  reserve({dst}, {q}, s);
 }
 
 }  // namespace PLUS_NS

@@ -115,12 +115,14 @@ class KvGuard:
         return sum(max(0, self.need(x.kv_tok) - self.eng.kv_held(x.slot.i)) for x in sched.running
                    if x.slot is not None and getattr(x, "kv_tok", 0))
 
-    def room(self, sched, need, keep, extra=0, avoid=(), own=(), spare=None):
+    def room(self, sched, need, keep, extra=0, avoid=(), own=(), spare=None, save=False):
         """`need` chunks free beyond the running requests' promises (+ `extra` about to come back): (P146) the
         checkpoints but `avoid` (the placed slot's that go — counted in extra —, the one it restores, a takeover's
         source) and `own`, and the idle slots but `keep` give theirs back, least recently used first; then `own` (the
         placed slot's checkpoints that would stay, in the order given: a long session's own checkpoints can fill the
-        pool) → whether it fits. spare: an idle slot whose caches stay (a takeover's idle source)."""
+        pool) → whether it fits. spare: an idle slot whose caches stay (a takeover's idle source). save ([prefix] on, a
+        request's placement): an idle slot whose newest checkpoint is not on disk yet is saved before it is given back
+        (diskcache.hold: the request waits for it, at most EVICT_WAIT_S)"""
         own = [k for k in own if k not in avoid]
         while self.eng.kv_free() + extra - self.promised(sched) < need:
             c = [(t, 0, k) for k, t in sched.ck_t.items() if k not in avoid and k not in own]
@@ -133,6 +135,11 @@ class KvGuard:
                     return False
                 c = [(0, 0, own.pop(0))]
             _, kind, x = min(c)
+            dk = getattr(sched, "disk", None) if save else None
+            if dk is not None:  # [prefix]: what goes back is saved first (its newest point), the request waiting
+                s = sched.slots[x] if kind else sched.ck_of[x]
+                if s.req is None and (kind or x == max(s.ck, key=lambda kk: s.ck[kk][0])) and dk.hold(sched, s):
+                    return False
             if kind:
                 sched._reset(sched.slots[x])
             else:
@@ -204,7 +211,7 @@ class KvGuard:
         top = max((p for p, _ in s.ck.values()), default=None)
         own = sorted((k for k in s.ck if k not in go and k != ck),
                      key=lambda k: (s.ck[k][0] == top, sched.ck_t.get(k, 0.0)))
-        if not self.room(sched, max(0, self.need(T) - held), s, extra, set(go) | {ck}, own, src):
+        if not self.room(sched, max(0, self.need(T) - held), s, extra, set(go) | {ck}, own, src, save=True):
             return False
         r.kv_tok = T
         return True

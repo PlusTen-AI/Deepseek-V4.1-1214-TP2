@@ -443,6 +443,15 @@ class BlockParser:
 
 
 Parser = getattr(M, "Parser", None) or BlockParser  # the model's own flow, else the common one
+# MODEL (optional; a Jinja-template model, this frame's Chat): P808's call grammar and its raw vocabulary as module
+# functions of chat_model that take the Chat first — call_grammar(chat, tools, named, one, auto) and grammar_vocab(chat)
+# (grammar.py: the Chat's methods of those names) — and TOOL_STD = True (Chat.tool_std); a model with a Chat of its own
+# defines them on it. None of the three: the Chat as before.
+for _k in ("call_grammar", "grammar_vocab"):
+    if callable(getattr(M, _k, None)):
+        setattr(Chat, _k, (lambda f: lambda self, *a, **kw: f(self, *a, **kw))(getattr(M, _k)))
+if getattr(M, "TOOL_STD", False):
+    Chat.tool_std = True
 # MODEL: a chat protocol that is not a Jinja template (e.g. the checkpoint's own Python encoder): chat_model.Chat
 # replaces the Jinja Chat above (render → an object with .reasoning; encode_chat, force_ids, encode / decode,
 # template_kwargs, tok, eos, think_end, call / call_end, msg_start, defaults — as this one), with its own request

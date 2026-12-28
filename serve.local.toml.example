@@ -37,6 +37,15 @@ weights = "/home/user/models/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw"
 # chunk = 8192                      # prompt rows a prefill step
 # prefill_8bit = "off"              # "fp8": prompt chunks on FP8 activations (README "FP8 prompt chunks")
 
+# [prefix]
+# enabled = true                    # idle conversations' prefixes kept on each node's disk and restored instead of
+#                                   # prefilled (false: nothing saved or restored; the files already there stay)
+# dir = ""                          # "" = <work>/prefix; a full path (the same on every node) to put them on another disk
+# disk_gib = 64.0                   # disk a node gives them at most (least recently used out); lower it when the disk is
+#                                   # short of room (below this + 20 GiB free the start turns saving off)
+# resident_gib = -1.0               # KV pool memory idle conversations keep (-1 = no limit); lower it when memory is tight
+#                                   # or many requests come at once: more pool room, more restores (0 = to disk at once)
+
 # [decode]
 # draft = true                      # speculative decoding with DSpark (false = plain decoding, no drafter loaded)
 # copy = true                       # copy drafts when a reply repeats text of its history (file rewrites, echoed code)

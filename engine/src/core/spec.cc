@@ -62,8 +62,10 @@ void Spec::rule_env() {
 }
 
 Spec::~Spec() {
-  for (void* p : std::initializer_list<void*>{q_, s_prob_, a_qminp_, a_qtopp_, a_qtopk_, qcb_, qs, qc, s_ids_})
+  for (void* p : std::initializer_list<void*>{q_, s_prob_, a_qminp_, a_qtopp_, a_qtopk_, qcb_, qs, qc, s_ids_, dws_,
+                                              static_cast<void*>(grec_)})
     if (p) cudaFree(p);
+  if (dqp_on_) dqp_.destroy();
   in_.destroy();
   if (a_smode_) smode_.destroy();
   if (gin_on_) gin_.destroy();
@@ -155,6 +157,36 @@ void Spec::gm_apply(float* x, int ld, const std::vector<int>& rows, const std::v
   allow_rows(x, ld, V_, n, reinterpret_cast<const int*>(gin_.at(0)), dm, gm_w_, s_);
 }
 
+bool Spec::dist_accept(const SpecTarget& tg, const SpecTarget::Part& pt, int B, int M, int ND, bool sampled,
+                       bool trunc, bool anyq, const std::vector<const float*>& qrows, std::vector<int>& nacc,
+                       std::vector<int>& next) {
+  const int rows = 2 * LR_;  // target rows + draft rows
+  if (!dws_) dws_ = dmalloc<uint8_t>(dist_ws_bytes(rows, S_, W_));
+  if (!dqp_on_) dqp_.init({size_t(LR_) * sizeof(void*)}), dqp_on_ = true;
+  if (ND) {
+    const StepInputs::Up up[] = {{dqp_.at(0), qrows.data(), size_t(ND) * sizeof(void*)}};
+    dqp_.send_pinned(up, 1, size_t(ND) * sizeof(void*), s_);
+  }
+  DistAccept d{};
+  d.p = pt.x, d.ldp = pt.ld, d.q = reinterpret_cast<const float* const*>(dqp_.at(0));
+  d.off = pt.off, d.Vp = pt.vp, d.V = V_, d.world = W_, d.B = B, d.M = M, d.ND = ND;
+  d.p_start = a_pst_, d.q_start = a_qst_, d.drafts = a_dr_, d.temp = a_temp_, d.min_p = a_minp_;
+  d.q_min_p = anyq ? a_qminp_ : nullptr, d.seed = a_seed_, d.ctr = a_ctr_, d.sampled = sampled;
+  d.top_k = a_topk_, d.top_p = a_topp_, d.trunc = trunc;
+  d.ws = dws_, d.rows = rows, d.seqs = S_, d.n_acc = a_nacc_, d.next = a_next_;
+  const int np = dist_phases(d);
+  for (int ph = 0; ph < np; ph++) {  // each phase's kernels, then its exchange (every rank alike)
+    const DistX x = spec_accept_dist(ph, d, s_);
+    tg.xchg(x.send, x.recv, x.bytes);
+  }
+  spec_accept_dist(np, d, s_);
+  CUDA_CHECK(cudaEventRecord(ev_[2], s_));
+  CUDA_CHECK(cudaMemcpyAsync(nacc.data(), a_nacc_, B * 4, cudaMemcpyDeviceToHost, s_));
+  CUDA_CHECK(cudaMemcpyAsync(next.data(), a_next_, B * 4, cudaMemcpyDeviceToHost, s_));
+  CUDA_CHECK(cudaStreamSynchronize(s_));
+  return std::find(nacc.begin(), nacc.end(), kSparseDense) == nacc.end();
+}
+
 void Spec::time_round(int B, int M) {
   CUDA_CHECK(cudaEventRecord(ev_[4], s_));
   CUDA_CHECK(cudaStreamSynchronize(s_));
@@ -224,6 +256,12 @@ std::vector<std::vector<int>> Spec::round(const SpecTarget& tg, const std::vecto
   const auto gmk = gm_take(gsl);
   const std::vector<int> len = tg.lengths ? tg.lengths(seqs) : std::vector<int>{};
   if (tg.lengths && int(len.size()) != B) qlog::fail("spec", "round: %zu lengths for %d sequences", len.size(), B);
+  // P813: a tree sequence's rows (core/tree.h: its spine, then its side rows) — a sequence with side candidates, its
+  // drafts' source kept, no penalties, no P808 masks, a target with the tree hooks
+  std::vector<TreeLayout> lay(B);
+  std::vector<char> tree(B, 0);
+  std::vector<int> rdep;  // every row's depth (P811's draw positions; a chain row: its index)
+  bool tr = false;
   for (int b = 0; b < B; b++) {
     const SpecSeq& q = *seqs[b];
     int k = q.src_ok ? int(q.drafts.size()) : 0;
@@ -251,17 +289,31 @@ std::vector<std::vector<int>> Spec::round(const SpecTarget& tg, const std::vecto
       k = g;
     }
     kv[b] = k, p0[b] = q.pos, nr[b] = k + 1, lasts[b] = q.last;
+    const bool gmb = std::find(gsl.begin(), gsl.end(), q.slot) != gsl.end();
+    if (tg.tree_verify && tg.tree_commit && q.src_ok && (!q.side.tok.empty() || q.spine_walk > 0) && !q.penal() && !gmb) {
+      std::vector<int> use;
+      if (tg.lengths) use = q.side_use;
+      else for (int i = 0; i < int(q.side.size()); i++) use.push_back(i);
+      lay[b] = tree_layout(q.last, q.drafts, k, q.side, use, tg.lengths ? q.spine_walk : 0);
+      tree[b] = lay[b].rows() > k + 1, tr |= bool(tree[b]);
+    }
     if (const auto g = std::find(gsl.begin(), gsl.end(), q.slot); g != gsl.end()) {
       const std::vector<uint32_t>& m = gmk[size_t(g - gsl.begin())];
       const int n = std::min(int(m.size()) / gm_w_, k + 1);
       for (int j = 0; j < n; j++) grow.push_back(int(ids.size()) + j), gptr.push_back(m.data() + size_t(j) * gm_w_);
     }
-    for (int j = 0; j <= k; j++) ids.push_back(j ? q.drafts[j - 1] : q.last), pos.push_back(q.pos + j);
+    if (tree[b]) {  // P813: the spine's rows as a chain's, then the side rows (their depth's position)
+      const TreeLayout& L = lay[b];
+      for (int r = 0; r < L.rows(); r++) ids.push_back(L.tok[r]), pos.push_back(q.pos + L.depth[r]), rdep.push_back(L.depth[r]);
+      nr[b] = L.rows();
+    } else {
+      for (int j = 0; j <= k; j++) ids.push_back(j ? q.drafts[j - 1] : q.last), pos.push_back(q.pos + j), rdep.push_back(j);
+    }
     for (int j = 0; j < k; j++) dr.push_back(q.drafts[j]);
     slot.push_back(q.slot);
     ss.push_back(int(ids.size()));
     qst.push_back(int(dr.size()));
-    end[b] = q.pos + k + 1;
+    end[b] = q.pos + nr[b];
     tmp.push_back(q.temp), tpp.push_back(q.top_p), mpp.push_back(q.min_p), tpk.push_back(q.top_k);
     sd.push_back(q.seed ^ xr_acc), ct.push_back(uint64_t(q.pos));
     pen[b] = PenSeq{q.penal() ? q.pen : PenSeen{nullptr, nullptr, nullptr}, q.rep, q.freq, q.pres};
@@ -274,47 +326,133 @@ std::vector<std::vector<int>> Spec::round(const SpecTarget& tg, const std::vecto
   const int M = int(ids.size()), ND = int(dr.size());
   if (M > LR_) qlog::fail("spec", "verify of %d rows > %d rows", M, LR_);
   if (!gsl.empty()) sp = false;  // P808: masked rows want full rows (the records cannot carry the mask)
-  const bool coupled = gumbel && sampled;  // P811: the rows' Gumbel draws decide (full rows)
+  const bool coupled = gumbel && sampled;  // P811: the rows' Gumbel draws decide (full rows, or P812's parts)
   if (coupled) sp = false;
+  // P812: the accept from this rank's vocabulary part (the verify then skips its gather) — every sequence's settings
+  // inside what the parts decide exactly (kernels/sample dist_mode; drawn q rows untruncated, not P019's records; at
+  // most kSparseMaxK drafts when sampled; one-hot drafts inside [0, V)), no P808 masks; P811's coupled draws
+  // untruncated. Form U: no sampled sequence truncated by top-k / top-p; form T: every sampled one inside P019's reach;
+  // a round of both kinds, or with one outside them, takes the full rows.
+  bool dp = bool(tg.part) && bool(tg.xchg) && W_ > 1 && gsl.empty();
+  bool trany = false, fu = false, ft = false;
+  for (int b = 0; b < B && dp; b++) {
+    const SpecSeq& q = *seqs[b];
+    const QDraw& w = qd[q.slot];
+    trany |= truncated(q.temp, q.top_k, q.top_p, q.min_p, V);
+    if (coupled) continue;
+    const int md = dist_mode(q.temp, q.top_k, q.top_p, V);
+    fu |= md == 1, ft |= md == 2;
+    dp = md >= 0 && (md == 0 || kv[b] <= kSparseMaxK) && (!qp[b] || (!w.sparse && dist_mode(q.temp, qtk[b], qtp[b], V) == 1));
+  }
+  for (int d : dr) dp = dp && d >= 0 && d < V;
+  if (coupled) dp = dp && !trany;
+  else dp = dp && !(fu && ft);
+  const bool dtrunc = dp && ft;
+  if (dp) sp = false;
   // P807: each row's mode, from its own prefix (row 0's input is `last`, row j's the draft before it)
   std::vector<int> smd;
   bool sany = false;
   if (strict.on()) {
     smd.resize(M);
-    for (int b = 0; b < B; b++) strict.rows(strict.state(slot[b]), ids.data() + ss[b], ss[b + 1] - ss[b], smd.data() + ss[b]);
+    for (int b = 0; b < B; b++)
+      if (tree[b])  // P813: a row's mode from its own path (its parent's mode, then its input)
+        for (int r = 0; r < nr[b]; r++)
+          smd[ss[b] + r] = strict.after(r ? smd[ss[b] + lay[b].par[r]] : strict.state(slot[b]), ids[ss[b] + r]);
+      else
+        strict.rows(strict.state(slot[b]), ids.data() + ss[b], ss[b + 1] - ss[b], smd.data() + ss[b]);
     for (int m : smd) sany |= m != 0;
   }
+  // P813: the accept's units — a chain sequence one (its rows, its drafts); a tree sequence its spine (rows 0 … k, its
+  // drafts) and then one a side row (one row, no drafts: that row's own draw, counter pos + depth). Without a tree
+  // sequence: one a sequence — the arrays as they were
+  std::vector<int> u0(B), useq, ust{0}, uqs{0}, utk, ulast, uqtk;
+  std::vector<float> utmp, utpp, umpp, uqmp, uqtp;
+  std::vector<uint64_t> usd, uct;
+  std::vector<PenSeq> upen;
+  if (tr) {
+    for (int b = 0; b < B; b++) {
+      const SpecSeq& q = *seqs[b];
+      const int k = kv[b], nu = tree[b] ? nr[b] - k : 1;
+      u0[b] = int(useq.size());
+      for (int u = 0; u < nu; u++) {
+        useq.push_back(b);
+        ust.push_back(ss[b] + k + 1 + u), uqs.push_back(qst[b + 1]);
+        utmp.push_back(tmp[b]), utpp.push_back(tpp[b]), umpp.push_back(mpp[b]), utk.push_back(tpk[b]);
+        usd.push_back(sd[b]), uct.push_back(u ? uint64_t(q.pos) + uint64_t(lay[b].depth[k + u]) : ct[b]);
+        upen.push_back(u ? PenSeq{PenSeen{nullptr, nullptr, nullptr}, 1.f, 0.f, 0.f} : pen[b]);
+        ulast.push_back(lasts[b]);
+        uqmp.push_back(qmp[b]), uqtp.push_back(qtp[b]), uqtk.push_back(qtk[b]);
+      }
+    }
+  } else {
+    for (int b = 0; b < B; b++) u0[b] = b;
+    ust = ss, uqs = qst, utmp = tmp, utpp = tpp, umpp = mpp, utk = tpk, usd = sd, uct = ct, upen = pen, ulast = lasts;
+    uqmp = qmp, uqtp = qtp, uqtk = qtk;
+  }
+  const int BU = int(ust.size()) - 1;
+  if (BU > LR_) qlog::fail("spec", "round: %d accept units > %d rows", BU, LR_);
   tg.reserve(slot, end);  // (throws: the round did not happen)
   CUDA_CHECK(cudaEventRecord(ev_[0], s_));
   // the round's arrays, one pinned copy (the target's own penalties read them inside its verify)
-  const StepInputs::Up up[] = {{a_temp_, tmp.data(), size_t(B) * 4}, {a_topp_, tpp.data(), size_t(B) * 4},
-                               {a_minp_, mpp.data(), size_t(B) * 4},  {a_topk_, tpk.data(), size_t(B) * 4},
-                               {a_seed_, sd.data(), size_t(B) * 8},   {a_ctr_, ct.data(), size_t(B) * 8},
-                               {a_pst_, ss.data(), size_t(B + 1) * 4}, {a_qst_, qst.data(), size_t(B + 1) * 4},
-                               {a_dr_, dr.data(), size_t(ND) * 4},    {a_pen_, pen.data(), size_t(B) * sizeof(PenSeq)},
-                               {a_next_, lasts.data(), size_t(B) * 4}};
+  const StepInputs::Up up[] = {{a_temp_, utmp.data(), size_t(BU) * 4}, {a_topp_, utpp.data(), size_t(BU) * 4},
+                               {a_minp_, umpp.data(), size_t(BU) * 4},  {a_topk_, utk.data(), size_t(BU) * 4},
+                               {a_seed_, usd.data(), size_t(BU) * 8},   {a_ctr_, uct.data(), size_t(BU) * 8},
+                               {a_pst_, ust.data(), size_t(BU + 1) * 4}, {a_qst_, uqs.data(), size_t(BU + 1) * 4},
+                               {a_dr_, dr.data(), size_t(ND) * 4},    {a_pen_, upen.data(), size_t(BU) * sizeof(PenSeq)},
+                               {a_next_, ulast.data(), size_t(BU) * 4}};
   in_.send_pinned(up, int(sizeof up / sizeof up[0]), size_t(in_.at(11) - in_.base()), s_);
-  if (penal) penalty_add(a_pen_, B, nullptr, nullptr, nullptr, a_next_, V, s_);  // the round's `last` counts first
+  if (penal) penalty_add(a_pen_, BU, nullptr, nullptr, nullptr, a_next_, V, s_);  // the round's `last` counts first
   if (anyq) {
-    CUDA_CHECK(cudaMemcpyAsync(a_qminp_, qmp.data(), B * 4, cudaMemcpyHostToDevice, s_));
-    CUDA_CHECK(cudaMemcpyAsync(a_qtopp_, qtp.data(), B * 4, cudaMemcpyHostToDevice, s_));
-    CUDA_CHECK(cudaMemcpyAsync(a_qtopk_, qtk.data(), B * 4, cudaMemcpyHostToDevice, s_));
+    CUDA_CHECK(cudaMemcpyAsync(a_qminp_, uqmp.data(), BU * 4, cudaMemcpyHostToDevice, s_));
+    CUDA_CHECK(cudaMemcpyAsync(a_qtopp_, uqtp.data(), BU * 4, cudaMemcpyHostToDevice, s_));
+    CUDA_CHECK(cudaMemcpyAsync(a_qtopk_, uqtk.data(), BU * 4, cudaMemcpyHostToDevice, s_));
   }
   if (sany) strict_send(smd);
-  sparse = sp, pen_on = penal && tg.cands, pen_B_ = B, strict_live = sany && tg.cands;
-  float* lg = const_cast<float*>(tg.verify(ids, pos, slot, ss, false));
-  sparse = false, pen_on = false, strict_live = false;
+  sparse = sp, pen_on = penal && tg.cands, pen_B_ = BU, strict_live = sany && tg.cands, part_only = dp;
+  float* lg;
+  if (tr) {  // P813: every row's parent and the rows it sees (chain sequences as chains)
+    SpecTree st;
+    st.par.assign(size_t(M), -1), st.depth = rdep, st.anc.assign(size_t(M), 0);
+    for (int b = 0; b < B; b++)
+      for (int r = 0; r < nr[b]; r++) {
+        const int pr = tree[b] ? lay[b].par[r] : r - 1;
+        st.par[ss[b] + r] = pr >= 0 ? ss[b] + pr : -1;
+        st.anc[ss[b] + r] = tree[b] ? lay[b].anc[r] : (2ull << r) - 1;
+      }
+    lg = const_cast<float*>(tg.tree_verify(ids, pos, slot, ss, st));
+  } else {
+    lg = const_cast<float*>(tg.verify(ids, pos, slot, ss, false));
+  }
+  sparse = false, pen_on = false, strict_live = false, part_only = false;
   const SparseCand* pc = sp ? tg.cands() : nullptr;  // (null: the verify gathered full rows)
   CUDA_CHECK(cudaEventRecord(ev_[1], s_));
-  if (penal && !tg.cands) penalize_rows(lg, V, 0, V, V, M, a_pst_, a_qst_, a_dr_, B, a_pen_, s_);
-  if (sany && !tg.cands) strict_rows(lg, V, 0, V, M, a_smode_, s_ids_, strict_n(), strict.close, s_);
-  gm_apply(lg, V, grow, gptr);  // P808 (full rows: sp is off then)
-  std::vector<int> nacc(B), next(B);
+  SpecTarget::Part pt{};
+  if (dp) {  // P812: this rank's part — the round's penalties and P807 masks into it (the full rows' bits, part by part)
+    pt = tg.part();
+    if (penal) penalize_rows(pt.x, pt.ld, pt.off, pt.vp, V, M, a_pst_, a_qst_, a_dr_, BU, a_pen_, s_);
+    if (sany) strict_rows(pt.x, pt.ld, pt.off, pt.vp, M, a_smode_, s_ids_, strict_n(), strict.close, s_);
+  } else {
+    if (penal && !tg.cands) penalize_rows(lg, V, 0, V, V, M, a_pst_, a_qst_, a_dr_, BU, a_pen_, s_);
+    if (sany && !tg.cands) strict_rows(lg, V, 0, V, M, a_smode_, s_ids_, strict_n(), strict.close, s_);
+    gm_apply(lg, V, grow, gptr);  // P808 (full rows: sp and dp are off then)
+  }
+  std::vector<int> nacc(BU), next(BU);  // per unit (no tree: per sequence)
   auto read = [&] {
-    CUDA_CHECK(cudaMemcpyAsync(nacc.data(), a_nacc_, B * 4, cudaMemcpyDeviceToHost, s_));
-    CUDA_CHECK(cudaMemcpyAsync(next.data(), a_next_, B * 4, cudaMemcpyDeviceToHost, s_));
+    CUDA_CHECK(cudaMemcpyAsync(nacc.data(), a_nacc_, BU * 4, cudaMemcpyDeviceToHost, s_));
+    CUDA_CHECK(cudaMemcpyAsync(next.data(), a_next_, BU * 4, cudaMemcpyDeviceToHost, s_));
     CUDA_CHECK(cudaStreamSynchronize(s_));
   };
+  bool done = false;  // P812: decided from the parts
+  if (dp && !coupled) {
+    std::vector<const float*> qrows(size_t(ND), nullptr);  // drawn drafts: their q rows' part; greedy / copied: one-hot
+    for (int b = 0; b < B; b++)
+      for (int j = 0; j < kv[b] && qp[b]; j++)
+        qrows[size_t(qst[b] + j)] = qs + (size_t(seqs[b]->slot) * ND_ + j) * V + pt.off;
+    done = dist_accept(tg, pt, BU, M, ND, sampled, dtrunc, anyq, qrows, nacc, next);
+    if (!done) lg = const_cast<float*>(tg.full());  // a non-finite row: the full rows (penalised), the full kernels
+  } else if (dp) {
+    done = true;  // P811's draws from the parts (below)
+  }
   if (pc) {  // P019: the drafts' records in q_start order (sampling sequences; greedy rows ignore q)
     const size_t R = kSparseRec * sizeof(SparseCand);
     for (int b = 0; b < B; b++)
@@ -322,7 +460,7 @@ std::vector<std::vector<int>> Spec::round(const SpecTarget& tg, const std::vecto
         CUDA_CHECK(cudaMemcpy2DAsync(qcb_ + (size_t(h) * LR_ + qst[b]) * kSparseRec, R,
                                      qc + (size_t(seqs[b]->slot) * ND_ * W_ + h) * kSparseRec, W_ * R, R, kv[b],
                                      cudaMemcpyDeviceToDevice, s_));
-    spec_accept_sparse(pc, W_, M, a_pst_, qcb_, LR_, a_qst_, a_dr_, B, V, a_temp_, a_topk_, a_topp_, a_minp_,
+    spec_accept_sparse(pc, W_, M, a_pst_, qcb_, LR_, a_qst_, a_dr_, BU, V, a_temp_, a_topk_, a_topp_, a_minp_,
                        anyq ? a_qminp_ : nullptr, a_seed_, a_ctr_, a_nacc_, a_next_, s_);
     CUDA_CHECK(cudaEventRecord(ev_[2], s_));
     read();
@@ -339,29 +477,37 @@ std::vector<std::vector<int>> Spec::round(const SpecTarget& tg, const std::vecto
       const SpecSeq& q = *seqs[b];
       for (int j = ss[b]; j < ss[b + 1]; j++) {
         gt[j] = q.temp, gk[j] = q.top_k, gp[j] = q.top_p, gm[j] = q.min_p;
-        gs[j] = q.seed ^ xr_first, gc[j] = uint64_t(q.pos) + 1 + uint64_t(j - ss[b]);  // row j draws pos + 1 + (j − ss)
+        gs[j] = q.seed ^ xr_first, gc[j] = uint64_t(q.pos) + 1 + uint64_t(rdep[j]);  // row j draws pos + 1 + its depth
       }
       tr |= truncated(q.temp, q.top_k, q.top_p, q.min_p, V);
     }
-    float *dt = reinterpret_cast<float*>(gdr_.at(0)), *dp = reinterpret_cast<float*>(gdr_.at(2));
+    float *dt = reinterpret_cast<float*>(gdr_.at(0)), *dpp = reinterpret_cast<float*>(gdr_.at(2));
     float* dm = reinterpret_cast<float*>(gdr_.at(3));
     int *dk = reinterpret_cast<int*>(gdr_.at(1)), *dtok = reinterpret_cast<int*>(gdr_.at(6));
     uint64_t *ds = reinterpret_cast<uint64_t*>(gdr_.at(4)), *dc = reinterpret_cast<uint64_t*>(gdr_.at(5));
     const StepInputs::Up gu[] = {{dt, gt.data(), size_t(M) * 4}, {dk, gk.data(), size_t(M) * 4},
-                                 {dp, gp.data(), size_t(M) * 4}, {dm, gm.data(), size_t(M) * 4},
+                                 {dpp, gp.data(), size_t(M) * 4}, {dm, gm.data(), size_t(M) * 4},
                                  {ds, gs.data(), size_t(M) * 8}, {dc, gc.data(), size_t(M) * 8}};
     gdr_.send_pinned(gu, int(sizeof gu / sizeof gu[0]), size_t(gdr_.at(6) - gdr_.base()), s_);
-    sample_rows_gumbel(lg, M, V, dt, dk, dp, dm, ds, dc, dtok, tr, gws_, s_);
+    if (dp) {  // P812: each rank's part records, every rank's, the pick — sample_rows_gumbel's tokens (untruncated)
+      if (!grec_) grec_ = dmalloc<GumbelRec>(size_t(1 + W_) * LR_);
+      gumbel_part_rows(pt.x, pt.ld, M, pt.vp, pt.off, dt, ds, dc, grec_, gws_, s_);
+      tg.xchg(grec_, grec_ + LR_, size_t(M) * sizeof(GumbelRec));
+      gumbel_pick(grec_ + LR_, W_, M, M, dtok, s_);
+    } else {
+      sample_rows_gumbel(lg, M, V, dt, dk, dpp, dm, ds, dc, dtok, tr, gws_, s_);
+    }
     CUDA_CHECK(cudaEventRecord(ev_[2], s_));
     CUDA_CHECK(cudaMemcpyAsync(drawn.data(), dtok, size_t(M) * 4, cudaMemcpyDeviceToHost, s_));
     CUDA_CHECK(cudaStreamSynchronize(s_));
     for (int b = 0; b < B; b++) {
       int n = 0;
       while (n < kv[b] && drawn[ss[b] + n] == seqs[b]->drafts[n]) n++;
-      nacc[b] = n, next[b] = drawn[ss[b] + n];
+      nacc[u0[b]] = n, next[u0[b]] = drawn[ss[b] + n];
+      for (int r = kv[b] + 1; tree[b] && r < nr[b]; r++) nacc[u0[b] + r - kv[b]] = 0, next[u0[b] + r - kv[b]] = drawn[ss[b] + r];
     }
   }
-  if (!pc && !coupled) {
+  if (!pc && !coupled && !done) {
     const float* qrows = q_;
     if (sampled && ND && !anyq) {
       onehot_rows(q_, V, a_dr_, ND, s_);  // greedy drafts: q one-hot at the draft
@@ -385,39 +531,59 @@ std::vector<std::vector<int>> Spec::round(const SpecTarget& tg, const std::vecto
       }
     }
     // (prob drafts: q_min_p = the min_p their draws used, QDraw::mp; a one-hot row stays itself under any truncation)
-    spec_accept(lg, a_pst_, qrows, a_qst_, a_dr_, B, V, a_temp_, a_topk_, a_topp_, a_minp_, anyq ? a_qminp_ : nullptr,
+    spec_accept(lg, a_pst_, qrows, a_qst_, a_dr_, BU, V, a_temp_, a_topk_, a_topp_, a_minp_, anyq ? a_qminp_ : nullptr,
                 a_seed_, a_ctr_, a_nacc_, a_next_, s_, anyq ? a_qtopk_ : nullptr, anyq ? a_qtopp_ : nullptr);
     CUDA_CHECK(cudaEventRecord(ev_[2], s_));
     read();
   }
-  std::vector<std::vector<int>> out(B);
-  std::vector<int> keep(B), ntok(B);
+  std::vector<std::vector<int>> out(B), path(tr ? B : 0);
+  std::vector<int> keep(B), ntok(BU, 0);
+  side_rows.assign(size_t(B), 0), side_kept.assign(size_t(B), 0);
   for (int b = 0; b < B; b++) {
     SpecSeq& q = *seqs[b];
-    if (nacc[b] < 0 || nacc[b] > kv[b]) qlog::fail("spec", "spec_accept: n_acc %d of %d drafts", nacc[b], kv[b]);
-    std::vector<int> t(q.drafts.begin(), q.drafts.begin() + nacc[b]);
-    t.push_back(next[b]);
+    const int u = u0[b];
+    if (nacc[u] < 0 || nacc[u] > kv[b]) qlog::fail("spec", "spec_accept: n_acc %d of %d drafts", nacc[u], kv[b]);
+    std::vector<int> t;
+    if (tree[b]) {  // P813: the spine's result, then the side rows' draws into the children carrying them
+      std::vector<int> draw(size_t(nr[b]), -1);
+      for (int r = kv[b] + 1; r < nr[b]; r++) draw[r] = next[u + r - kv[b]];
+      path[b] = tree_walk(lay[b], nacc[u], next[u], draw.data(), t);
+      side_rows[b] = nr[b] - kv[b] - 1, side_kept[b] = int(path[b].size()) - 1 - nacc[u];
+      stats.tree_seqs++, stats.side_rows += side_rows[b], stats.side_kept += side_kept[b];
+    } else {
+      t.assign(q.drafts.begin(), q.drafts.begin() + nacc[u]);
+      t.push_back(next[u]);
+      if (tr)
+        for (int r = 0; r < int(t.size()); r++) path[b].push_back(r);
+    }
+    const int na = int(t.size()) - 1;  // (tokens kept before the cap, the last one aside)
     const int kp = q.cap > 0 ? std::min<int>(q.cap, int(t.size())) : int(t.size());
     t.resize(kp);
-    keep[b] = kp, ntok[b] = kp - 1;
+    if (tr) path[b].resize(kp);
+    keep[b] = kp, ntok[u] = kp - 1;
     out[b] = t;
-    stats.verified += kv[b], stats.accepted += nacc[b], stats.emitted += kp;
+    stats.verified += nr[b] - 1, stats.accepted += na, stats.emitted += kp;
   }
   verified = kv;
+  emit_rows.assign(size_t(B), {});
+  for (int b = 0; b < B; b++)
+    for (int j = 0; j < keep[b]; j++) emit_rows[size_t(b)].push_back(ss[b] + (tr ? path[b][j] : j));
   if (!smd.empty())  // P807: the state after each sequence's kept rows
-    for (int b = 0; b < B; b++) strict.set_state(seqs[b]->slot, smd[ss[b] + keep[b] - 1]);
+    for (int b = 0; b < B; b++) strict.set_state(seqs[b]->slot, smd[ss[b] + (tr ? path[b][keep[b] - 1] : keep[b] - 1)]);
   if (tg.emitted)
     for (const auto& t : out) tg.emitted(t);
-  tg.commit(seqs, p0, nr, keep);
-  if (penal) {  // the kept drafts count now; the last emitted token counts with its round
-    CUDA_CHECK(cudaMemcpyAsync(a_ntok_, ntok.data(), B * 4, cudaMemcpyHostToDevice, s_));
-    penalty_add(a_pen_, B, a_dr_, a_qst_, a_ntok_, nullptr, V, s_);
+  if (tr) tg.tree_commit(seqs, p0, nr, keep, path);
+  else tg.commit(seqs, p0, nr, keep);
+  if (penal) {  // the kept drafts count now; the last emitted token counts with its round (tree sequences: none)
+    CUDA_CHECK(cudaMemcpyAsync(a_ntok_, ntok.data(), BU * 4, cudaMemcpyHostToDevice, s_));
+    penalty_add(a_pen_, BU, a_dr_, a_qst_, a_ntok_, nullptr, V, s_);
   }
   for (int b = 0; b < B; b++) {
     SpecSeq& q = *seqs[b];
     q.pos += keep[b];
     q.last = out[b].back();
     q.drafts.clear(), q.conf.clear(), q.qp.clear();
+    q.side.clear(), q.side_use.clear(), q.spine_walk = 0;
     q.src_ok = true;
   }
   CUDA_CHECK(cudaEventRecord(ev_[3], s_));
@@ -501,6 +667,8 @@ std::vector<int> Spec::copy(const SpecTarget& tg, SpecSeq& q, const std::vector<
   t.resize(kp);
   stats.verified += k, stats.accepted += nacc, stats.emitted += kp;
   verified.assign(1, k);
+  emit_rows.assign(1, {});
+  for (int j = 0; j < kp; j++) emit_rows[0].push_back(j);
   if (!smd.empty()) strict.set_state(q.slot, smd[kp - 1]);  // P807: the state after the kept rows
   if (tg.emitted) tg.emitted(t);
   tg.commit({&q}, {q.pos}, {M}, {kp});

@@ -40,6 +40,13 @@ server.memory_wait_seconds, then it ends with an error (HTTP 503); running reque
 finds no room to grow ends with "length" — server.pool_full "preempt": it pauses, and when no running request can go on
 the newest is preempted and read again later from the text it holds (_unblock, _preempt; its stream goes on).
 
+[prefix] (diskcache.DiskCache, serve.toml [prefix]; off by default): an idle slot's newest checkpoint is saved on each
+node's disk (after SAVE_IDLE_S, or before its slot goes to another conversation or its memory back to the pool for a
+request — that request waits for the save, at most EVICT_WAIT_S); a prompt that shares a saved point beyond what memory
+offers is restored into a free slot when reading it is faster than prefilling those rows (_place_disk: the request in
+state "restore" while the engine's job reads it, the other requests going on; _disk_loaded ends it — or, a rank's part
+missing / damaged, every rank reads the prompt from 0). A save stops when its slot or checkpoint is needed (_disk_touch).
+
 Each loop iteration: at most one prefill chunk, then one decode step over every decoding sequence (Engine step +
 sampling on the GPU: penalties, temperature, min_p, top-k, top-p — deterministic and batch-invariant; the Philox
 counter of a draw is the new token's position, so a token never depends on what else ran with it). Prompts being
@@ -191,7 +198,25 @@ Request fields the HTTP front sets (app.py), each off unless the request sends i
     there). Nothing else changes: the same steps, checkpoints and tokens.
   Req.salt (vLLM's cache_salt): a slot's history and checkpoints are reused only by a request with the salt they were
     written under (Slot.salt; None = no salt) — a prompt under another salt reads from 0 and reports no cached tokens.
-  Req.ignore_eos (vLLM's): an end token is a token like any other — sent on, counted, the reply ends at max_tokens."""
+  Req.ignore_eos (vLLM's): an end token is a token like any other — sent on, counted, the reply ends at max_tokens.
+  Req.stop_ids (vLLM's stop_token_ids): each ends the reply as an end token does (not sent, counted; finish "stop"; a
+    round's cap stops at a draft that is one) — ignore_eos does not touch them.
+  Req.min_tok (vLLM's min_tokens; an engine with spec_mask — Scheduler.mask_ok): until the reply holds that many tokens
+    every draw is made under a mask without the end tokens (not with ignore_eos) and stop_ids (vLLM's
+    MinTokensLogitsProcessor) — spec_mask before the draw as P808's, a round one mask a verify row for the rows the ban
+    still covers (the rows past it unmasked), beside a grammar their AND; no copy round while it lasts.
+  Req.gm / Req.gm_arm for response_format (json_object / json_schema, app.py — grammar.JsonGuide): the reply's answer
+    under the schema's grammar as P808's matcher (from the first draw; thinking: armed at think_end — vLLM's structured
+    output after the reasoning).
+  Req.bias (vLLM's logit_bias: ids, values; an engine with the optional logit_bias — Scheduler.bias_ok): set on the slot
+    at placement, before its first draw (every draw of the slot then adds the values to those logits), cleared when the
+    request leaves the slot.
+  Req.glp (the reply's log-probabilities, chat logprobs / top_logprobs, /v1/completions logprobs; an engine with the
+    optional tok_lp / tok_lp_out — Scheduler.glp_ok): tok_lp(slot, glp) at placement (every draw of the slot keeps the
+    records of the tokens it draws — the raw logits' log-softmax: vLLM's raw_logprobs), each draw call's records read
+    right after it (tok_lp_out, rank 0) and lined up with the tokens sent (Req.glp_out: a record a sent token, None for
+    one the server placed without a draw — a forced call opening); tok_lp(slot, −1) when it leaves the slot. Nothing
+    else changes: the same calls, rounds and tokens as without it."""
 import collections
 import queue
 import sys
@@ -330,6 +355,14 @@ class Req:
         self.lp, self.lp_gen, self.lp_out = None, False, None
         self.salt = None         # cache_salt (None: none)
         self.ignore_eos = False  # an end token does not end the reply
+        # vLLM's stop_token_ids (each ends the reply as an end token does: not sent, counted), min_tokens (min_tok: the
+        # end tokens and stop_ids masked out of each draw before that many reply tokens — spec_mask; ban: that mask row),
+        # logit_bias (bias: (ids, values), the engine's logit_bias while the request holds its slot) and the reply's
+        # log-probabilities (glp: the top tokens a token, None = not asked; glp_out: one record a sent token — None for
+        # a token the server placed without a draw, else (drawn id, lp, rank, top ids, top lps) of its draw; lp_new: the
+        # last draw call's records, taken by _take) — module docstring
+        self.stop_ids, self.min_tok, self.ban, self.bias = frozenset(), 0, None, None
+        self.glp, self.glp_out, self.lp_new = None, [], None
         self.arr = None  # server.prefill_gather_ms: Scheduler.arrive's key (the HTTP front), cleared by submit
         self.adm = 0  # its placement's order (the newest placed: the largest)
         # server.prefill_shortest: other prompts' rows read while this prompt waited to be read on (since its last
@@ -429,7 +462,8 @@ class Scheduler:
                  prefill_shortest=0,
                  decode_chunk=0, msg_start=(), think_open=None, think_other=(),
                  think_answer=None, ckpt_align=1, ckpt_at_lcp=False, chunk_big=0, copy_shared=0, pack=False, ck_inside=False,
-                 gather_ms=0, ck_last=False, pack_rows=0, gather_idle_ms=0, decode_rounds=1, prediction=0):
+                 gather_ms=0, ck_last=False, pack_rows=0, gather_idle_ms=0, decode_rounds=1, prediction=0, vocab=0,
+                 disk=None):
         self.eng, self.eos, self.ctx, self.chunk = eng, set(eos), ctx, chunk
         # server.prefill_pack: the pieces of several prompts being read in one call (_pack; the engine gives a row the
         # same bits whatever rows share its step — docs/iface.md §1.3)
@@ -485,6 +519,9 @@ class Scheduler:
         # runs (_flush), or here when the loop waits / returns
         self._out, self._ev, self._lk, self._pusher = collections.deque(), threading.Event(), threading.Lock(), None
         self.kv = kv  # kvguard.KvGuard: pool admission and the memory watch (None: neither)
+        # [prefix] (diskcache.DiskCache, None: off): idle slots' newest checkpoints saved on each node's disk, a prompt
+        # that shares a saved point beyond what memory holds restored from it (_place: state "restore" until its job ends)
+        self.disk = disk
         self.think_end, self.loop_guard = think_end, loop_guard
         # MODEL: a protocol whose reply opens its own blocks (chat.think_open; None: the reply starts inside the
         # thinking): a thinking reply counts (budget, loop guard) only inside the blocks think_open opens; a block of
@@ -505,6 +542,15 @@ class Scheduler:
             self.ans_j = j
         self.block = block  # draft tokens per round (0 = plain decoding; the engine's draft_init has run)
         self.peek = getattr(eng, "eng", eng)  # reads that change nothing (the drafts) skip the command link
+        # request fields the HTTP front serves only on an engine that has their call (app.py reads these; a request
+        # that does not send them makes none of the calls): min_tokens and response_format draw under spec_mask
+        # (mask_ok; vocab = the logit width, init facts: a mask row's ⌈vocab / 32⌉ words), logit_bias through the
+        # optional logit_bias (bias_ok), the reply's log-probabilities through the optional tok_lp / tok_lp_out (glp_ok)
+        self.vocab = max(0, int(vocab or 0))
+        self.rw = 4 * (-(-self.vocab // 32))
+        self.mask_ok = bool(self.vocab) and hasattr(self.peek, "spec_mask")
+        self.bias_ok = hasattr(self.peek, "logit_bias")
+        self.glp_ok = hasattr(self.peek, "tok_lp") and hasattr(self.peek, "tok_lp_out")
         # P168 copy drafts (decode.copy, with draft rounds): the matcher (rank 0 only; its drafts go as arguments)
         self.copy = Copier(copy_rows, copy_match, pred=bool(prediction)) if copy and block else None
         # decode.prediction (with copy drafts; app.py reads it): a prediction's tokens at most, 0 = the field ignored
@@ -532,6 +578,7 @@ class Scheduler:
         # of that fill (R; 0: nothing now — read at each fill: a patch switched in process) — _open
         self.more = getattr(self.peek, "fill_more_rows", None)
         self.vstats = getattr(self.peek, "spec_stats", None)
+        self.vlast = None  # the engine's spec_stats after the last drafter round (a dict; None before one)
         self.inbox = queue.Queue()
         self.waiting, self.running = [], []
         # running totals (also read by /metrics from the HTTP thread: plain int updates, no lock needed); drafts /
@@ -644,8 +691,17 @@ class Scheduler:
                 q, kk = self._ck_at(s, _mlcp(s, P), len(P), self.at_lcp)
                 if q > n:
                     n, cont, src, k = q, 0, s, kk
+        if self.disk is not None and reuse and not getattr(P, "media", None) and self.ck_n:
+            got = self.disk.pick(self, P, r.salt, n, min(free, key=lambda s: s.used))  # ([prefix]: a saved point
+            # beyond n, faster to read than prefilling its rows — into the free slot idle longest)
+            if got == "wait":
+                return False
+            if got:
+                return self._place_disk(r, free, *got)
         if not n or src is not None:
             best = min(free, key=lambda s: s.used)
+            if self.disk is not None and best.req is None and self.disk.hold(self, best):
+                return False  # ([prefix]: the slot's conversation goes to disk first — this request waits for it)
         elif not cont:  # P146: a free slot's checkpoint — taken over by another free slot when restoring it would cut
             dst = self._spare(best, cs[best.i], free)  # another conversation's history (_spare)
             if dst is not None:
@@ -678,6 +734,7 @@ class Scheduler:
                 if not ok:
                     return ok
         elif n:
+            self._disk_touch(best.i, keep=n)
             if self.eng.ckpt_restore(best.i, k) == n:
                 best.hist = best.hist[:n]
                 best.media = {kk: v for kk, v in best.media.items() if kk < n}
@@ -705,8 +762,87 @@ class Scheduler:
             self.eng.pen_begin(s.i, r.prompt[:r.n_prompt])
             if r.prompt0 is not None:  # (a preempted request read again: the tokens it generated count as before)
                 self.eng.pen_add(s.i, list(P[len(r.prompt0):]))
+        self._slot_on(r)
         r.state, r.t_place = "prefill", time.time()
         return True
+
+    def _place_disk(self, r, free, q, e):
+        """[prefix]: r restored from saved point e at q into the free slot idle longest (emptied; admitted as a cold
+        read) — state "restore" while the engine's job reads it (other requests go on); _disk_loaded ends it. False / None:
+        as _place (wait / refused)"""
+        best = min(free, key=lambda s: s.used)
+        if self.disk.hold(self, best):
+            return False  # (the slot's own conversation goes to disk first)
+        if self.kv is not None:
+            ok = self.kv.admit(self, r, best, 0)
+            if not ok:
+                return ok
+        self._reset(best)
+        r.cached, r.reuse = 0, "reset"
+        s = r.slot = best
+        s.req, s.salt = r, r.salt
+        s.plen = len(r.prompt if r.prompt0 is None else r.prompt0)
+        self._adm += 1
+        r.adm = self._adm
+        r.pf = 0
+        if MEDIA_PLACE is not None:
+            MEDIA_PLACE(self.eng, s.i, None)
+        if r.penalised:
+            self.eng.pen_begin(s.i, r.prompt[:r.n_prompt])
+            if r.prompt0 is not None:
+                self.eng.pen_add(s.i, list(r.prompt[len(r.prompt0):]))
+        self._slot_on(r)
+        r.t_place = time.time()
+        if self.disk.load(self, r, s, q, e):
+            r.state = "restore"
+        else:  # (no pool room for it after all: read from 0)
+            r.ck_plan = self._ck_plan(r, s)
+            r.state = "prefill"
+        return True
+
+    def _disk_loaded(self, r, ok, q, cancelled=False):
+        """[prefix] r's restore ended (every rank's verdict): ok — its slot holds the prompt's first q tokens, the rest
+        is read; else the engine emptied the slot and the prompt is read from 0. cancelled: r is ending (nothing more)"""
+        s = r.slot
+        if ok:
+            s.hist, s.media = list(r.prompt[:q]), {}
+            r.cached, r.reuse = q, "from disk"
+        else:
+            s.hist, s.media = [], {}
+            r.cached, r.reuse = 0, "reset"
+        if cancelled:
+            return
+        if not ok:  # (the engine's reset of the slot: its draw settings again)
+            if r.penalised:
+                self.eng.pen_begin(s.i, r.prompt[:r.n_prompt])
+                if r.prompt0 is not None:
+                    self.eng.pen_add(s.i, list(r.prompt[len(r.prompt0):]))
+            self._slot_on(r)
+        r.pf = r.cached
+        r.ck_plan = self._ck_plan(r, s)
+        r.state = "prefill"
+
+    def _disk_touch(self, slot=None, k=None, keep=0):
+        """[prefix]: slot is about to keep only its rows below `keep` (reset: 0), or buffer k to be dropped / saved over —
+        a save that reads them stops first"""
+        if self.disk is not None:
+            self.disk.touch(self, slot, k, keep)
+
+    def _slot_on(self, r):
+        """the request's per-slot draw settings, before its slot's first draw: the reply's log-probabilities (engine
+        tok_lp: every draw of the slot keeps its records) and logit_bias (engine logit_bias) — each only for a request
+        that asks"""
+        if r.glp is not None:
+            self.eng.tok_lp(r.slot.i, r.glp)
+        if r.bias is not None:
+            self.eng.logit_bias(r.slot.i, list(r.bias[0]), list(r.bias[1]))
+
+    def _slot_off(self, r, s):
+        """_slot_on undone when r leaves slot s (finished, preempted): an idle slot draws as before"""
+        if r.glp is not None:
+            self.eng.tok_lp(s.i, -1)
+        if r.bias is not None:
+            self.eng.logit_bias(s.i, [], [])
 
     def _readmit(self, r, s):
         """A restore or share that found no chunks for its copies (−1): r was admitted for the positions it would have
@@ -734,6 +870,7 @@ class Scheduler:
 
     def _reset(self, s):
         """slot s starts over (its caches and checkpoints back to the pool)"""
+        self._disk_touch(s.i, keep=0)
         self.eng.reset(s.i)
         for k in list(s.ck):  # (the engine emptied them)
             self._ck_gone(s, k)
@@ -744,6 +881,8 @@ class Scheduler:
         request ended): back to its newest checkpoint below (ckpt_restore; its entries above gone), else it starts over —
         never continued from there"""
         q, k = self._ck_at(s, len(s.hist), len(s.hist) + 1) if self.ck_n else (0, None)
+        if q:
+            self._disk_touch(s.i, keep=q)
         if q and self.eng.ckpt_restore(s.i, k) == q:
             s.hist = s.hist[:q]
             s.media = {kk: v for kk, v in s.media.items() if kk < q}
@@ -776,6 +915,7 @@ class Scheduler:
         self.ck_free.append(k)
 
     def _ck_drop(self, s, k):
+        self._disk_touch(k=k)
         self.eng.ckpt_drop(k)
         self._ck_gone(s, k)
 
@@ -853,6 +993,7 @@ class Scheduler:
             return None
         if k is None or k in self.ck_free:  # (a free one — or the one to save over went with its idle slot's caches)
             return self.ck_free.pop()
+        self._disk_touch(k=k)
         del v[0].ck[k]  # (saved over: the engine replaces it)
         self.ck_of.pop(k, None)
         self.ck_t.pop(k, None)
@@ -1137,6 +1278,7 @@ class Scheduler:
         else:  # (the kernels of a LAST step are the binding's table, docs/iface.md §1.3)
             self._gm_send([r])
             t = self.eng.run(iface.LAST, P[c0:c1], list(range(c0, c1)), [s.i], [0, n], *self._args([r], [len(P)]))[0]
+            self._lp_take([r])
             if r.ck_after:
                 self._ck_take(s, q=r.ck_after)
             if r.lp is not None:
@@ -1250,6 +1392,7 @@ class Scheduler:
         else:
             self._gm_send(rs)
             toks = self.eng.run(iface.LAST, ids, pos, sl, ss, *self._args(rs, [len(r.prompt) for r in rs]))
+            self._lp_take(rs)
         for r, (c0, c1, *_), t in zip(rs, pcs, toks):
             self._first(r, c0, c1, t)
 
@@ -1276,6 +1419,7 @@ class Scheduler:
         self._gm_send(rs)
         toks = self.eng.run(iface.DECODE, [r.last for r in rs], pos, [r.slot.i for r in rs], list(range(B + 1)),
                             *self._args(rs, [p + 1 for p in pos]))
+        self._lp_take(rs)
         x = self.rstats.setdefault(B, [0, 0.0, 0.0, 0])
         x[0] += 1
         x[1] += 1e3 * (time.perf_counter() - t0)
@@ -1455,10 +1599,13 @@ class Scheduler:
         the reply on its last): thinking budget / loop guard, tool_choice forcing, then out."""
         out = [self._think(r, t) for t in toks]
         r.last = out[-1]
-        if self._gm(r):  # P808: the drawn token(s) into the call's grammar (its mask chose them)
-            r.gm_pend = False
+        r.gm_pend = False  # (the draw that made toks used any mask sent for it)
+        recs, r.lp_new = r.lp_new, None  # the reply's log-probabilities: the draw's records, one a drawn token
+        if r.glp is not None:
+            recs = [(t,) + tuple(recs[i]) if recs is not None and i < len(recs) else None for i, t in enumerate(toks)]
+        if self._gm(r):  # P808 / response_format: the drawn token(s) into the grammar (its mask chose them)
             if not r.gm.accept(out):
-                qlog.warn("grammar", f"#{r.id}: token(s) {out} outside the call's grammar — the rest is not constrained")
+                qlog.warn("grammar", f"#{r.id}: token(s) {out} outside the grammar — the rest is not constrained")
                 r.gm = None
             elif r.gm.done:
                 r.gm = None
@@ -1475,7 +1622,7 @@ class Scheduler:
                 r.gm = m
         if self.think_hdr is not None:  # (header mode) the tokens forced next; one call: think_end ends the reply
             self._take_hdr(r)
-            self._emit(r, out)
+            self._emit(r, out, recs)
             if r.fplaced and r.one_call and r.stop_tok is None:
                 r.stop_tok = self.think_end
             return
@@ -1488,7 +1635,7 @@ class Scheduler:
             # block before the call)
             r.thinking = False
             r.state, r.inj, r.force = "inject", list(r.force), None
-        self._emit(r, out)
+        self._emit(r, out, recs)
 
     # ---- P808 tool_grammar ------------------------------------------------------------------------------------------
     @staticmethod
@@ -1496,13 +1643,66 @@ class Scheduler:
         """r decodes under its call grammar now (a matcher, and the forced opening placed)"""
         return r.gm is not None and r.force is None
 
-    def _gm_send(self, rs, rows=None):
-        """the next-token mask of each constrained sequence of rs, for the engine's next draw of its slot (rows: a draft
-        round's, per sequence — its masks along its drafts, Matcher.rows)"""
+    def _ban_left(self, r, extra=0):
+        """min_tokens: how many draws from the next one on still have the end tokens banned — min_tok less the reply's
+        tokens before that draw (those out, the forced opening still to go out first, extra: forced tokens _inject puts
+        before it); 0: none"""
+        if not r.min_tok or not self.mask_ok:
+            return 0
+        return max(0, r.min_tok - (r.n_out + len(r.prefix_out or ()) + extra))
+
+    def _ban_row(self, r):
+        """min_tokens' mask row (vLLM's MinTokensLogitsProcessor): every id but the end tokens (not with ignore_eos)
+        and stop_token_ids; None when that leaves nothing to ban"""
+        if r.ban is None:
+            ids = [t for t in set(r.stop_ids) | (set() if r.ignore_eos else self.eos) if 0 <= t < self.vocab]
+            m = bytearray(b"\xff" * self.rw)
+            for t in ids:
+                m[t >> 3] &= 0xFF ^ (1 << (t & 7))
+            r.ban = bytes(m) if ids else b""
+        return r.ban or None
+
+    def _masked(self, r):
+        """r's next draw is masked: its grammar (P808, response_format) or min_tokens' ban"""
+        return self._gm(r) or (self._ban_left(r) > 0 and self._ban_row(r) is not None)
+
+    def _rows(self, r, drafts=None, extra=0):
+        """the masks of r's next draw → [bytes] a row, or None: its grammar's (one row: Matcher.mask; a round's, along
+        its drafts: Matcher.rows) and min_tokens' ban on the rows it covers (row j = the reply's token n_out + j: a round's
+        rows past the ban are left unmasked) — both: their AND (a row the AND leaves empty keeps the grammar's, which
+        must reach its end)"""
+        g = (r.gm.rows(drafts) if drafts is not None else [r.gm.mask()]) if self._gm(r) else None
+        k = self._ban_left(r, extra)
+        ban = self._ban_row(r) if k else None
+        if ban is None:
+            return g
+        if g is None:
+            return [ban] * min(k, 1 + len(drafts or ()))
+        bi, out = int.from_bytes(ban, "little"), []
+        for j, x in enumerate(g):
+            y = int.from_bytes(x, "little") & bi if j < k else 0
+            out.append(y.to_bytes(len(x), "little") if y else x)
+        return out
+
+    def _gm_send(self, rs, rows=None, extra=0):
+        """the next-draw masks of each masked sequence of rs (_rows: its grammar's, min_tokens' ban), for the engine's
+        next draw of its slot (rows: a draft round's, per sequence — its masks along its drafts)"""
         for k, r in enumerate(rs):
-            if self._gm(r):
-                self.eng.spec_mask(r.slot.i, b"".join(rows[k]) if rows is not None else r.gm.mask())
+            m = rows[k] if rows is not None else self._rows(r, extra=extra) if self._masked(r) else None
+            if m:
+                self.eng.spec_mask(r.slot.i, b"".join(m))
                 r.gm_pend = True
+
+    def _lp_take(self, rs):
+        """the reply's log-probabilities: each asking sequence of rs gets the records of the draw call just made (engine
+        tok_lp_out, rank 0's read: (lp, rank, ids, lps) for the tokens it drew for that slot) → r.lp_new, which the
+        sequence's _take lines up with its tokens"""
+        for r in rs:
+            if r.glp is not None:
+                lp, rank, ids, lps = self.peek.tok_lp_out(r.slot.i)
+                N = r.glp
+                r.lp_new = [(lp[i], rank[i], list(ids[i * N:(i + 1) * N]), list(lps[i * N:(i + 1) * N]))
+                            for i in range(len(lp))]
 
     # ---- draft rounds -------------------------------------------------------------------------------------------
     def _begin(self, r, lrow=0, draft=True):
@@ -1512,8 +1712,10 @@ class Scheduler:
         if self.copy:
             self.copy.stop(r)
             r.cp_nodraft = False
-        return self.eng.spec_begin(r.slot.i, r.temp, r.seed, lrow, r.top_k, r.top_p, r.min_p, r.pen[0], r.pen[1],
-                                   r.pen[2], draft)
+        t = self.eng.spec_begin(r.slot.i, r.temp, r.seed, lrow, r.top_k, r.top_p, r.min_p, r.pen[0], r.pen[1],
+                                r.pen[2], draft)
+        self._lp_take([r])
+        return t
 
     def _forced(self, r, t):
         """The server put another token in place of t (a forced </think>): the engine's last token becomes that one
@@ -1528,7 +1730,8 @@ class Scheduler:
     def _cap(self, r, drafts, gm_rows=0):
         """Tokens r's next round may emit: up to max_tokens and the context's end (its rows stay below ctx), to the
         thinking budget's and the loop guard's first possible forced token, and to the first draft that would end the
-        reply (an end token, the one-call stop token) or, with tool_choice forcing pending, close the thinking (draft i
+        reply (an end token, a stop_token_ids one, the one-call stop token) or, with tool_choice forcing pending, close
+        the thinking (draft i
         is emitted as token i + 1). drafts: the round's (the drafter's or a copy's). P808: while the sequence is
         constrained, to its gm_rows masked rows (Matcher.rows: up to the first draft the grammar refuses) and to a
         draft that ends the grammar (the call's end); tool_choice auto: to a draft that opens a call (its rest is
@@ -1558,7 +1761,7 @@ class Scheduler:
         trig = r.gm_arm.trig if r.gm_arm is not None and r.gm is None else None  # P808 auto: a call's opening
         gend = r.gm.end if gm else None  # P808: the call's end (auto: free text after it)
         for i, d in enumerate(drafts[:cap - 1]):
-            if d in self.eos or d == r.stop_tok or d == end or d == reopen or d == trig or d == gend:
+            if d in self.eos or d in r.stop_ids or d == r.stop_tok or d == end or d == reopen or d == trig or d == gend:
                 return i + 1
         return cap
 
@@ -1586,7 +1789,7 @@ class Scheduler:
             y[4] += 1
         self._prevk = None
         if self.copy:
-            if B == 1 and not self._gm(rs[0]) and self._copy_round(rs[0], t0):  # (P808: no copies while constrained)
+            if B == 1 and not self._masked(rs[0]) and self._copy_round(rs[0], t0):  # (no copies while masked: P808 …)
                 return
             nd = [r for r in rs if r.cp_nodraft]  # a copy that went on made no drafts: from its verify row now
             for r in nd:
@@ -1600,7 +1803,7 @@ class Scheduler:
             cpx = None
         peek = self.peek
         ds = [list(peek.spec_drafts(r.slot.i)) for r in rs]
-        gmr = [r.gm.rows(d) if self._gm(r) else None for r, d in zip(rs, ds)]  # P808: masks along the drafts
+        gmr = [self._rows(r, d) if self._masked(r) else None for r, d in zip(rs, ds)]  # masks along the drafts
         caps = [self._cap(r, d, len(g) if g else 0) for r, d, g in zip(rs, ds, gmr)]
         if cpx:  # (a copying sequence: its own cap, from its copied tokens)
             caps = [x[3] if x else c for x, c in zip(cpx, caps)]
@@ -1611,6 +1814,7 @@ class Scheduler:
             outs = self.eng.spec_round_copy([r.slot.i for r in rs], True, caps, [x[1] if x else [] for x in cpx])
         else:
             outs = self.eng.spec_round([r.slot.i for r in rs], True, caps)
+        self._lp_take(rs)
         nv = list(peek.spec_verified())  # the drafts each sequence verified (the engine's rule: caps, prob drafts, …)
         x = self.rstats.setdefault(B, [0, 0.0, 0.0, 0])
         x[0] += 1
@@ -1624,6 +1828,7 @@ class Scheduler:
         self._prevk = (kk, t0)
         if e0 is not None:  # the engine's GPU-timed round parts by verify rows
             e1 = self.vstats(False)
+            self.vlast = e1  # (MODEL: model.metrics reads the last snapshot — the HTTP thread never calls the engine)
             de = {k: e1.get(k, 0) - e0.get(k, 0) for k in ("verified", "accepted", "rows", "ms_verify", "ms_draft",
                                                            "ms_accept", "ms_commit")}
             dv = int(de["verified"])
@@ -1673,7 +1878,7 @@ class Scheduler:
         out = []
         for r in rs:
             t1 = time.perf_counter()
-            m = cp.propose(r) if wsh >= MIN_COPY and not self._gm(r) else None  # (P808: no copies while constrained)
+            m = cp.propose(r) if wsh >= MIN_COPY and not self._masked(r) else None  # (no copies while masked)
             k = 0
             if m:
                 src, prop = m
@@ -1719,6 +1924,7 @@ class Scheduler:
         follow = prop[k] if k + 1 < cap else -1
         self._flush()
         toks = self.eng.spec_copy(r.slot.i, prop[:k], cap, follow, True)
+        self._lp_take([r])
         go = follow >= 0 and len(toks) == k + 1 and toks[-1] == follow
         r.cp_nodraft = go
         x = self.rstats.setdefault(1, [0, 0.0, 0.0, 0])
@@ -1747,7 +1953,7 @@ class Scheduler:
                 self.eng.pen_add(s.i, ids)
             self.eng.step(iface.INJECT, ids, list(range(p, p + len(ids))), [s.i], [0, len(ids)], False, [])
             s.hist += ids
-            self._gm_send([r])
+            self._gm_send([r], extra=len(T))
             t = self._begin(r)
             r.state, r.inj = "decode", None
             self._emit(r, list(T))
@@ -1763,18 +1969,24 @@ class Scheduler:
         r.last, r.state, r.inj = T[-1], "decode", None
         self._emit(r, list(T))
 
-    def _emit(self, r, toks):
+    def _emit(self, r, toks, recs=None):
+        """tokens out (recs: their draw's log-probability records, a request that asks — None: tokens the server placed)"""
         if r.state == "done":
             return
         if r.prefix_out:  # tool_choice forcing, thinking off: the forced tokens ended the prompt; they go out first
+            if recs is not None:
+                recs = [None] * len(r.prefix_out) + list(recs)
             toks, r.prefix_out = list(r.prefix_out) + list(toks), None
         out, fin = [], None
-        for t in toks:
-            if t in self.eos and not r.ignore_eos:  # not sent, but a generated token (usage counts it, as vLLM)
+        for i, t in enumerate(toks):
+            if (t in self.eos and not r.ignore_eos) or t in r.stop_ids:
+                # not sent, but a generated token (usage counts it, as vLLM); stop_token_ids: vLLM's stop as well
                 r.n_out += 1
                 fin = "stop"
                 break
             out.append(t)
+            if r.glp is not None:  # (before the push: the HTTP side reads the records of the tokens it got)
+                r.glp_out.append(recs[i] if recs is not None and i < len(recs) else None)
             r.n_out += 1
             if t == r.stop_tok:  # one call, nothing after it
                 fin = "stop"
@@ -1833,10 +2045,15 @@ class Scheduler:
             self._flush(True)
 
     def _finish(self, r, why):
+        if r.state == "restore" and self.disk is not None:  # ([prefix]: cut while its restore ran — the job stops)
+            self.disk.cancel(self, f"#{r.id} ended")
+        elif self.disk is not None and r.t_first and r.t_place and not r.cached:
+            self.disk.saw_prefill(len(r.prompt), r.t_first - r.t_place)
         if r.gm_pend:  # P808: a mask no draw used (the step before it ended the request): cleared
             r.gm_pend = False
             self.eng.spec_mask(r.slot.i, b"")
         r.gm = None
+        self._slot_off(r, r.slot)
         r.state = "done"
         if r.prompt0 is not None:  # (ended while read again after a preemption: its own prompt in the books)
             r.prompt, r.cached, r.prompt0 = r.prompt0, r.cached0, None
@@ -1890,10 +2107,12 @@ class Scheduler:
             try:
                 # idle (nothing runs — requests waiting for memory too): wait for a request, the memory watch's
                 # next read or a drain; else take what came without waiting
-                block = not (self.running or self.draining or self._media_busy)
+                block = not (any(x.state != "restore" for x in self.running) or self.draining or self._media_busy)
                 # (a request waiting to be placed: retried within PLACE_RETRY_S — the memory watch alone would sleep
                 # kv.poll_s before the next try)
                 tmo = PLACE_RETRY_S if self.waiting else self.kv.poll_s if self.kv is not None else None
+                if self.disk is not None and self.disk.busy():  # ([prefix] a job: polled while nothing else runs)
+                    tmo = min(tmo or 1e9, self.disk.wait_s())
                 if not block and self._held:  # server.prefill_gather_ms: the last pass held its read, nothing ran
                     block, tmo = True, GATHER_POLL_S
                 if block:
@@ -1907,6 +2126,8 @@ class Scheduler:
                 pass
             if self.kv is not None:
                 self.kv.poll(self)
+            if self.disk is not None:  # [prefix]: the running job's verdict, else the next save
+                self.disk.tick(self)
             if self.draining and time.time() >= self.deadline:
                 for r in list(self.waiting) + list(self.running):
                     r.cancelled = True  # cut below, like a client that went away (finish: abort)
@@ -2017,6 +2238,7 @@ class Scheduler:
         if r.gm_pend:  # P808: a mask no draw used
             r.gm_pend = False
             self.eng.spec_mask(s.i, b"")
+        self._slot_off(r, s)  # (placed again: _slot_on on its new slot)
         if r.prompt0 is None:
             r.prompt0, r.cached0 = r.prompt, r.cached
         P0 = r.prompt0
@@ -2024,6 +2246,8 @@ class Scheduler:
         self.running.remove(r)
         s.req = None
         q, k = self._ck_at(s, len(s.hist), len(s.hist) + 1) if self.ck_n else (0, None)
+        if q:
+            self._disk_touch(s.i, keep=q)
         if q and self.eng.ckpt_restore(s.i, k) == q:  # (−1: no chunks for its copies — the slot kept whole)
             s.hist = s.hist[:q]
             s.media = {kk: v for kk, v in s.media.items() if kk < q}

@@ -5,11 +5,20 @@ exit 0 = every check passed.
   ids      /v1/completions token ids: an empty prompt ([] or text that encodes to none), an id < 0, ≥ vocab or past
            int32 — also with prompt_logprobs / echo + logprobs — are a 400 before anything is queued; /detokenize the
            same; the server keeps serving
-  fields   stop_token_ids, min_tokens, suffix, echo without logprobs: 400 (neutral values pass); a list of prompts: one
-           is served as that prompt, several are a 400
+  fields   suffix, echo without logprobs, min_tokens > max_tokens, out-of-vocabulary stop_token_ids / logit_bias ids:
+           400 (neutral values pass); a list of prompts: one is served as that prompt, several are a 400;
+           stop_token_ids ends the reply at that token (not in the text, finish "stop")
   stop     /v1/completions `stop`: the text ends before the stop string (not returned), finish "stop" — streamed and not
   patches  settings.patches_env: serve.local.toml's [patches] < XX_PATCHES in the environment < --set
-  url      mediaurl.get: data: URLs, server.fetch_urls off, a loopback / private host refused before any connection"""
+  url      mediaurl.get: data: URLs, server.fetch_urls off, a loopback / private host refused before any connection
+  keys     server.api_key with several keys: a missing / wrong key → 401 (nothing reaches the app), each right key
+           → its own caller in the scope (app.CALLER, never the key itself), no key set → no caller; /health needs
+           none
+  store    /v1/responses' Store: the buffer taken at start and never grown; a record back as kept, only for its caller;
+           older than the seconds → gone; written round the buffer oldest-first (2,000 records of random sizes: every
+           record still listed decodes to itself); larger than the buffer → not kept; the index's bound
+  respmap  responses.to_chat on Codex / Agents SDK shapes: text.format → response_format, ultra / persistent → max,
+           hosted tools dropped, a namespace flat (<ns>__<name>), a custom tool a one-string function"""
 import asyncio
 import json
 import os
@@ -78,8 +87,13 @@ def scene_ids_fields_stop():
                 ("prompt_logprobs", {"prompt": P + [V + 5], "max_tokens": 1, "prompt_logprobs": 1}, "out of vocabulary"),
                 ("echo + logprobs", {"prompt": [V] + P, "max_tokens": 1, "echo": True, "logprobs": 1},
                  "out of vocabulary"),
-                ("stop_token_ids", {"prompt": P, "max_tokens": 2, "stop_token_ids": [5]}, "stop_token_ids"),
-                ("min_tokens", {"prompt": P, "max_tokens": 2, "min_tokens": 3}, "min_tokens"),
+                ("stop_token_ids id = vocab", {"prompt": P, "max_tokens": 2, "stop_token_ids": [V]}, "out of vocabulary"),
+                ("stop_token_ids not ids", {"prompt": P, "max_tokens": 2, "stop_token_ids": ["5"]}, "integer token ids"),
+                ("min_tokens > max_tokens", {"prompt": P, "max_tokens": 2, "min_tokens": 3},
+                 "min_tokens must be less than or equal to max_tokens=2"),
+                ("min_tokens < 0", {"prompt": P, "max_tokens": 2, "min_tokens": -1}, "greater than or equal to 0"),
+                ("logit_bias id = vocab", {"prompt": P, "max_tokens": 2, "logit_bias": {str(V): 3}}, "out-of-vocab"),
+                ("logit_bias key", {"prompt": P, "max_tokens": 2, "logit_bias": {"x": 3}}, "keys must be token ids"),
                 ("suffix", {"prompt": P, "max_tokens": 2, "suffix": "x"}, "suffix"),
                 ("echo alone", {"prompt": P, "max_tokens": 2, "echo": True}, "echo without logprobs"),
                 ("two prompts", {"prompt": ["1 2", "3 4"], "max_tokens": 2}, "a list of 2 prompts"),
@@ -95,7 +109,7 @@ def scene_ids_fields_stop():
         a = _post(app, {"prompt": P, "max_tokens": 6, "temperature": 0})
         ok = isinstance(a, dict) and a["usage"]["completion_tokens"] == 6
         check(ok, f"a plain request after the refusals: {a if not ok else a['choices'][0]['finish_reason']}")
-        for name, b in (("neutral fields", {"prompt": P, "stop_token_ids": [], "min_tokens": 0}),
+        for name, b in (("neutral fields", {"prompt": P, "stop_token_ids": [], "min_tokens": 0, "logit_bias": {}}),
                         ("[ids]", {"prompt": [P]}),
                         ("[text]", {"prompt": [" ".join(map(str, P))]}),
                         ("text", {"prompt": " ".join(map(str, P))})):
@@ -117,6 +131,11 @@ def scene_ids_fields_stop():
         z = _post(app, {"prompt": P, "max_tokens": 6, "temperature": 0, "stop": "no such text"})
         check(isinstance(z, dict) and z["choices"][0]["text"] == a["choices"][0]["text"] and
               z["choices"][0]["finish_reason"] == "length", f"a stop that never comes: {z['choices'][0]!r:.120}")
+        # stop_token_ids: the reply's 3rd token ends it (not in the text), finish stop; usage counts it (vLLM's)
+        x = _post(app, {"prompt": P, "max_tokens": 6, "temperature": 0, "stop_token_ids": [int(toks[2]), 7]})
+        check(isinstance(x, dict) and x["choices"][0]["text"] == want and x["choices"][0]["finish_reason"] == "stop"
+              and x["usage"]["completion_tokens"] == 3,
+              f"stop_token_ids: {x['choices'][0] if isinstance(x, dict) else _msg(x)!r:.120} (want {want!r}, stop)")
         R.stop()
 
 
@@ -159,8 +178,121 @@ def scene_url():
         mediaurl.URLS = saved
 
 
+def scene_keys():
+    with T._app(T._TextParser) as A:
+        seen = []
+
+        async def inner(scope, receive, send):
+            seen.append(dict(scope))
+
+        async def go(front, path, auth=None):
+            sent = []
+
+            async def receive():
+                return {"type": "http.request", "body": b"", "more_body": False}
+
+            async def send(m):
+                sent.append(m)
+            hdr = [(b"authorization", auth.encode())] if auth is not None else []
+            await front({"type": "http", "path": path, "headers": hdr}, receive, send)
+            return next((m["status"] for m in sent if m["type"] == "http.response.start"), None)
+
+        f = A.Front("k1, k2")
+        f.app, f.state = inner, "ready"
+        for name, path, auth, want in (("no key", "/v1/responses", None, 401),
+                                       ("wrong key", "/v1/models", "Bearer k3", 401),
+                                       ("a key's prefix", "/v1/models", "Bearer k", 401),
+                                       ("k1", "/v1/responses", "Bearer k1", None),
+                                       ("k2", "/v1/responses", "Bearer k2", None),
+                                       ("health", "/health", None, None)):
+            n = len(seen)
+            got = asyncio.run(go(f, path, auth))
+            check(got == want and (len(seen) == n + 1) == (want is None), f"keys {name}: {got} (want {want})")
+        c1, c2, ch = (seen[i].get(A.CALLER) for i in (0, 1, 2))
+        check(c1 and c2 and c1 != c2 and "k1" not in c1 and ch is None,
+              f"keys: each key its own caller, not the key itself ({c1}, {c2}); /health none ({ch})")
+        f = A.Front("")
+        f.app, f.state = inner, "ready"
+        check(asyncio.run(go(f, "/v1/responses", "Bearer anything")) is None and A.CALLER not in seen[-1],
+              "no api_key: every caller one space (no caller in the scope)")
+
+
+def scene_store():
+    import random
+    import time as tm
+
+    import responses as R
+    s = R.Store(1, 3600)
+    check(len(s.buf) == 1 << 20 and s.most == 64, f"store: buffer {len(s.buf)}, index bound {s.most}")
+    resp = {"id": "resp_a", "output": [{"type": "message", "content": [{"type": "output_text", "text": "x"}]}]}
+    check(s.put("resp_a", "c1", [{"role": "user", "content": "q"}], resp), "store: kept")
+    check(s.get("resp_a", "c1") == {"input": [{"role": "user", "content": "q"}], "response": resp},
+          "store: back as kept")
+    check(s.get("resp_a", "c2") is None and s.get("resp_a", "") is None and s.get("resp_b", "c1") is None,
+          "store: another caller, no caller, an unknown id → None")
+    check(s.history("resp_a", "c1") == [{"role": "user", "content": "q"}] + resp["output"], "store: history")
+    t, now = R.time, [tm.monotonic()]
+    R.time = type("Clock", (), {"monotonic": staticmethod(lambda: now[0])})
+    try:
+        s2 = R.Store(1, 10)
+        s2.put("old", "c", [], {"output": []})
+        now[0] += 5
+        s2.put("new", "c", [], {"output": []})
+        now[0] += 6
+        check(s2.get("old", "c") is None and s2.get("new", "c") is not None, "store: older than the seconds → gone")
+    finally:
+        R.time = t
+    s3 = R.Store(64 / 1024, 3600)  # 64 KiB: records written round it
+    s3.most = 1 << 20  # (the bytes bound alone: records go when written over)
+    rg, keep = random.Random(5), {}
+    for i in range(2000):
+        txt = "".join(chr(rg.randrange(32, 127)) for _ in range(rg.randrange(10, 3000)))
+        keep[f"r{i}"] = txt
+        s3.put(f"r{i}", "c", [], {"output": [txt]})
+    ids = list(s3.idx)
+    ok = all(s3.get(k, "c")["response"]["output"] == [keep[k]] for k in ids)
+    newest = [f"r{i}" for i in range(1990, 2000)]
+    check(ok and ids == sorted(ids, key=lambda k: int(k[1:])) and all(k in s3.idx for k in newest) and
+          len(s3.buf) == 64 * 1024 and sum(s3.idx[k][2] for k in ids) <= len(s3.buf),
+          f"store: round the buffer — {len(ids)} kept (the newest {ids[-1]}), each decodes to itself: {ok}")
+    big = "".join(chr(rg.randrange(32, 127)) for _ in range(200000))
+    check(not s3.put("big", "c", [], {"output": [big]}) and s3.get("big", "c") is None and
+          s3.get(ids[-1], "c") is not None, "store: a record larger than the buffer → not kept, the others stay")
+    s0 = R.Store(0, 3600)
+    check(not s0.put("x", "c", [], {"output": []}) and s0.get("x", "c") is None, "store: 0 MiB keeps none")
+
+
+def scene_respmap():
+    """responses.to_chat on the shapes Codex / the Agents SDK send: text.format → the chat endpoint's response_format,
+    Codex's ultra / persistent → max, the tools the model is shown (hosted ones dropped, a namespace flat, a custom tool
+    a one-string function)"""
+    import responses as R
+    sch = {"type": "object", "properties": {"a": {"type": "string"}}}
+    for fmt, want in (({"type": "json_schema", "name": "final_output", "schema": sch, "strict": True},
+                       {"type": "json_schema", "json_schema": {"name": "final_output", "schema": sch, "strict": True}}),
+                      ({"type": "json_object"}, {"type": "json_object"}), ({"type": "text"}, None)):
+        cb, _ = R.to_chat({"input": "x", "text": {"format": fmt, "verbosity": "low"}})
+        check(cb.get("response_format") == want, f"respmap text.format {fmt['type']}: {cb.get('response_format')}")
+    for e, want in (("ultra", "max"), ("persistent", "max"), ("xhigh", "xhigh"), ("none", "none")):
+        cb, _ = R.to_chat({"input": "x", "reasoning": {"effort": e}})
+        check(cb.get("reasoning_effort") == want, f"respmap effort {e} → {cb.get('reasoning_effort')}")
+    fn = {"type": "function", "name": "f", "parameters": {"type": "object"}}
+    cb, _ = R.to_chat({"input": "x", "tools": [fn, {"type": "web_search"}, {"type": "mcp", "server_label": "s"},
+                                               {"type": "namespace", "name": "ns", "tools": [dict(fn, name="g")]},
+                                               {"type": "custom", "name": "c", "description": "d"},
+                                               {"type": "file_search"}, {"type": "image_generation"}]})
+    got = [(t["function"]["name"], t["function"].get("parameters")) for t in cb["tools"]]
+    check(got == [("f", {"type": "object"}), ("ns__g", {"type": "object"}), ("c", R.CUSTOM_PARAMS)],
+          f"respmap tools: {got}")
+    cb, _ = R.to_chat({"input": "x", "tools": [{"type": "web_search"}], "tool_choice": "auto"})
+    check("tools" not in cb and cb["tool_choice"] == "auto", f"respmap only hosted tools: {cb}")
+    check(R.out_names({"tools": [{"type": "namespace", "name": "ns", "tools": [dict(fn, name="g")]},
+                                 {"type": "custom", "name": "c"}]}) == ({"ns__g": ("ns", "g")}, {"c"}),
+          "respmap out_names")
+
+
 if __name__ == "__main__":
-    for f in (scene_ids_fields_stop, scene_patches, scene_url):
+    for f in (scene_ids_fields_stop, scene_patches, scene_url, scene_keys, scene_store, scene_respmap):
         f()
     print(f"{'FAIL' if FAILS else 'ok'} · {len(FAILS)} failed")
     sys.exit(1 if FAILS else 0)

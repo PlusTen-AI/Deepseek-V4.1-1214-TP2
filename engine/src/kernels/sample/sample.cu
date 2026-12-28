@@ -1318,6 +1318,7 @@ void launch(K kern, int nt, int C, int rows, cudaStream_t s, A... args) {
 
 #include "kernels/sample/p019_sparse.cuh"
 #include "kernels/sample/p811_gumbel.cuh"
+#include "kernels/sample/p812_dist.cuh"
 
 }  // namespace
 
@@ -1536,6 +1537,94 @@ void gumbel_pick(const GumbelRec* rec, int W, long ld, int R, int* token, cudaSt
   // rec: rank k's rec of row r at rec + k·ld + r → fold over k (a strided view: ws index r·1 + k·ld)
   p811::k_gpick<<<cdiv(R, 128), 128, 0, s>>>(rec, W, ld, R, token);
   CUDA_CHECK(cudaGetLastError());
+}
+
+// ---- P812 dist_sample (p812_dist.cuh) ---------------------------------------------------------------------------------
+size_t dist_ws_bytes(int rows, int seqs, int world) { return p812::lay(rows, seqs, world).end; }
+
+int dist_phases(const DistAccept& d) { return d.trunc ? 2 : d.sampled ? 4 : 1; }
+
+DistX spec_accept_dist(int phase, const DistAccept& d, cudaStream_t s) {
+  using namespace p812;
+  const int R = d.M + d.ND;
+  if (d.world < 1 || d.Vp <= 0 || d.Vp % 4 || d.ldp % 4 || d.off % d.Vp || d.Vp * d.world != d.V || d.V >= (1 << 20) ||
+      d.B < 1 || d.B > d.seqs || R > d.rows || reinterpret_cast<uintptr_t>(d.p) % 16 ||
+      (d.trunc && (d.ldp != d.Vp || (d.world != 2 && d.world != 4) || d.Vp < kSparseK || !d.top_k || !d.top_p)))
+    qlog::fail("sample", "spec_accept_dist: Vp %d × %d = V %d (multiples of 4, < 2^20), off %d, ldp %ld, %d sequences "
+               "(≤ %d), %d rows (≤ %d), rows 16-B aligned; form T: world 2 / 4, ldp = Vp ≥ %d, top_k / top_p",
+               d.Vp, d.world, d.V, d.off, d.ldp, d.B, d.seqs, R, d.rows, kSparseK);
+  const Lay l = lay(d.rows, d.seqs, d.world);
+  uint8_t* w = static_cast<uint8_t*>(d.ws);
+  const size_t x0 = d.trunc ? x0_bytes(R, d.M) : size_t(R) * sizeof(R0);
+  A a{};
+  a.p = d.p, a.ldp = d.ldp, a.q = d.q, a.off = d.off, a.Vp = d.Vp, a.V = d.V, a.W = d.world, a.rank = d.off / d.Vp;
+  a.B = d.B, a.M = d.M, a.ND = d.ND, a.bv = patch::on(patch::block_verify), a.fx = g_exact;
+  a.r0s = int(x0 / sizeof(R0)), a.lo = d.trunc ? d.M : 0;
+  a.ps = d.p_start, a.qs = d.q_start, a.dr = d.drafts, a.temp = d.temp, a.minp = d.min_p, a.qminp = d.q_min_p;
+  a.tk = d.top_k, a.tp = d.top_p;
+  a.seed = reinterpret_cast<const u64*>(d.seed), a.ctr = reinterpret_cast<const u64*>(d.ctr);
+  a.s0 = reinterpret_cast<R0*>(w + l.s0), a.r0 = reinterpret_cast<R0*>(w + l.r0);
+  a.s1 = reinterpret_cast<R1*>(w + l.s1), a.r1 = reinterpret_cast<R1*>(w + l.r1);
+  a.s2 = reinterpret_cast<R2*>(w + l.s2), a.r2 = reinterpret_cast<R2*>(w + l.r2);
+  a.s3 = reinterpret_cast<R3*>(w + l.s3), a.r3 = reinterpret_cast<R3*>(w + l.r3);
+  a.st = reinterpret_cast<Seq*>(w + l.st), a.n_acc = d.n_acc, a.next = d.next;
+  const int nrow = R - a.lo;  // k_dmax / k_dsum rows (form T: the draft rows)
+  DistX x{nullptr, nullptr, 0};
+  if (d.trunc) {
+    switch (phase) {
+      case 0:  // the drafts' maxima, then the target rows' records behind the R0 block
+        if (nrow) k_dmax<<<nrow, kT, 0, s>>>(a);
+        CUDA_CHECK(cudaGetLastError());
+        sample_cands(d.p, d.M, d.Vp, d.off, reinterpret_cast<SparseCand*>(w + l.s0 + size_t(R) * sizeof(R0)), s, true);
+        return {a.s0, a.r0, x0};
+      case 1:
+        if (nrow) k_dsum<<<nrow, kT, 0, s>>>(a);
+        CUDA_CHECK(cudaGetLastError());
+        return {a.s1, a.r1, size_t(R) * sizeof(R1)};
+      default: {
+        const SparseCand* rec = reinterpret_cast<const SparseCand*>(w + l.r0 + size_t(R) * sizeof(R0));
+        const size_t rs = x0 / sizeof(SparseCand);
+        static bool attr[4] = {false, false, false, false};  // (each instantiation's shared-memory opt-in, once)
+        auto go = [&](auto k, int i) {
+          if (!attr[i]) {
+            CUDA_CHECK(cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, int(sizeof(TSm))));
+            attr[i] = true;
+          }
+          k<<<d.B, p019::kAT, sizeof(TSm), s>>>(a, rec, rs);
+        };
+        if (d.world == 2) a.bv ? go(k_dtrunc<true, 2>, 0) : go(k_dtrunc<false, 2>, 1);
+        else a.bv ? go(k_dtrunc<true, 4>, 2) : go(k_dtrunc<false, 4>, 3);
+        CUDA_CHECK(cudaGetLastError());
+        return x;
+      }
+    }
+  }
+  switch (phase >= dist_phases(d) ? kDone : phase) {
+    case 0:
+      k_dmax<<<R, kT, 0, s>>>(a);
+      x = {a.s0, a.r0, x0};
+      break;
+    case 1:
+      k_dsum<<<R, kT, 0, s>>>(a);
+      x = {a.s1, a.r1, size_t(R) * sizeof(R1)};
+      break;
+    case 2:
+      k_dplan<<<d.B, 32, 0, s>>>(a);
+      CUDA_CHECK(cudaGetLastError());
+      k_dres<<<dim3(d.B, kReq), kT, 0, s>>>(a);
+      x = {a.s2, a.r2, size_t(d.B) * kReq * sizeof(R2)};
+      break;
+    case 3:
+      k_dpick0<<<d.B, 32, 0, s>>>(a);
+      CUDA_CHECK(cudaGetLastError());
+      k_dpick<<<d.B, kT, 0, s>>>(a);
+      x = {a.s3, a.r3, size_t(d.B) * sizeof(R3)};
+      break;
+    default:
+      k_dout<<<cdiv(d.B, 128), 128, 0, s>>>(a);
+  }
+  CUDA_CHECK(cudaGetLastError());
+  return x;
 }
 
 }  // namespace PLUS_NS

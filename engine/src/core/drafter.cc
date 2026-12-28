@@ -804,7 +804,7 @@ void Drafter::draft(const std::vector<SpecSeq*>& seqs, Spec* sp, long max_pos, c
   const Config& c = C_;
   std::vector<SpecSeq*> go;
   for (SpecSeq* q : seqs) {
-    q->drafts.clear(), q->conf.clear(), q->qp.clear();
+    q->drafts.clear(), q->conf.clear(), q->qp.clear(), q->side.clear(), q->side_use.clear(), q->spine_walk = 0;
     if (sp) sp->qd[q->slot] = Spec::QDraw{};
     if (q->pos + c.block > max_pos) continue;  // the block would pass the cache rows: none
     go.push_back(q);
@@ -943,6 +943,35 @@ void Drafter::draft(const std::vector<SpecSeq*>& seqs, Spec* sp, long max_pos, c
       sp->qd[q.slot] = c.draw_trunc ? Spec::QDraw{true, q.temp, q.top_p, q.min_p, q.top_k} : Spec::QDraw{true, q.temp, 1.f, 0.f, 0};
     else if (sp)
       sp->qd[q.slot] = Spec::QDraw{};
+  }
+  if (sw.tree > 0 && c.markov == Markov::kSelector) tree_side_all(go, agree, sw.tree, s);
+}
+
+// P813: each sequence's lattice (draft t's candidates: block row b · block + 1 + t of ids_; its scores S_[b · N + t])
+// to the host (under agree rank 0's, gathered), then its side candidates (core/tree.h tree_side) against its drafts
+void Drafter::tree_side_all(const std::vector<SpecSeq*>& go, bool agree, int ntree, cudaStream_t s) {
+  const Config& c = C_;
+  const int B = int(go.size()), T = top_, N = nd_;
+  const size_t wi = size_t(N) * T * 4, ws = size_t(N) * T * T * 4, w = wi + ws;
+  std::vector<uint8_t> h(size_t(B) * w);
+  if (agree) {
+    if (!tlat_) CUDA_CHECK(cudaMalloc(&tlat_, size_t(slots_) * W_ * w));
+    const AgPiece pc[2] = {{ids_ + T, tlat_, (long long)c.block * T * 4, (long long)(W_ * w), 0, (long long)w, int(wi)},
+                           {S_, tlat_, (long long)ws, (long long)(W_ * w), (long long)wi, (long long)w, int(ws)}};
+    comm_->gather_rows(pc, 2, B, s, false);
+    CUDA_CHECK(cudaMemcpy2DAsync(h.data(), w, tlat_, W_ * w, w, B, cudaMemcpyDeviceToHost, s));
+  } else {
+    CUDA_CHECK(cudaMemcpy2DAsync(h.data(), w, ids_ + T, size_t(c.block) * T * 4, wi, B, cudaMemcpyDeviceToHost, s));
+    CUDA_CHECK(cudaMemcpy2DAsync(h.data() + wi, w, S_, ws, ws, B, cudaMemcpyDeviceToHost, s));
+  }
+  CUDA_CHECK(cudaStreamSynchronize(s));
+  for (int b = 0; b < B; b++) {
+    SpecSeq& q = *go[b];
+    const uint8_t* p = h.data() + size_t(b) * w;
+    TreeLattice L;
+    L.ids = reinterpret_cast<const int*>(p), L.S = reinterpret_cast<const float*>(p + wi);
+    L.N = N, L.T = T, L.vocab = c.vocab_real > 0 ? c.vocab_real : c.vocab;
+    q.side = tree_side(L, q.drafts, q.temp, ntree, N);
   }
 }
 

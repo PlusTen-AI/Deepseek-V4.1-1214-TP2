@@ -42,6 +42,7 @@
 #include "kernels/engram/engram_host.h"
 #include "kernels/gemm/gemm.h"
 #include "kernels/lp/lp.h"
+#include "kernels/lp/tok_lp.h"
 #include "kernels/sample/sample.h"
 #include "model/layer.h"
 
@@ -166,6 +167,11 @@ class Engine {
   size_t kv_copies(long q) const { return cache_->share_copies(q); }
   // the optional iface call prompt_lp (model/lp.cc on kernels/lp): the last step's rows row0 … under the head
   LpOut prompt_lp(int row0, const std::vector<int>& targets, int top);
+  // *opt* logit_bias / tok_lp / tok_lp_out (docs/iface.md §1.2; kernels/lp/tok_lp.h, model/lp.cc): the slots' bias
+  // entries and kept raw rows on every step's logit rows (step(), after head_gather — P812's verify part when it kept
+  // it), the drawn tokens' records over the kept rows of the last step (a collective)
+  TokLp& tok_lp();
+  LpOut tok_lp_rows(const std::vector<int>& rows, const std::vector<int>& targets, int top);
   // the optional iface call prompt_lp_next: the next step runs every row of every layer (no P4600 bounded replay) — a
   // prompt step whose rows prompt_lp will read (the scheduler calls it only for a request that asks)
   void prompt_lp_next() { lp_next_ = true; }
@@ -223,6 +229,11 @@ class Engine {
 
   cudaStream_t stream() const { return s_; }
   const EngineCfg& cfg() const { return c_; }
+  Caches& caches() { return *cache_; }  // ([prefix]: tests/bind/disk_bind.h)
+  Comm& comm() { return *comm_; }
+  // [prefix]: a reset slot whose caches a disk load filled up to q — what ckpt_share sets beyond the caches (the
+  // history, no open end, the Engram n-gram history: the prompt's tokens, every one live — text only)
+  void disk_placed(int dst, long q, const std::vector<int>& ids);
   std::string table() const { return prog_.table(); }
   Spec* spec = nullptr;  // the binding's round loop (penalties)
 
@@ -233,6 +244,7 @@ class Engine {
   std::unique_ptr<PComm> pc_;
   cudaStream_t s_ = nullptr;
   std::unique_ptr<Lp> lp_;       // prompt_lp's pass (made at its first call)
+  std::unique_ptr<TokLp> tl_;   // logit_bias / tok_lp (made at the first call: nothing on the device until a slot asks)
   std::unique_ptr<KvPool> pool_;
   std::unique_ptr<Caches> cache_;
   std::vector<void*> dev_;       // the loader's device memory (freed with the engine)

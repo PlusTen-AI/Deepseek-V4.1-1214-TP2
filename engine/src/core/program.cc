@@ -58,7 +58,9 @@ bool hit(const std::vector<Range>& v, Range x) {
 }
 bool has(const std::vector<int>& v, int k) { return std::find(v.begin(), v.end(), k) != v.end(); }
 // the op's collective is issued in this patch state (PColl::off)
-bool issued(const PColl& c) { return c.kind != PColl::kNone && !(c.off && patch::on(patch::Id(c.off))); }
+bool issued(const PColl& c) {
+  return c.kind != PColl::kNone && !(c.off && patch::on(patch::Id(c.off))) && !(c.need && !patch::on(patch::Id(c.need)));
+}
 void uniq(std::vector<int>& v) {
   std::sort(v.begin(), v.end());
   v.erase(std::unique(v.begin(), v.end()), v.end());

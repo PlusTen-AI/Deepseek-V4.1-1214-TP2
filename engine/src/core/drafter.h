@@ -186,6 +186,10 @@ struct Switches {
   // row (−inf off the candidates: the same value but for the summation order) — the drafts are the same; a length rule's
   // input only (default off: as before; Mistral 5 Nano's DFlash-2 turns it on: −0.8 ms a greedy round at B 1, 12-25)
   bool conf32 = false;
+  // P813 spec_tree (kSelector; 0: off): at most this many side candidates a sequence (core/tree.h tree_side over its
+  // lattice — the call's candidates and scores, host-side after the drafts' read-back; under agree rank 0's lattice for
+  // every rank), into SpecSeq::side. The drafts and their q rows are as without it
+  int tree = 0;
 };
 
 class Drafter {
@@ -312,6 +316,9 @@ class Drafter {
   // P3110: a sequence's drafts ‖ q probabilities ‖ conf (64 B each: ≤ 16 drafts), this rank's rows then [slots][world]
   static constexpr int kAgreeRow = 192;
   uint8_t* agree_ = nullptr;
+  // P813 under agree: every rank's lattices [slots][world][ids ‖ S] (made at the first tree call)
+  uint8_t* tlat_ = nullptr;
+  void tree_side_all(const std::vector<SpecSeq*>& go, bool agree, int ntree, cudaStream_t s);
   // DFlash2: conv rows / coefficients; the selector's projection, 4-bit codebooks and per-call buffers
   bool pre_ = false, ctx_split_ = false, wm_ = false;  // wm_: Init::whole_m
   double pbytes_[4] = {0, 0, 0, 0}, bbytes_ = 0;

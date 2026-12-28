@@ -1199,7 +1199,15 @@ const float* Engine::step(int kind, const std::vector<int>& ids, const std::vect
       }
     }
   }
-  if (!skip) head_gather(R);  // (P4630: no logits — a fill's are never read)
+  // P812 dist_sample: a round's verify that the parts decide (Spec::part_only, target() part) keeps this rank's part
+  const bool part = kind == kVerify && spec && spec->part_only;
+  if (!skip && !part) head_gather(R);  // (P4630: no logits — a fill's are never read)
+  if (!skip && tl_ && !tl_->idle()) {  // *opt* logit_bias / tok_lp (kernels/lp/tok_lp.h): before anything draws from them
+    std::vector<int> rs(static_cast<size_t>(R));  // (logit row r: step row lrow[r], of the sequence whose rows hold it)
+    for (int r = 0; r < R; r++)
+      rs[size_t(r)] = slot[size_t(std::upper_bound(ss.begin(), ss.end(), lrow[size_t(r)]) - ss.begin() - 1)];
+    tl_->tail(part ? lg_half_ + size_t(c_.rank) * R * kVocabR : lg_, part ? kVocabR : kVocab, R, rs.data(), part, s_);
+  }
   if (!pf) {  // a decode-kind step: commit() may keep a prefix of each sequence's rows
     vslots_ = slot, vp0_.assign(B, 0), vn_.assign(B, 0), vr0_.assign(B, 0);
     for (int b = 0; b < B; b++) vp0_[b] = pos[ss[b]], vn_[b] = ss[b + 1] - ss[b], vr0_[b] = ss[b];
@@ -1336,6 +1344,7 @@ void Engine::reset(int s) {
   open_[s] = -1;
   tok_[s].clear(), live_[s].clear();
   vslots_.clear();
+  if (tl_) tl_->clear(s);  // (logit_bias / tok_lp: reset clears them)
   CUDA_CHECK(cudaStreamSynchronize(s_));
 }
 
@@ -1361,6 +1370,18 @@ SpecTarget Engine::target() {
   if (dr_) {
     t.draft = [this](const std::vector<SpecSeq*>& q) { dr_->draft(q, spec, c_.ctx, s_); };
     t.lengths = [this](const std::vector<SpecSeq*>& q) { return dr_->lengths(q); };
+  }
+  if (patch::on(patch::dist_sample)) {  // P812: the accept from this rank's vocabulary part (lg_half_'s, as head())
+    t.part = [this]() {
+      return SpecTarget::Part{lg_half_ + size_t(c_.rank) * R_ * kVocabR, kVocabR, c_.rank * kVocabR, kVocabR};
+    };
+    t.full = [this]() -> const float* {
+      head_gather(R_);
+      return lg_;
+    };
+    t.xchg = [this](const void* a, void* b, size_t n) {
+      comm_->all_gather_f32(static_cast<const float*>(a), static_cast<float*>(b), n / 4, s_);
+    };
   }
   return t;
 }
@@ -1531,6 +1552,14 @@ std::string Engine::slot_hash(int sl) {
 
 int Engine::fill_more_rows() const {
   return patch::on(patch::pf_open) && patch::on(patch::pf_replay) ? kOpenRows : 0;
+}
+
+void Engine::disk_placed(int dst, long q, const std::vector<int>& ids) {
+  if (dst < 0 || dst >= c_.slots || history(dst) || long(ids.size()) < q)
+    qlog::fail("prefix", "placed: slot %d holds %ld positions, %zu ids for %ld", dst, history(dst), ids.size(), q);
+  hist_[dst] = q;
+  open_[dst] = -1;
+  tok_[dst].assign(ids.begin(), ids.begin() + q), live_[dst].assign(size_t(q), 1);
 }
 
 long Engine::ckpt_share(int dst, int id) {

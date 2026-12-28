@@ -35,6 +35,7 @@
 #include "model/model.h"
 #include "model/patches.h"
 #include "model/vision.h"
+#include "disk_bind.h"
 #include "iface_bind.h"
 #include "lp_bind.h"
 #include "spec_bind.h"
@@ -49,6 +50,10 @@ std::map<int, SpecSeq> g_sq;   // per slot: its speculative sequence (spec_begin
 spb::Pens g_pen;               // per slot (spec_bind.h)
 
 torch::Tensor rows_out(const float* lg, int R) { return spb::rows_out(lg, R, kVocab, E->stream()); }
+// *opt* logit_bias / tok_lp / tok_lp_out (docs/iface.md §1.2; lp_bind.h, kernels/lp/tok_lp.h): each draw call's
+// records of the tokens it drew for the asking slots (the engine's kept raw rows of the last step)
+lpb::Glp g_glp;
+LpOut glp_rec(const std::vector<int>& rows, const std::vector<int>& t, int top) { return E->tok_lp_rows(rows, t, top); }
 void spec_make() {
   g_spec = std::make_unique<Spec>(E->cfg().slots, E->cfg().logit_rows, E->drafts(), kVocab, E->stream());
   if (E->drafter()) g_spec->qs_alloc();  // drawn drafts' q rows (server/model.py PROB_DRAFTS)
@@ -131,10 +136,17 @@ py::dict init(const py::dict& cfg) {
   return f;
 }
 
+void slot_reset(int s) {
+  E->reset(s);
+  g_sq.erase(s), g_glp.drop(s);  // (logit_bias / tok_lp: reset clears them — the engine's side in reset)
+  if (g_spec) g_spec->gm_set(s, nullptr, 0);  // (P808: no mask outlives the slot's sequence)
+}
+
 void close_engine() {
+  dkb::shutdown();  // ([prefix]: its threads and pinned buffers before the engine)
   if (!E) return;
   CUDA_CHECK(cudaDeviceSynchronize());
-  g_sq.clear();
+  g_sq.clear(), g_glp = lpb::Glp{};
   g_spec.reset();
   g_pen.free_all();
   E.reset();
@@ -210,6 +222,11 @@ std::vector<int> run(int kind, const std::vector<int>& ids, const std::vector<in
   float* lg = const_cast<float*>(E->step(kind, ids, pos, slot, ss, false));
   std::vector<int> out(B);
   for (int b = 0; b < B; b++) out[b] = sp.first(q[b], lg + size_t(b) * kVocab);
+  if (g_glp.on()) {  // (*opt* tok_lp: sequence b's token from logit row b)
+    std::vector<std::vector<int>> lr(static_cast<size_t>(B)), tk(static_cast<size_t>(B));
+    for (int b = 0; b < B; b++) lr[size_t(b)] = {b}, tk[size_t(b)] = {out[size_t(b)]};
+    g_glp.after(glp_rec, slot, lr, tk);
+  }
   return out;
 }
 
@@ -271,6 +288,7 @@ int spec_begin(int slot, double temp, int64_t seed, int lrow, int top_k, double 
   q.pos = int(E->history(slot));
   py::gil_scoped_release nogil;
   const int tok = sp.first(q, const_cast<float*>(E->step_logits()) + size_t(lrow) * kVocab);
+  g_glp.after(glp_rec, {slot}, {{lrow}}, {{tok}});  // (*opt* tok_lp: the first token's record)
   q.src_ok = true;
   if (draft && E->drafter()) g_tg.draft({&q});
   return tok;
@@ -280,7 +298,9 @@ std::vector<std::vector<int>> spec_round(const std::vector<int>& slots, bool dra
   auto v = spb::round_seqs(g_sq, slots, caps, spb::kCapsSet);
   Spec& sp = spec();
   py::gil_scoped_release nogil;
-  return sp.round(g_tg, v, draft_next && E->drafter(), false, 0.f);
+  auto out = sp.round(g_tg, v, draft_next && E->drafter(), false, 0.f);
+  g_glp.round(glp_rec, sp, v, out);  // (*opt* tok_lp: each emitted token's verify row)
+  return out;
 }
 
 std::vector<int> spec_copy(int slot, const std::vector<int>& copy, int cap, int follow, bool draft_next) {
@@ -291,8 +311,9 @@ std::vector<int> spec_copy(int slot, const std::vector<int>& copy, int cap, int 
   Spec& sp = spec();
   py::gil_scoped_release nogil;
   const bool dn = draft_next && E->drafter();
-  if (c.empty()) return sp.round(g_tg, v, dn, false, 0.f)[0];
-  return sp.copy(g_tg, *v[0], c, follow, dn);
+  auto out = c.empty() ? sp.round(g_tg, v, dn, false, 0.f)[0] : sp.copy(g_tg, *v[0], c, follow, dn);
+  g_glp.round(glp_rec, sp, v, {out});
+  return out;
 }
 
 // *opt* decode.copy_shared (P168 copy drafts in shared rounds; docs/iface.md — ERNIE / Qwen3.8's form): spec_round with
@@ -466,15 +487,21 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     return rows_out(E->step(kVerify, ids, pos, slot, ss, true), E->logit_rows_last());
   }, nogil());
   m.def("commit", [](const std::vector<int>& slots, const std::vector<int>& keep) { E->commit(slots, keep); }, nogil());
-  m.def("reset", [](int s) {
-    E->reset(s);
-    g_sq.erase(s);
-    if (g_spec) g_spec->gm_set(s, nullptr, 0);  // (P808: no mask outlives the slot's sequence)
-  }, nogil());
+  m.def("reset", &slot_reset, nogil());
   m.def("pen_begin", &pen_begin, nogil());
   m.def("pen_add", &pen_add, nogil());
   // *opt* prompt_lp(row0, targets, top) → (lp, rank, ids, lps): prompt log-probabilities (model/lp.cc)
   PLUS_NS::lpb::def(m, [](int row0, const std::vector<int>& t, int top) { return E->prompt_lp(row0, t, top); });
+  // *opt* logit_bias(slot, ids, vals) M · tok_lp(slot, top) M (−1 off) · tok_lp_out(slot) P → (lp, rank, ids, lps)
+  PLUS_NS::lpb::def_tok(m, g_glp, []() -> TokLp& { return E->tok_lp(); });
+  // *opt* [prefix] disk_* (tests/bind/disk_bind.h): the caches' bytes on disk; a load's slot as ckpt_share leaves it
+  PLUS_NS::dkb::def(m, [] {
+    return PLUS_NS::dkb::caches_src(E->caches(), E->comm(), E->stream(), E->cfg().rank, E->cfg().world,
+                                    [](int d, long q, const std::vector<int>& ids) {
+                                      g_sq.erase(d);
+                                      E->disk_placed(d, q, ids);
+                                    }, &slot_reset);
+  });
   // *opt* prompt_lp_next(): the next step runs every row (no P4600 bounded replay) — the scheduler, before each prompt
   // step of a request with prompt log-probabilities
   m.def("prompt_lp_next", [] { E->prompt_lp_next(); });

@@ -1,5 +1,5 @@
 """Checks against a running server — no reference data needed, stdlib only (Python >= 3.8), any machine that reaches
-the server.  python3 checks/server_check.py [base URL] [--only smoke,api,tools,thinking,needle]
+the server.  python3 checks/server_check.py [base URL] [--only smoke,api,tools,thinking,responses,needle]
                                             [--needle 1000000] [--key KEY]
 (the default --only adds media when the model takes images / video: server/model.py MEDIA)
 
@@ -8,6 +8,8 @@ the server.  python3 checks/server_check.py [base URL] [--only smoke,api,tools,t
             request (/metrics) · same seed twice
   api       vLLM's errors (a prompt past the window, max_tokens cut to the room, out-of-range and unavailable fields,
             an unknown model) · stop strings (streamed and not) · penalties / min_p · usage counts the end token ·
+            the optional fields — logprobs + top_logprobs, logit_bias, response_format json_object, min_tokens,
+            stop_token_ids: served (their effect checked) or, on an engine without their call, the 400 ·
             /tokenize /detokenize /version /v1/models/{id}
   tools     OpenAI tools: tool_choice required / named (thinking on and off) / auto with typed arguments / none · a
             named tool that is not offered → 400 · streamed tool-call deltas · parallel_tool_calls false → one call
@@ -30,6 +32,10 @@ the server.  python3 checks/server_check.py [base URL] [--only smoke,api,tools,t
             recorded replies: server/usecases.py)
   needle    one request per --needle length (cut to the server's context): three short facts hidden at 10% / 50% /
             90% of a long filler text, asked at once — the answer must hold all three
+  responses /v1/responses (OpenAI's Responses API on the chat path): the same request greedy as chat and as responses
+            → the same text and prompt tokens · a stream's events (created first, completed last, sequence numbers in
+            order, reasoning_text / output_text deltas = the items' text) · a function call (tool_choice required),
+            its result sent with previous_response_id → an answer · GET /v1/responses/{id} · an unknown id → 404
   key       (with --key, which every request then sends) no key / a wrong key → 401, the right key → 200, /health
             without a key → 200
 Requests have thinking off (chat_template_kwargs enable_thinking false) unless a case is about thinking.
@@ -74,7 +80,7 @@ ANSWER_FRAME = int(getattr(_model, "ANSWER_FRAME", 0))
 
 ap = argparse.ArgumentParser()
 ap.add_argument("url", nargs="?", default="http://127.0.0.1:8888/v1")
-ap.add_argument("--only", default="smoke,api,tools,thinking," + ("media," if MEDIA else "") + "needle")
+ap.add_argument("--only", default="smoke,api,tools,thinking,responses," + ("media," if MEDIA else "") + "needle")
 ap.add_argument("--needle", default="1000000", help="prompt lengths in tokens (approximate; cut to the context)")
 ap.add_argument("--key", default=None, help="the server's API key (server.api_key); sent with every request")
 a = ap.parse_args()
@@ -253,6 +259,63 @@ def smoke():
 
 
 # ---- api ----------------------------------------------------------------------------------------------------------
+def opt_fields():
+    """the fields an engine serves when it has their call (app.py's docstring): served → their effect, else the 400"""
+    def off(c, j, want):
+        return c == 400 and want in j.get("error", {}).get("message", "")
+    q, nt = [{"role": "user", "content": "Write one sentence about the sea."}], {"reasoning_effort": "none"}
+    c, j = ask(q, temperature=0, max_tokens=16, logprobs=True, top_logprobs=3, **nt)
+    if off(c, j, "logprobs are unavailable"):
+        say(True, "logprobs", "unavailable (the engine has no tok_lp) → 400")
+    else:
+        ch = j.get("choices", [{}])[0] if c == 200 else {}
+        lc = (ch.get("logprobs") or {}).get("content") or []
+        ok = c == 200 and lc and all(x["logprob"] <= 0 and len(x["top_logprobs"]) == 3 and
+                                     x["top_logprobs"][0]["logprob"] >= x["top_logprobs"][-1]["logprob"] for x in lc)
+        greedy_top = all(x["top_logprobs"][0]["token"] == x["token"] for x in lc) if ok else False
+        say(ok and greedy_top, "logprobs", f"{c} · {len(lc)} tokens · first {lc[0] if lc else None!r:.120} · greedy = "
+                                           f"each row's top {greedy_top}")
+    c0, j0 = ask(q, temperature=0, max_tokens=8, **nt)
+    base = j0["choices"][0]["message"]["content"] if c0 == 200 else ""
+    c, j = call("/tokenize", {"prompt": base[:12]}) if base else (0, {})
+    c1, j1 = call("/tokenize", {"prompt": ""})
+    lead = j1.get("count", 0) if c1 == 200 else 0  # (the start tokens /tokenize adds to a prompt)
+    first = (j.get("tokens") or [])[lead:lead + 1]
+    first = first[0] if first else None
+    if first is not None:
+        c, j = ask(q, temperature=0, max_tokens=8, logit_bias={str(first): -100}, **nt)
+        if off(c, j, "logit_bias is unavailable"):
+            say(True, "logit_bias", "unavailable (the engine has no logit_bias) → 400")
+        else:
+            got = j["choices"][0]["message"]["content"] if c == 200 else ""
+            say(c == 200 and not got.startswith(base[:len(base) // 2 or 1]), "logit_bias",
+                f"{c} · the greedy reply's first token {first} at −100 → {got[:40]!r} (without: {base[:40]!r})")
+        c, j = ask(q, temperature=0, max_tokens=64, stop_token_ids=[first], **nt)
+        got = j["choices"][0]["message"] if c == 200 else {}
+        say(c == 200 and j["choices"][0]["finish_reason"] == "stop" and
+            j["usage"]["completion_tokens"] <= 2 + ANSWER_FRAME,
+            "stop_token_ids", f"{c} · the reply's first token {first} → {got.get('content')!r:.40} · "
+                              f"{j.get('usage', {}).get('completion_tokens')} tokens")
+    qj = [{"role": "user", "content": "Give the name and the year of one famous ship as JSON."}]
+    c, j = ask(qj, temperature=0, max_tokens=400, response_format={"type": "json_object"})
+    if off(c, j, "response_format json_object / json_schema is unavailable"):
+        say(True, "response_format", "unavailable (no xgrammar, grammar_vocab or spec_mask) → 400")
+    else:
+        txt = j["choices"][0]["message"]["content"] if c == 200 else ""
+        try:
+            ok = isinstance(json.loads(txt), dict)
+        except ValueError:
+            ok = False
+        say(c == 200 and ok, "response_format", f"{c} · json_object → {txt[:80]!r}")
+    c, j = ask(q, temperature=0, max_tokens=48, min_tokens=40, **nt)
+    if off(c, j, "min_tokens is unavailable"):
+        say(True, "min_tokens", "unavailable (the engine has no spec_mask) → 400")
+    else:
+        n = j.get("usage", {}).get("completion_tokens", 0) if c == 200 else 0
+        say(c == 200 and n >= 40, "min_tokens", f"{c} · min_tokens 40 → {n} tokens · "
+                                                f"{j.get('choices', [{}])[0].get('finish_reason') if c == 200 else ''}")
+
+
 def api():
     W = CTX
     c, j = ask([{"role": "user", "content": "word " * (W + 6000)}], max_tokens=10)
@@ -264,12 +327,11 @@ def api():
     for kw, want in (({"max_tokens": 0}, "max_tokens must be at least 1, got 0."),
                      ({"temperature": 3}, "temperature must be in [0, 2]"), ({"min_p": 1.5}, "min_p must be in [0, 1]"),
                      ({"presence_penalty": 3}, "presence_penalty must be in [-2, 2]"),
-                     ({"repetition_penalty": 0}, "repetition_penalty must be greater than zero"),
-                     ({"logit_bias": {"1": 5}}, "logit_bias is unavailable"),
-                     ({"response_format": {"type": "json_object"}}, "response_format")):
+                     ({"repetition_penalty": 0}, "repetition_penalty must be greater than zero")):
         c, j = ask([{"role": "user", "content": "hi"}], **kw)
         msg = j.get("error", {}).get("message", "")
         say(c == 400 and want in msg, "error", f"{kw} → {c} · {msg[:110]}")
+    opt_fields()
     c, j = call("/models/other")
     say(c == 404, "model 404", f"{c} {j.get('error', {}).get('message')}")
 
@@ -408,6 +470,69 @@ def tools():
     n_one = len((j["choices"][0]["message"].get("tool_calls") or []) if c == 200 else [])
     say(n_one == 1, "parallel false", f"calls: default {n_par} · parallel_tool_calls false {n_one} · finish "
                                       f"{j['choices'][0]['finish_reason'] if c == 200 else c}")
+
+
+# ---- responses ----------------------------------------------------------------------------------------------------
+def responses():
+    q = "What is the capital of France? Answer in one word."
+    c1, j1 = ask([{"role": "user", "content": q}], reasoning_effort="none", max_tokens=32, temperature=0)
+    c2, j2 = call("/responses", {"model": MODEL, "input": q, "reasoning": {"effort": "none"}, "max_output_tokens": 32,
+                                 "temperature": 0, "store": False})
+    t1 = j1["choices"][0]["message"]["content"] if c1 == 200 else None
+    t2 = "".join(p["text"] for it in j2.get("output", []) if it["type"] == "message" for p in it["content"]) \
+        if c2 == 200 else None
+    u2 = j2.get("usage") or {}
+    say(c1 == c2 == 200 and t1 == t2 and j1["usage"]["prompt_tokens"] == u2.get("input_tokens") and
+        j2.get("status") == "completed" and j2.get("store") is False, "responses",
+        f"chat {t1!r} · responses {t2!r} ({j2.get('status')}) · prompt "
+        f"{j1['usage']['prompt_tokens'] if c1 == 200 else c1} / {u2.get('input_tokens', c2)}")
+
+    b = {"model": MODEL, "input": "Is 91 a prime number? Think briefly, then answer.", "reasoning": {"effort": "low"},
+         "max_output_tokens": 1024, "seed": 1, "stream": True}
+    evs, kind, mism = [], None, 0
+    for line in post("/responses", b, stream=True):
+        line = line.decode().strip()
+        if line.startswith("event: "):
+            kind = line[7:]
+        elif line.startswith("data: "):
+            e = json.loads(line[6:])
+            evs.append(e)
+            mism += e.get("type") != kind
+    last = evs[-1]["response"] if evs and "response" in evs[-1] else {}
+    text = {it["id"]: "".join(p["text"] for p in it.get("content") or []) for it in last.get("output", [])}
+    dl = {}
+    for e in evs:
+        if e["type"] in ("response.reasoning_text.delta", "response.output_text.delta"):
+            dl[e["item_id"]] = dl.get(e["item_id"], "") + e["delta"]
+    say(not mism and evs and evs[0]["type"] == "response.created" and
+        evs[-1]["type"] == "response.completed" and [e["sequence_number"] for e in evs] == list(range(len(evs))) and
+        dl and all(dl[k] == text.get(k) for k in dl), "responses stream",
+        f"{len(evs)} events ({mism} named apart from their data) · {evs[0]['type'] if evs else None} … "
+        f"{evs[-1]['type'] if evs else None} · items {[it['type'] for it in last.get('output', [])]}")
+
+    T = [{"type": "function", "name": t["function"]["name"], "description": t["function"]["description"],
+          "parameters": t["function"]["parameters"]} for t in TOOLS]
+    c, j = call("/responses", {"model": MODEL, "input": "What's the weather in Paris for the next 3 days?", "tools": T,
+                               "tool_choice": "required", "reasoning": {"effort": "low"}, "max_output_tokens": 1500,
+                               "seed": 3})
+    fc = [it for it in j.get("output", []) if it["type"] == "function_call"] if c == 200 else []
+    ok = c == 200 and bool(fc)
+    if ok:
+        c2, j2 = call("/responses", {"model": MODEL, "previous_response_id": j["id"], "tools": T,
+                                     "reasoning": {"effort": "low"}, "max_output_tokens": 1500, "seed": 3,
+                                     "input": [{"type": "function_call_output", "call_id": f["call_id"],
+                                                "output": '{"forecast": "sunny, 21 C"}'} for f in fc]})
+        ans = "".join(p["text"] for it in j2.get("output", []) if it["type"] == "message" for p in it["content"]) \
+            if c2 == 200 else ""
+        c3, j3 = call(f"/responses/{j2.get('id')}")
+        c4, _ = call("/responses/resp_none")
+        say(c2 == 200 and bool(ans) and c3 == 200 and j3.get("id") == j2.get("id") and c4 == 404 and
+            j2["usage"]["input_tokens"] > j["usage"]["input_tokens"], "responses tools",
+            f"call {[f['name'] + f['arguments'] for f in fc]} → {c2} {ans.strip()[:60]!r} · GET {c3} · unknown "
+            f"{c4}")
+    else:
+        say(False, "responses tools", f"{c} · output {[it.get('type') for it in j.get('output', [])]} "
+                                      f"{json.dumps(j.get('error'))[:120]}")
 
 
 # ---- thinking -----------------------------------------------------------------------------------------------------
@@ -877,7 +1002,8 @@ def needle():
 
 
 for name, fn in (("key", key), ("smoke", smoke), ("api", api), ("tools", tools), ("thinking", thinking),
-                 ("media", media), ("exact", exact), ("reuse", reuse), ("usecase", usecase), ("needle", needle)):
+                 ("responses", responses), ("media", media), ("exact", exact), ("reuse", reuse), ("usecase", usecase),
+                 ("needle", needle)):
     if name in only:
         try:
             fn()

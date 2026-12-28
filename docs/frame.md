@@ -219,7 +219,22 @@ step's host arrays and picks the mode; `forward` becomes `prog.run(prog.plan(M, 
   `halves`): while `Spec::sparse` a verify may leave each rank's vocab-part candidate records (`Spec(…, world)`: 2 or 4
   records a row; penalties then the target's, `pen_rows` while `pen_on`); accept / copy draws from records, a row they
   cannot decide from the full rows; a sparse drafter keeps its drafts' records in `qc` and this rank's part in `qs`
-  (`qd.sparse`).
+  (`qd.sparse`). P812 dist_sample (optional SpecTarget `part`, `full`, `xchg` — a model sets them while its patch is
+  on): a round whose settings the parts decide (kernels/sample `dist_mode`: greedy, untruncated or min_p only — form U
+  —, or every sampled sequence within P019's top-k reach — form T —; drawn q rows untruncated; no P808 masks; P811's
+  coupled draws untruncated) runs its verify with `Spec::part_only` (the target skips its logit gather and leaves this
+  rank's part: `part()`), puts the round's penalties / P807 masks into the part, and accepts from the parts —
+  `spec_accept_dist`'s phases with `xchg` (small all-gathers) between them, or P811's `gumbel_part_rows` +
+  `gumbel_pick` — bitwise the full kernels' tokens; a non-finite row: `full()` and the full kernels.
+  P813 spec_tree (optional SpecTarget `tree_verify`, `tree_commit` + the drafter's side candidates — core/drafter
+  `Switches::tree`, kSelector: `SpecSeq::side` from the call's lattice; the model's lengths rule sets `side_use` with
+  core/tree.h `tree_rows`): a sequence's side rows are verified beside its drafts in the same step (rows: the root,
+  the spine, then the side subtrees in pre-order; `tree_verify` gets each row's position — p0 + depth — parent and
+  ancestor bits, the target writes row i of a sequence at position p0 + i and lets each row see the committed prefix
+  and its ancestors only); the accept runs on units (the spine as a chain, one unit a side row: no drafts) through the
+  same kernels (full rows, P019, P812, P811), then walks: `next` into the stop node's side child carrying it, each
+  side row's own draw into its child — exact at every temperature (core/tree.h); `tree_commit` gets the kept rows'
+  path (row path[j] → position p0 + j). A round without a side row sends the arrays and calls of before.
 - P807 strict_think (core/strict.h; the model turns it on: `Spec::strict_set(open, close, special ids)` after it made
   Spec, then `strict_step(kind, ids, slot, ss)` on every fill / step / run): while a reply's reasoning block is open
   the special ids but close are −inf before every draw / accept — the first draw's row (close too right after the

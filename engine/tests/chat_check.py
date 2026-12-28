@@ -15,7 +15,11 @@ token ids, every other letter BPE (also a ｜DSML｜ or </think> written inside 
      encoder's own rendering of calls is accepted token by token (required, named, auto, strict schema); refused: string=
      left out, an unspaced tag, a BPE-written tag ｜DSML｜, a non-JSON string="false" value, an undeclared tool, a
      missing required parameter (schema), a value against its $defs schema; a BPE ｜DSML｜ inside a string value is
-     taken; auto through grammar.Arm (call_trigger): opens at the DSML token, ends at the end token."""
+     taken; auto through grammar.Arm (call_trigger): opens at the DSML token, ends at the end token.
+  C. live tool-call streaming (stream= on, Mia's 0048): part A's replies and a long write, typed values, a namespace,
+     two invokes, a refused block, a cut value — the same parse as not streamed, the pieces joined = the arguments.
+  R. response_format's grammar on the real vocabulary (xgrammar): the JSON after </think>, other text refused.
+  --part A|B|C|R runs one part."""
 import argparse
 import json
 import os
@@ -90,9 +94,10 @@ def run(chat, s, thinking=False, tools=True, suppress=False, final=True):
     return got[0]
 
 
-def part_a(chat):
+def a_cases():
+    """part A's replies: (name, written reply, content, calls)"""
     L = M.DSML  # a ｜DSML｜ written as letters (BPE)
-    cases = [
+    return [
         ("normal call", blk(inv("terminal", par("command", "ls -la") + par("timeout", "30", "false"))) + E,
          "", [("terminal", '{"command": "ls -la", "timeout": 30}')]),
         ("two calls, nested JSON", blk(inv("a", par("q", "x")) + inv("b", par("o", '{"k": [1, {"z": null}]}', "false")))
@@ -163,7 +168,10 @@ def part_a(chat):
         ("cut at max_tokens: inside a value (dropped)", "Sure." + f'\n\n<{D} calls>\n<{D} invoke name="t">\n<{D} '
          f'parameter name="q" string="true">abc', "Sure.", []),
     ]
-    for name, s, content, calls in cases:
+
+
+def part_a(chat):
+    for name, s, content, calls in a_cases():
         fin = "length" if name.startswith("cut") else True
         r, c, k = run(chat, s, final=fin)
         want_c = content.replace(D, M.DSML).replace(E, M.EOS)
@@ -183,6 +191,57 @@ def part_a(chat):
     check((c, k) == ("", []), f"A tool_choice none: {(c, k)!r}")
     r, c, k = run(chat, blk(inv("t", par("q", "a"))) + E, tools=False)
     check(k == [] and c == blk(inv("t", par("q", "a"))).replace(D, M.DSML), f"A no tools offered: text {c[:40]!r}")
+
+
+def part_c(chat):
+    """C. live tool-call streaming (Mia's 0048, proto/stream.LiveCalls; common server/toolcheck.py): every part A reply
+    and the ones below, streamed id by id with stream= on — the same parse as not streamed, each call's pieces joined =
+    its arguments byte for byte, no text between a call's header and its last piece; the block's first invoke live (a
+    header and pieces), its later ones whole at the block's end; one call (max_calls), stream off: whole"""
+    import toolcheck
+    tools = [{"type": "function", "function": {"name": "t"}}]
+    L = M.DSML
+    big = "".join(f'line {i}: "q" \\ <b>{chr(0x4e00 + i % 50)}</b> </{L} parameter> \t\n' for i in range(600))
+    extra = [
+        ("long write (a string value of {} characters)".format(len(big)),
+         "Writing." + blk(inv("write_file", par("path", "a/b.md") + par("content", big) + par("n", "7", "false")))
+         + E, 1),
+        ("typed values", blk(inv("t", par("a", '{"k": [1, 2]}', "false") + par("b", "x") + par("c", "eight", "false")))
+         + E, 1),
+        ("namespace", blk(inv("ns::t", par("q", "x"))) + E, 1),
+        ("two invokes: the second whole", blk(inv("a", par("q", "x")) + inv("b", par("q", "y"))) + E, 1),
+        ("a parameter twice (the block refused, its text)", blk(inv("t", par("q", "a") + par("q", "b"))) + E, 1),
+        ("cut inside the value", "Sure." + f'\n\n<{D} calls>\n<{D} invoke name="t">\n<{D} parameter name="q" '
+         f'string="true">abcdef', 1),
+        ("V4 block name: whole", blk(inv("t", par("q", "a")), name=" tool_calls") + E, 0),
+    ]
+    runs = [(n, s, None) for n, s, _, _ in a_cases()] + extra
+    for name, s, want_live in runs:
+        fin = "length" if name.startswith("cut") else "stop"
+        ids = ids_of(chat, s)
+        for step in (1, 3):
+            bad, st = toolcheck.stream_check(M.Parser, chat, ids, tools=tools, step=step, final=fin)
+            ok = not bad and (want_live is None or st["live"] == want_live)
+            check(ok, f"C {name} (step {step}): {st}" + ("" if ok else f" — {bad[:2]}"))
+        if name.startswith("long"):
+            check(st["pieces"] > 100, f"C long write: {st['pieces']} argument pieces (live, not one)")
+    ids = ids_of(chat, blk(inv("t", par("q", "x"))) + E)
+    bad, st = toolcheck.stream_check(M.Parser, chat, ids, tools=tools, max_calls=1)
+    check(not bad and st["live"] == 0 and st["whole"] == 1, f"C one call (parallel_tool_calls false): whole {st}")
+    ev = toolcheck.feed(M.Parser, chat, ids, False, tools, False, 1)
+    check([k for k, _ in ev] == ["tool_delta", "tool"], f"C not streamed: the call whole {[k for k, _ in ev]}")
+
+
+def part_r(chat):
+    """R. response_format's grammar on the real vocabulary (common toolcheck.rf_check, xgrammar): the answer — after
+    </think> with thinking, the server arms it there (the thinking is free) — the schema's JSON and the end token taken,
+    other text refused"""
+    import toolcheck
+    cases = [("the JSON", ids_of(chat, '{"a": 5}' + E), True),
+             ("JSON without the required key", ids_of(chat, '{"b": 5}' + E), False),
+             ("text", ids_of(chat, "Hello" + E), False)]
+    for name, ok in toolcheck.rf_check(chat, len(chat.grammar_vocab()[0]), cases):
+        check(ok, f"R {name}")
 
 
 def part_b(chat):
@@ -307,11 +366,17 @@ def part_b(chat):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", required=True)
-    ap.add_argument("--no-grammar", action="store_true", help="part A only")
+    ap.add_argument("--no-grammar", action="store_true", help="parts A and C only")
+    ap.add_argument("--part", choices=("A", "B", "C", "R"), help="one part only")
     a = ap.parse_args()
     chat = M.Chat(a.model)
-    part_a(chat)
-    if not a.no_grammar:
+    if a.part in (None, "A"):
+        part_a(chat)
+    if a.part in (None, "C"):
+        part_c(chat)
+    if a.part in (None, "R"):
+        part_r(chat)
+    if a.part == "B" or a.part is None and not a.no_grammar:
         part_b(chat)
     print(f"[chat_check] {'FAIL ' + str(len(FAILS)) if FAILS else 'all passed'}")
     return 1 if FAILS else 0

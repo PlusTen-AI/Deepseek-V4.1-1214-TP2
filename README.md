@@ -34,14 +34,15 @@ for the Spark.
 | four agents at once, total, tok/s | **154.2** | unchanged |
 
 ```sh
-git clone https://github.com/PlusTen-AI/Deepseek-V4.1-1214-TP2.git && cd Deepseek-V4.1-1214-TP2
+git clone https://github.com/PlusTen-AI/Deepseek-V4.1-1214-TP2.git \
+  && cd Deepseek-V4.1-1214-TP2
 cp serve.local.toml.example serve.local.toml   # the worker, its CX7 address, the pack
 ./start.sh check   # everything start needs, one line each; nothing is changed
 ./start.sh         # finds the cable, builds the image, starts both, waits for /health
 ./stop.sh          # drains, stops both, reports that nothing is left behind
 ```
 
-**Engine: Plus 1.0.25** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
+**Engine: Plus 1.0.26** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
 
 ## Why this engine
 
@@ -57,7 +58,8 @@ cp serve.local.toml.example serve.local.toml   # the worker, its CX7 address, th
 - **Built for GB10.** DeepSeek ships a reference forward, not a serving engine; here every kernel is written for the
   Spark, and the two Sparks share each layer over their ConnectX-7 cable with two-rail RDMA.
 - **1M context, agent-ready.** Up to 1,048,576 tokens a request from one shared KV pool, prefix reuse across turns
-  (even when the client drops the last reasoning), DeepSeek's own prompt encoder, tool calls and reasoning parsed on
+  (even when the client drops the last reasoning; idle conversations' prefixes also kept on NVMe across restarts),
+  DeepSeek's own prompt encoder, the Responses API (Codex CLI, Agents SDK), tool calls and reasoning parsed on
   the stream (tags only as the model's own tokens, so DSML inside an argument stays the argument), tool calls held to
   their DSML form and the tool's schema by a grammar, six reasoning efforts, images.
 - **One command.** `./start.sh` finds the cable, builds one Docker image for both Sparks and starts them; `./stop.sh`
@@ -121,8 +123,9 @@ so it stays off unless you choose it. Answer tokens are computed at full precisi
   both rails of the port are found and used by themselves.
 - **Docker** with the **NVIDIA Container Toolkit** on both, **key-based ssh** from the head to the worker,
   **Python ≥ 3.11** on the hosts (standard library only; nothing is installed on the hosts).
-- **The whole machine**: no other GPU process and ~107 GiB available on each Spark; on each disk the pack (203.2 GB),
-  the two Engram shards (203.1 GB, local NVMe) and ~25 GB for the image.
+- **The whole machine**: no other GPU process and ~111 GiB available on each Spark; on each disk the pack (203.2 GB),
+  the two Engram shards (203.1 GB, local NVMe) and ~25 GB for the image; the prefix cache keeps up to 64 GiB more on each
+  (`prefix.disk_gib`, with 20 GiB free beside it).
 
 ## Settings
 
@@ -135,10 +138,22 @@ only what differs in `serve.local.toml` ([serve.local.toml.example](serve.local.
 | `cluster.worker_addr` | the host of `worker` | The worker's address on the CX7 cable |
 | `paths.weights` | **required** | The pack's folder, the same path on both; the Engram shards in `dsv41-orig/` beside it |
 | `server.port`, `server.api_key` | `8888`, empty | HTTP port; with a key, `/v1/*` needs `Authorization: Bearer <key>` |
-| `server.slots` | `4` | Requests served at the same time |
+| `server.slots` | `8` | Requests served at the same time |
+| `server.responses_store_mib`, `server.responses_store_seconds` | `64`, `3600` | Memory (MiB, taken at start before the KV pool) and lifetime (s) of stored `/v1/responses`; raise them when long agent runs chain with `previous_response_id` and old ids come back 404 (`0` MiB: nothing stored) |
 | `server.context` | `1048576` | Tokens a request at most (the model's limit) |
 | `server.prefill_8bit` | `"off"` | `"fp8"`: [FP8 prompt chunks](#fp8-prompt-chunks) |
+| `prefix.enabled` | `true` | Idle conversations' reusable prefixes kept on each node's disk and restored instead of prefilled when that is faster (`false`: nothing saved or restored; the files already there stay) |
+| `prefix.dir` | `<work>/prefix` | The folder, the same full path on every node — set it to use another disk |
+| `prefix.disk_gib` | `64` | Disk a node gives them at most (least recently used out); lower it when the disk is short of room — below this + 20 GiB free the start turns saving off |
+| `prefix.resident_gib` | `-1` (no limit) | KV pool memory idle conversations keep (no memory beyond the pool); lower it when many requests come at once (more pool room, more restores; `0` = an idle conversation goes to disk at once) |
 | `decode.draft` | `true` | Speculative decoding with DSpark (`false`: plain decoding) |
+
+Prefixes on disk (`prefix.*`): the conversations' KV is written to each node's own disk (folders `0700`, files `0600`)
+and stays across restarts until the cap pushes it out or you delete `<dir>`; prompts with images or video are not
+saved (read as before); a node's part that is missing, damaged or from another version (weights, engine, patches,
+KV layout) sends every node to a normal prefill. Running requests stay in memory only; an idle conversation stays in the
+KV pool, then in the OS page cache, then on disk. On, it takes 16 MiB of pinned host memory a node out of the KV pool
+(the pool that much smaller; the memory kept free and the floors stay).
 
 `./start.sh --ablit` serves the [uncensored variant](#weights): `paths.weights` + `-ablit` (the folder
 `./start.sh download --ablit` makes from the pack's `ablit/`; the start stops with that command when it is missing).
@@ -148,6 +163,28 @@ API: `/v1/chat/completions` (streaming, thinking, tools, images), `/v1/completio
 `/detokenize`, `/version`, `/health`, `/metrics` (vLLM's names). Thinking is on by default; `reasoning_effort` `none`
 turns it off, `minimal` … `max` pick the model's six effort levels (`high` when not sent). A quirk of the 1214
 weights, not of this engine: a bare "hi" with thinking off can get a broken reply (DeepSeek's own API shows it too).
+`/v1/responses` is OpenAI's Responses API on the same chat path — what Codex CLI and the OpenAI Agents SDK send (text,
+images, function / namespace / custom tools and their results, streamed events; `reasoning.effort` is
+`reasoning_effort`, `text.format` is `response_format`). Hosted tools (`web_search`, `mcp`, `code_interpreter`, …) are
+dropped as vLLM drops them: this server runs no tool, the client runs its own. With `store` (default true) a response
+stays in the head's memory for `GET /v1/responses/{id}` and `previous_response_id`, apart for each API key, until a
+restart (`server.responses_store_mib`, `server.responses_store_seconds`). `background: true` answers at once with status
+`queued` and runs the turn after the reply: `GET /v1/responses/{id}` polls it, `POST /v1/responses/{id}/cancel` stops it
+(it needs `store` and no `stream`; 64 at once, 16 an API key, `429` beyond). `truncation: "auto"` is a 400 (a prompt
+past the context is refused). A stream sends `: ping` after 25 s without an event.
+Tool calls stream as the model writes them (chat `tool_calls` deltas, `/v1/responses` `function_call_arguments.delta`):
+the call's id and name as soon as its name is whole, then its arguments in pieces as they decode — the first invoke of a
+DSML block live, the rest of the block with the reply's parse — and the pieces join to the final arguments byte for byte.
+`logit_bias` (vLLM's: added to the logits before the penalties — the speculative rounds' target rows too, so the
+drafts' acceptance keeps the biased distribution) and the reply's log-probabilities (chat `logprobs` / `top_logprobs`,
+`/v1/completions` `logprobs` — with `echo` too —, up to 20 a token; the model's logits before any sampling change,
+vLLM's `raw_logprobs`); `/v1/responses` takes `logit_bias` as sent and `include: ["message.output_text.logprobs"]`
+with `top_logprobs`.
+`response_format` (`json_object` / `json_schema`; `/v1/responses` `text.format`) holds the answer to the schema by a
+grammar (xgrammar, vLLM's structured-output backend): with thinking on, the thinking stays free and the grammar starts
+after `</think>`; the schema also goes into DeepSeek's prompt encoder as its `## Response Format` block. Beside `tools`,
+`tool_choice` `auto` puts the schema's grammar in the place of the calls (TensorFold's rule); with `required` or a named
+function it is a 400. vLLM's `stop_token_ids` and `min_tokens` are served too.
 Design and checks: [docs/design.md](docs/design.md), the model's math: [docs/model.md](docs/model.md).
 
 ## Credits
@@ -157,6 +194,8 @@ the EXL3 format is [ExLlamaV3](https://github.com/turboderp-org/exllamav3)'s. Th
 (`server/dsv41_proto/encoding.py`) is copied unchanged from the checkpoint and `server/media.py` ports its
 `image_processor.py`. The model's math is written from DeepSeek's `inference/` code at `1589ebaa` (MIT). Other sources
 are listed in [NOTICE](NOTICE).
+Responses API: based on the design and tests of
+[PR #2](https://github.com/PlusTen-AI/Deepseek-V4.1-1214-TP2/pull/2) by oneES1.
 
 ## License
 

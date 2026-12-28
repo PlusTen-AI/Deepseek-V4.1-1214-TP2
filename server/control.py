@@ -395,6 +395,12 @@ class Ctl:
         if models_parent is not None:  # (None: no checkpoint mounted — a development run without weights)
             mounts += ["-v", f"{os.path.dirname(w)}:/models:ro"] if models_parent else \
                       ["-v", f"{w}:/models/{os.path.basename(w)}:ro"]
+        px = self.S.get("prefix", {})
+        if px.get("enabled"):  # [prefix]: its folder made by us (0700, not by docker as root); a dir of its own mounted
+            d = self.prefix_dir(rank)
+            mk.append(d)
+            if px.get("dir"):
+                mounts += ["-v", f"{d}:{d}"]
         rails = self.rails[rank]
         if self.world == 1:  # one node: no NCCL, no transport, no command link — the run's world for the tests
             # (engine/tests/ext.py run_world reads XX_WORLD)
@@ -451,10 +457,18 @@ class Ctl:
         for k, v in env.items():
             a += ["-e", f"{k}={v}"]
         a += [self.tag, *cmd, "--rank", str(rank)]
-        r = self.sh(rank, f"mkdir -p {' '.join(q(x) for x in mk)} && docker rm -f {name} >/dev/null 2>&1; "
+        r = self.sh(rank, f"mkdir -p {' '.join(q(x) for x in mk)} && "
+                          + (f"chmod 700 {q(self.prefix_dir(rank))} && " if px.get("enabled") else "")
+                          + f"docker rm -f {name} >/dev/null 2>&1; "
                           + " ".join(q(x) for x in a))
         if r.returncode:
             qlog.fail("start", f"{self.node(rank)}: docker run failed: {r.stderr.strip()[-300:]}")
+
+    def prefix_dir(self, rank):
+        """[prefix] dir on this rank's node: the setting (a full path, the same on every node), else <work>/prefix (the
+        server's /work/prefix in the container)"""
+        d = self.S.get("prefix", {}).get("dir") or ""
+        return d.rstrip("/") if d else f"{self.work[rank]}/prefix"
 
     def node_tz(self, rank):
         """the node's local time now as a POSIX TZ string ("KST-9", "<+0530>-5:30"), or "" when it cannot say —
@@ -463,19 +477,24 @@ class Ctl:
         return settings.posix_tz(r.stdout.strip()) if r.returncode == 0 else ""
 
     def extra_path(self, e):
-        """An EXTRA_FILES entry's file on the nodes: paths.<path_key>, else <weights>/../<dir>/<file>."""
+        """An EXTRA_FILES entry's file on the nodes: paths.<path_key> (a full path; the model declares the key in its
+        serve.model.toml [paths], "" = unset), else <weights>/../<dir>/<file>."""
         p = self.S["paths"]
-        return p.get(e["path_key"]) or os.path.join(os.path.dirname(p["weights"].rstrip("/")), e["dir"], e["file"])
+        v = p.get(e["path_key"])
+        if v and not os.path.isabs(v):
+            qlog.fail("settings", f"paths.{e['path_key']} = {v!r}: a full path, the same on every node ({e['what']})")
+        return v or os.path.join(os.path.dirname(p["weights"].rstrip("/")), e["dir"], e["file"])
 
     def extras(self, rank):
         """EXTRA_FILES on this node: (mounts, env, patches off) — a present file mounted alone (read-only) at
-        <mount>/<name> and named in XX_<env>; a missing one turns its patch off (said once)."""
+        <mount>/<file> (the entry's own name, whatever paths.<path_key> calls it: an engine may read its neighbours by
+        name in that folder) and named in XX_<env>; a missing one turns its patch off (said once)."""
         mounts, env, off = [], {}, []
         for e in EXTRA:
             f = self.extra_path(e)
             if self.sh(rank, f"test -f {q(f)}").returncode == 0:
-                mounts += ["-v", f"{f}:{e['mount']}/{os.path.basename(f)}:ro"]
-                env[names.env(e["env"])] = f"{e['mount']}/{os.path.basename(f)}"
+                mounts += ["-v", f"{f}:{e['mount']}/{e['file']}:ro"]
+                env[names.env(e["env"])] = f"{e['mount']}/{e['file']}"
             else:
                 if rank == 0 and f"-{e['patch']}" not in off:  # one line a patch (optional "tag": the line's tag)
                     qlog.warn(e.get("tag", "start"), f"{e['what']} {f} not found — patches.{e['patch']} off ({e['off']})")
@@ -823,6 +842,24 @@ class Ctl:
                                                                     (r.stderr.strip() or r.stdout.strip())[-160:]))
         if "ssh" in bad:
             return 1
+        px = self.S.get("prefix", {})
+        if px.get("dir") and not str(px["dir"]).startswith("/"):
+            line(False, "prefix", f"dir {px['dir']!r}: a full path (the same on every node), or \"\" for <work>/prefix")
+        elif px.get("enabled"):  # [prefix]: each node's folder, its free space with the files there, the cap
+            need = float(px["disk_gib"]) + 20.0
+            for r in self.ranks:
+                d = self.prefix_dir(r)
+                x = self.sh(r, f"d={q(d)}; e=$d; while [ ! -e \"$e\" ]; do e=$(dirname \"$e\"); done; "
+                               f"df -Pk \"$e\" | awk 'NR==2{{print $4}}'; du -sk \"$d\" 2>/dev/null | cut -f1",
+                            timeout=30).stdout.split()
+                free = int(x[0]) / 1048576 if x else 0.0
+                held = int(x[1]) / 1048576 if len(x) > 1 else 0.0
+                line(True if free + held >= need else None, "prefix",
+                     f"{self.node(r)}: {d} · free {free:.0f} GiB (+ {held:.1f} GiB of prefix files) · cap "
+                     f"{float(px['disk_gib']):g} GiB" + ("" if free + held >= need else
+                                                        f" — below cap + 20 GiB: the start turns saving off"))
+        else:
+            line(True, "prefix", "off ([prefix] enabled false)")
         if self.world == 1:  # one node: no worker to reach, no link to probe or ping, nothing to copy
             line(True, "ssh", "world 1: skip (no worker)")
             line(True, "link", "world 1: skip (no CX7 link, no MTU ping)")
@@ -925,11 +962,17 @@ class Ctl:
             if e.get("check"):
                 seen.setdefault(e["check"], []).append(e)
         for what, es in seen.items():
-            miss = [self.node(r) for r in self.ranks
-                    if any(self.sh(r, f"test -f {q(self.extra_path(e))}").returncode for e in es)]
-            d = os.path.dirname(self.extra_path(es[0]))
+            gone = {r: [e for e in es if self.sh(r, f"test -f {q(self.extra_path(e))}").returncode] for r in self.ranks}
+            miss = [self.node(r) for r in self.ranks if gone[r]]
+            if any(p.get(e["path_key"]) for e in es):  # paths.<key> set: each file and its key, the missing ones by node
+                d = ", ".join(f"paths.{e['path_key']} {self.extra_path(e)}" if p.get(e["path_key"]) else
+                              self.extra_path(e) for e in es)
+                gtxt = "; ".join(f"{self.node(r)}: " + ", ".join(self.extra_path(e) for e in g)
+                                 for r, g in gone.items() if g)
+            else:
+                d, gtxt = os.path.dirname(self.extra_path(es[0])), ", ".join(miss)
             line(None if miss else True, what, f"{d} · " + (f"present on {self.nodes_txt}" if not miss else
-                 f"missing on {', '.join(miss)} → {es[0]['off']} (patches.{es[0]['patch']} off; ./start.sh download "
+                 f"missing on {gtxt} → {es[0]['off']} (patches.{es[0]['patch']} off; ./start.sh download "
                  "fetches it)"))
         if bad:
             qlog.error("check", f"not ready: {', '.join(bad)}")

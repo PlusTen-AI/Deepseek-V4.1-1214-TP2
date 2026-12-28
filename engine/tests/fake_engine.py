@@ -32,11 +32,20 @@ or not) closes it, any other step on it, a fill_ckpt point < R past it, or a ckp
 reset / ckpt_restore / ckpt_share / set_history close it. The model's tokens do not depend on it (the stand-in keeps no
 deep state): the contract is what the server is checked on.
 last_ckpt (*opt*, FakeEngine(last_ck=True); absent otherwise): fill_ckpt's save inside a LAST step of one sequence.
+tok_lp / tok_lp_out (*opt*): a slot with tok_lp on gets, from each draw call (run, spec_begin, spec_round, spec_copy,
+spec_round_copy), a record of every token drawn for it — glp_fake(the token's position, the token, top): the stand-in's
+values; tok_lp_out(slot) → the last draw call's records of that slot ([] lists when it drew none for it). logit_bias
+(*opt*): a slot's bias set until cleared ([] []) or reset — a draw of the slot gives the id of its largest value when
+that is ≥ 50 (ties: the lower id), and never an id of value ≤ −50 (the next id instead): a stand-in for added logits
+that the server's checks can see; masks apply after it (the engine's order: bias, penalties, then the masks).
 Test knobs: `restore_fail` (the next n ckpt_restore / ckpt_share return −1 as if no chunk were free), `mem` (GiB that
 mem_free reports for every rank), `reclaim` (GiB the next mem_reclaim gives back into mem), `log` (every call: (name,
 args)), `contract` (the violations seen; raised too)."""
+import contextlib
 import copy as _copy
+import json
 import os
+import struct
 import sys
 import time
 
@@ -54,7 +63,8 @@ RW = 4 * (-(-VOCAB // 32))  # P808: bytes a mask row
 PATCHES = {"kv_pool": True, "prefix_ckpt": True, "copy_draft": True}
 PEEK = {"spec_drafts", "spec_conf", "spec_verified", "spec_stats", "ckpt_on", "ckpt_need", "ckpt_chunks", "ckpt_pos",
         "ckpt_slot", "kv_on", "kv_total", "kv_free", "kv_need", "kv_held", "kv_sole", "kv_shared", "kv_copies",
-        "history", "patch_on", "info", "table", "spec_pos", "prof"}
+        "history", "patch_on", "info", "table", "spec_pos", "prof", "tok_lp_out", "disk_layout", "disk_hash",
+        "disk_stats"}
 M64 = (1 << 64) - 1
 
 
@@ -68,6 +78,17 @@ def _mix(x):
     x = ((x ^ (x >> 30)) * 0xBF58476D1CE4E5B9) & M64
     x = ((x ^ (x >> 27)) * 0x94D049BB133111EB) & M64
     return x ^ (x >> 31)
+
+
+def glp_fake(p, t, top):
+    """tok_lp's stand-in record of token t drawn at position p → (lp, rank, top ids, their lps): the token first in its
+    row's top when p is even, else outside it (rank 0)"""
+    lp = -(1 + _mix(p * 977 + t) % 1000) / 100.0
+    rest = [x for x in (SPECIAL + _mix(p * 13 + 5 * k) % (VOCAB - SPECIAL) for k in range(top)) if x != t]
+    if p % 2 == 0:
+        ids = ([t] + rest)[:top]
+        return lp, 1, ids, [lp - k / 8.0 for k in range(len(ids))]
+    return lp, 0, rest, [lp + (len(rest) - k) / 8.0 for k in range(len(rest))]
 
 
 def lp_fake(p, g, top):
@@ -165,6 +186,8 @@ class FakeEngine:
         self.gmask = {}         # P808: slot → its pending masks (bytes: rows of RW)
         self.gm_drawn = {}      # P808: slot → tokens drawn under a mask (a test's check)
         self.open = {}          # fill_more: slot → (its open end, the rows promised after it)
+        self.glp, self.glp_last = {}, {}  # *opt* tok_lp: slot → its top count · the last draw call's records by slot
+        self.bias = {}          # *opt* logit_bias: slot → {id: value}
         self.more_armed = 0     # fill_more: the next fill's mark (rows promised)
         self.verified, self.stats = [], self._zero()
         return {"iface": iface.IFACE, "world": self.world, "vocab": VOCAB, "verify_rows": VERIFY_ROWS,
@@ -243,6 +266,59 @@ class FakeEngine:
                 self._bad(f"slot {slot}: {len(m) // RW} mask rows for a draw of one row")
             self.gm_drawn[slot] = self.gm_drawn.get(slot, 0) + 1
         return m
+
+    # ---- *opt* tok_lp / tok_lp_out, logit_bias ---------------------------------------------------------------------
+    def tok_lp(self, slot, top):
+        """*opt*: the slot's draws keep each drawn token's record (top 0 … 20 top tokens a token; −1: off)"""
+        self._rec("tok_lp", (slot, top))
+        if not 0 <= slot < len(self.slots) or not isinstance(top, int) or not -1 <= top <= 20:
+            self._bad(f"tok_lp: slot {slot}, top {top!r}")
+        if top < 0:
+            self.glp.pop(slot, None)
+        else:
+            self.glp[slot] = top
+
+    def tok_lp_out(self, slot):
+        """*opt* (rank 0's read): the last draw call's records of the tokens it drew for the slot → (lp, rank, ids,
+        lps)"""
+        return self.glp_last.get(slot, ([], [], [], []))
+
+    def _glp(self, slot, p0, toks):
+        """the records of toks drawn for slot at positions p0 … (a slot with tok_lp on)"""
+        N = self.glp.get(slot)
+        if N is None:
+            return
+        out = ([], [], [], [])
+        for k, t in enumerate(toks):
+            lp, rk, ids, lps = glp_fake(p0 + k, t, N)
+            out[0].append(lp)
+            out[1].append(rk)
+            out[2].extend(ids + [-1] * (N - len(ids)))
+            out[3].extend(lps + [float("-inf")] * (N - len(lps)))
+        self.glp_last[slot] = out
+
+    def logit_bias(self, slot, ids, vals):
+        """*opt*: the slot's draws add vals to the logits of ids until cleared ([] []) or reset"""
+        self._rec("logit_bias", (slot, ids, vals))
+        if not 0 <= slot < len(self.slots) or len(ids) != len(vals) or \
+                any(not 0 <= i < VOCAB for i in ids) or any(not -100 <= v <= 100 for v in vals):
+            self._bad(f"logit_bias: slot {slot}, {len(ids)} ids / {len(vals)} values")
+        if ids:
+            self.bias[slot] = dict(zip(ids, vals))
+        else:
+            self.bias.pop(slot, None)
+
+    def _biased(self, slot, t):
+        """the stand-in's biased draw (the module docstring)"""
+        b = self.bias.get(slot)
+        if not b:
+            return t
+        hi = max(b.values())
+        if hi >= 50:
+            return min(i for i, v in b.items() if v == hi)
+        while b.get(t, 0) <= -50:
+            t = SPECIAL + (t - SPECIAL + 1) % (VOCAB - SPECIAL)
+        return t
 
     @staticmethod
     def _allow(m, t):
@@ -372,6 +448,7 @@ class FakeEngine:
         (buffer k empty). Throws as fill does (KV pool full: buffer k emptied first)."""
         self._rec("fill_ckpt", (kind, ids, pos, slot, ss, nxt, at, k))
         self._id(k, "fill_ckpt")
+        self._disk_pin(k=k, what="fill_ckpt")
         if kind != iface.PROMPT or len(slot) != 1 or not pos or not pos[0] < at < pos[-1] + 1:
             self._bad(f"fill_ckpt: kind {kind}, slots {slot}, point {at} not inside rows {pos[:1]}…{pos[-1:]}")
         o = self.open.get(slot[0])
@@ -399,6 +476,7 @@ class FakeEngine:
         → at; −1: no pool chunks for it (buffer k empty). Throws as step does (buffer k emptied first)."""
         self._rec("last_ckpt", (kind, ids, pos, slot, ss, at, k))
         self._id(k, "last_ckpt")
+        self._disk_pin(k=k, what="last_ckpt")
         if kind != iface.LAST or len(slot) != 1 or not pos or not pos[0] < at < pos[-1]:
             self._bad(f"last_ckpt: kind {kind}, slots {slot}, point {at} not inside rows {pos[:1]}…{pos[-1:]}")
         o = self.open.get(slot[0])
@@ -441,13 +519,15 @@ class FakeEngine:
             self._bad("run: per-sequence lists of another length")
         self._rows(kind, ids, pos, slot, ss, (iface.LAST, iface.DECODE), "run")
         out = []
+        self.glp_last = {}
         for b, i in enumerate(slot):
             s = self.slots[i]
             if ctr[b] != len(s.toks):
                 self._bad(f"run: slot {i} counter {ctr[b]} ≠ the new token's position {len(s.toks)}")
             if (rep[b], freq[b], pres[b]) != (1.0, 0.0, 0.0) and i not in self.pen:
                 self._bad(f"run: slot {i} penalties without pen_begin")
-            out.append(self._allow(self._first_mask(i), self._next(s, [], temp[b], seed[b])))
+            out.append(self._allow(self._first_mask(i), self._biased(i, self._next(s, [], temp[b], seed[b]))))
+            self._glp(i, len(s.toks), out[-1:])
             self.seqs.pop(i, None)
         self.last_rows = []
         return out
@@ -457,6 +537,7 @@ class FakeEngine:
 
     def reset(self, slot):
         self._rec("reset", (slot,))
+        self._disk_pin(slot=slot, keep=0, what="reset")
         s = self.slots[slot]
         for c in s.chunks:
             self._unref(c)
@@ -466,6 +547,8 @@ class FakeEngine:
         self.pen.pop(slot, None)
         self.gmask.pop(slot, None)
         self.open.pop(slot, None)
+        self.glp.pop(slot, None)
+        self.bias.pop(slot, None)
         if self.ck:
             for k, e in enumerate(self.ck):
                 if e and e["slot"] == slot:
@@ -522,7 +605,9 @@ class FakeEngine:
         if draft and len(s.toks) + 1 + self.ndraft <= self.ctx:
             self._map([(slot, len(s.toks) + 1 + self.ndraft)], "spec_begin drafts")
         q = self.seqs[slot] = _Seq(temp, seed, top_k, top_p, min_p, (rep, freq, pres))
-        q.last = self._allow(self._first_mask(slot), self._next(s, [], temp, seed))
+        self.glp_last = {}
+        q.last = self._allow(self._first_mask(slot), self._biased(slot, self._next(s, [], temp, seed)))
+        self._glp(slot, len(s.toks), [q.last])
         if draft:
             self._drafts_for(slot, q)
         q.src_ok = True
@@ -541,7 +626,8 @@ class FakeEngine:
             out = []
             rows = [gm[i][k:k + RW] for k in range(0, len(gm[i]), RW)] if i in gm else []  # P808: row j's mask
             for j in range(len(d) + 1):
-                t = self._allow(rows[j] if j < len(rows) else None, self._next(s, [q.last] + d[:j], q.temp, q.seed))
+                t = self._allow(rows[j] if j < len(rows) else None,
+                                self._biased(i, self._next(s, [q.last] + d[:j], q.temp, q.seed)))
                 out.append(t)
                 if j == len(d) or t != d[j]:
                     break
@@ -553,6 +639,9 @@ class FakeEngine:
             dr = draft(i, out) and new + 1 + self.ndraft <= self.ctx
             res.append((i, d, out, dr, max(len(s.toks) + 1 + len(d), new + 1 + self.ndraft if dr else 0)))
         self._map([(i, e) for i, _, _, _, e in res], what)
+        self.glp_last = {}
+        for i, _, out, _, _ in res:
+            self._glp(i, len(self.slots[i].toks) + 1, out)
         st = self.stats
         st["rounds"] += 1
         self.verified = []
@@ -685,6 +774,7 @@ class FakeEngine:
 
     def ckpt_save(self, slot, k):
         self._rec("ckpt_save", (slot, k))
+        self._disk_pin(k=k, what="ckpt_save")
         self._id(k, "ckpt_save")
         if slot in self.open:  # (the engine answers false; the server never asks: no checkpoint at a marked fill's end)
             self._bad(f"ckpt_save: slot {slot} open at {self.open[slot][0]} (fill_more)")
@@ -708,6 +798,7 @@ class FakeEngine:
                "spec_last")
         last = next((x for x in reversed(self.log) if x[0] in run), None)  # (a reset / ckpt_drop for room between)
         self._rec("ckpt_save_at", (slot, k, q))
+        self._disk_pin(k=k, what="ckpt_save_at")
         self._id(k, "ckpt_save_at")
         s = self.slots[slot]
         if (last is None or last[0] not in ("step", "run") or last[1][0] != iface.LAST or last[1][3] != [slot] or
@@ -732,6 +823,7 @@ class FakeEngine:
         s, q = self.slots[slot], e["q"]
         if q > len(s.toks):
             self._bad(f"ckpt_restore: checkpoint at {q} above slot {slot}'s history {len(s.toks)}")
+        self._disk_pin(slot=slot, keep=q, what="ckpt_restore")
         j = q // CHUNK
         copy = q % CHUNK and j < len(s.chunks) and self.ref[s.chunks[j]] > 1  # a shared chunk q's rows fall in
         if self.restore_fail or (self.pool_on and copy and self._free() < 1):
@@ -781,6 +873,7 @@ class FakeEngine:
 
     def ckpt_drop(self, k):
         self._rec("ckpt_drop", (k,))
+        self._disk_pin(k=k, what="ckpt_drop")
         self._id(k, "ckpt_drop")
         self._ck_free(k)
 
@@ -870,6 +963,227 @@ class FakeEngine:
     def prof(self):
         return []
 
+    # ---- [prefix] disk prefixes (*opt*, engine/tests/bind/disk_bind.h's calls) ---------------------------------------
+    # The files are real (server/diskfmt.py's format, a temporary folder): a slot's "rows" are 8 bytes a position (its
+    # prefix hash after that token, xor the rank), a checkpoint's bytes its drafter rows. One engine (no peers) writes
+    # every rank's part (r0 … r<world − 1>), so a test can damage one rank's file; a job's verdict comes at the
+    # disk_delay-th poll. Knobs: disk_free (GiB a node), disk_delay (polls), disk_fail ({rank: why}: that rank's part of
+    # the next save fails). The pin: while a save runs, a reset / restore of its slot or a drop / save over its buffer
+    # breaks the contract (the server stops the job first); a load's slot likewise.
+    disk_free, disk_delay, disk_fail = 1000.0, 2, {}
+
+    def disk_layout(self):
+        return ("fake caches", CHUNK)
+
+    def disk_init(self, root, vkey, need_gib, segment):
+        self._rec("disk_init", (root, vkey, need_gib, segment))
+        import diskfmt
+        self.dk = {"root": root, "vkey": bytes.fromhex(vkey), "S": int(segment), "job": None, "fmt": diskfmt}
+        parent, me = os.path.split(root)
+        for r in self._disk_ranks():
+            for sub in ("seg", "pt"):
+                os.makedirs(os.path.join(root, f"r{r}", sub), mode=0o700, exist_ok=True)
+        for n in os.listdir(parent):
+            if n != me:
+                import shutil
+                shutil.rmtree(os.path.join(parent, n), ignore_errors=True)
+        held = sum(os.path.getsize(os.path.join(dp, f)) for dp, _, fs in os.walk(os.path.join(root, "r0")) for f in fs)
+        free = self.disk_free + held / (1 << 30)
+        if free < need_gib:
+            self.dk = None
+            return (False, f"rank 0 has {free:.0f} GiB free (with its prefix files), {need_gib:.0f} needed", free,
+                    held / (1 << 30), 0.0)
+        return (True, "", free, held / (1 << 30), 16 / 1024)
+
+    def _disk_ranks(self):
+        return range(self.world) if self.world > 1 else (self.rank,)
+
+    def _disk_dir(self, r, sub):
+        return os.path.join(self.dk["root"], f"r{r}", sub)
+
+    def _disk_rows(self, s, a, b, r):
+        return b"".join(struct.pack("<Q", (s.ph[i + 1] ^ r) & ((1 << 64) - 1)) for i in range(a, b))
+
+    def _disk_pin(self, slot=None, k=None, keep=0, what=""):
+        j = getattr(self, "dk", None) and self.dk["job"]
+        if not j:
+            return
+        hit = (slot is not None and slot == j["slot"]) or (k is not None and j["kind"] == "save" and k == j["k"])
+        if hit:
+            self._bad(f"{what}: slot {slot} / buffer {k} while the disk {j['kind']} of slot {j['slot']} runs (stop it first)")
+
+    def _disk_write(self, path, kind, name, a, b, aux, pieces, segs=()):
+        fmt = self.dk["fmt"]
+        hs = [fmt.xxh64(p) for p in pieces]
+        hb = fmt.header_bytes(len(segs), len(pieces))
+        offs = fmt.piece_offsets(hb, [len(p) for p in pieces])
+        r = int(os.path.basename(os.path.dirname(os.path.dirname(path)))[1:])
+        head = fmt.pack_header(self.dk["vkey"], self.world, r, kind, name, a, b, aux, b"\x01" * 16, list(segs),
+                               [(1, o, len(p), struct.pack("<Q", h)) for o, p, h in zip(offs, pieces, hs)], time.time())
+        fmt.write_atomic(path, [(0, head)] + list(zip(offs, pieces)))
+        return fmt.xxh64(b"".join(struct.pack("<Q", h) for h in hs))
+
+    def disk_save(self, slot, k, q, point, aux, segs):
+        self._rec("disk_save", (slot, k, q, point, aux, list(segs)))
+        if self.dk["job"]:
+            self._bad("disk_save while a job runs")
+        e, s, S, fmt = self.ck[k], self.slots[slot], self.dk["S"], self.dk["fmt"]
+        if not e or e["slot"] != slot or e["q"] != q or len(segs) != q // S or q > len(s.toks):
+            self._bad(f"disk_save: buffer {k} ({e and (e['slot'], e['q'])}) is not slot {slot}'s at {q}")
+        made, err = [], ""
+        for r in self._disk_ranks():
+            if r in self.disk_fail:
+                err = f"rank {r}: {self.disk_fail.pop(r)}"
+                continue
+            refs = []
+            for j, base in enumerate(segs):
+                rows = self._disk_rows(s, j * S, (j + 1) * S, r)
+                dg = fmt.xxh64(struct.pack("<Q", fmt.xxh64(rows)))
+                f = os.path.join(self._disk_dir(r, "seg"), fmt.seg_file(bytes.fromhex(base), dg))
+                if not os.path.exists(f):
+                    self._disk_write(f, fmt.KIND_SEG, bytes.fromhex(base), j * S, (j + 1) * S, dg, [rows])
+                    made.append(f)
+                refs.append((bytes.fromhex(base), dg))
+            ckb = json.dumps(e["dr"]).encode()
+            f = os.path.join(self._disk_dir(r, "pt"), point + ".kv")
+            self._disk_write(f, fmt.KIND_POINT, bytes.fromhex(point), q // S * S, q, aux,
+                             [self._disk_rows(s, q // S * S, q, r), ckb], refs)
+            made.append(f)
+        self.dk["job"] = {"kind": "save", "slot": slot, "k": k, "q": q, "polls": 0, "ok": not err, "err": err,
+                          "made": made, "bytes": sum(os.path.getsize(f) for f in made)}
+
+    def disk_load(self, dst, q, point, aux, ids, nsegs):
+        self._rec("disk_load", (dst, q, point, aux, len(ids), nsegs))
+        if self.dk["job"]:
+            self._bad("disk_load while a job runs")
+        d, S, fmt = self.slots[dst], self.dk["S"], self.dk["fmt"]
+        if d.toks or d.chunks:
+            self._bad(f"disk_load: slot {dst} not reset before")
+        self._map([(dst, q)], f"disk_load slot {dst}")  # (KV pool full: before anything changed)
+        probe = _Slot()
+        probe.extend(list(ids[:q]))
+        err, dr = "", None
+        for r in self._disk_ranks():
+            pt = os.path.join(self._disk_dir(r, "pt"), point + ".kv")
+            h = fmt.read_header(pt)
+            if h is None:
+                err = f"rank {r}: point missing or damaged"
+                break
+            if (h["vkey"], h["world"], h["rank"], h["name"].hex(), h["a"], h["b"], h["aux"]) != \
+                    (self.dk["vkey"], self.world, r, point, q // S * S, q, aux) or len(h["segs"]) != nsegs:
+                err = f"rank {r}: point header differs"
+                break
+            parts = [(pt, h, q // S * S, q)] + [(os.path.join(self._disk_dir(r, "seg"), fmt.seg_file(b, g)), None, j * S,
+                                                (j + 1) * S) for j, (b, g) in enumerate(h["segs"])]
+            for path, hh, a, b in parts:
+                hh = hh or fmt.read_header(path)
+                if hh is None:
+                    err = f"rank {r}: {os.path.basename(path)} missing or damaged"
+                    break
+                with open(path, "rb") as f:
+                    raw = f.read()
+                got = [raw[o:o + n] for _, o, n, _ in hh["pieces"]]
+                if any(fmt.xxh64(g) != struct.unpack("<Q", x[3][:8])[0] for g, x in zip(got, hh["pieces"])):
+                    err = f"rank {r}: a piece's hash differs (damaged)"
+                    break
+                if got[0] != self._disk_rows(probe, a, b, r):
+                    err = f"rank {r}: rows of another text"
+                    break
+                if hh is h:
+                    dr = json.loads(got[1].decode())
+            if err:
+                break
+        self.dk["job"] = {"kind": "load", "slot": dst, "q": q, "polls": 0, "ok": not err, "err": err, "ids": list(ids[:q]),
+                          "dr": dr, "made": [], "bytes": 0}
+
+    def disk_poll(self):
+        self._rec("disk_poll", ())
+        j = self.dk["job"] if getattr(self, "dk", None) else None
+        if not j:
+            return (0, {}, "")
+        j["polls"] += 1
+        if j["polls"] < self.disk_delay:
+            return (1, {}, "")
+        self.dk["job"] = None
+        info = {"kind": 1.0 if j["kind"] == "save" else 2.0, "seconds": 0.001, "bytes": float(j["bytes"] or 1),
+                "written": float(j["bytes"]), "ram": 0.0}
+        if j["kind"] == "save":
+            if not j["ok"]:
+                for f in j["made"]:
+                    with contextlib.suppress(OSError):
+                        os.remove(f)
+            return (2 if j["ok"] else 3, info, j["err"])
+        if j["ok"]:
+            s = self.slots[j["slot"]]
+            s.extend(j["ids"])
+            s.dr = list(j["dr"])
+            self.seqs.pop(j["slot"], None)
+        else:
+            self.dk["job"] = None
+            self.reset(j["slot"])
+        return (2 if j["ok"] else 3, info, j["err"])
+
+    def disk_cancel(self):
+        self._rec("disk_cancel", ())
+        j = self.dk["job"] if getattr(self, "dk", None) else None
+        if not j:
+            return False
+        self.dk["job"] = None
+        for f in j["made"]:
+            with contextlib.suppress(OSError):
+                os.remove(f)
+        if j["kind"] == "load":
+            self.reset(j["slot"])
+        return True
+
+    def _disk_refs(self, r):
+        fmt, refs = self.dk["fmt"], {}
+        for f in os.listdir(self._disk_dir(r, "pt")):
+            h = fmt.read_header(os.path.join(self._disk_dir(r, "pt"), f)) if f.endswith(".kv") else None
+            if h is not None:
+                refs[f[:-3]] = {fmt.seg_file(b, g) for b, g in h["segs"]}
+        return refs
+
+    def disk_forget(self, points):
+        self._rec("disk_forget", (list(points),))
+        if self.dk["job"]:
+            return -1
+        n = 0
+        for r in self._disk_ranks():
+            for p in points:
+                with contextlib.suppress(OSError):
+                    os.remove(os.path.join(self._disk_dir(r, "pt"), p + ".kv"))
+                    n += 1
+            used = set().union(*self._disk_refs(r).values()) if self._disk_refs(r) else set()
+            for f in os.listdir(self._disk_dir(r, "seg")):
+                if f not in used:
+                    os.remove(os.path.join(self._disk_dir(r, "seg"), f))
+                    n += 1
+        return n
+
+    def disk_reconcile(self, keep):
+        self._rec("disk_reconcile", (list(keep),))
+        if self.dk["job"]:
+            return -1
+        drop = set()
+        for r in self._disk_ranks():
+            for f in os.listdir(self._disk_dir(r, "pt")):
+                if f.endswith(".tmp") or f[:-3] not in keep:
+                    drop.add(f[:-3] if f.endswith(".kv") else f)
+            for sub in ("pt", "seg"):
+                for f in os.listdir(self._disk_dir(r, sub)):
+                    if f.endswith(".tmp"):
+                        os.remove(os.path.join(self._disk_dir(r, sub), f))
+        return self.disk_forget(sorted(x for x in drop if not x.endswith(".tmp")))
+
+    def disk_hash(self, slot, k, q):
+        s = self.slots[self.ck[k]["slot"] if k >= 0 else slot]
+        dr = self.ck[k]["dr"] if k >= 0 else s.dr[:q]
+        return (hex(_mix(s.ph[q])), json.dumps(dr), q * 8)
+
+    def disk_stats(self):
+        return {"points": float(len(os.listdir(self._disk_dir(0, "pt"))))}
+
     # ---- tests -----------------------------------------------------------------------------------------------------
     def tokens(self, s):
         return list(self.slots[s].toks)
@@ -885,4 +1199,6 @@ class FakeEngine:
                 cnt[c] = cnt.get(c, 0) + 1
         if cnt != self.ref:
             self._bad(f"pool books: maps {len(cnt)} chunks, the books {len(self.ref)}")
+        if self.glp or self.bias:  # (*opt* tok_lp / logit_bias: turned off when their request left the slot)
+            self._bad(f"tok_lp left on {sorted(self.glp)}, logit_bias left on {sorted(self.bias)}")
         return len(self.ref), self.total
