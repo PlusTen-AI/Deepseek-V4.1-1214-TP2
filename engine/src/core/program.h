@@ -33,6 +33,13 @@
 //          (PColl::window) cutting the bytes.
 //   cuts   graph parts cut before the given layers (GraphCache parts): each part ends with every side stream joined and
 //          the prefetches joined.
+//   async  (decode / verify; PMode::async) a main collective whose PColl::async holds is issued with a ticket (P075's
+//          comm stream) and joined on main right before the first of: a later main call that conflicts with it (its
+//          op's and its collective's named buffers), the fork of a side op that conflicts (a P672-chained one: the
+//          collective stays plain), the next collective the plan issues (before that op's collective, after its run —
+//          never two transport calls in flight: e.g. Comm::ar_rows needs none open), its part's end. Inside a capture each
+//          such call ends with a cut on the comm stream (PComm::async_cut): no kernel gets two programmatic in-edges.
+//          The same calls on the same operands, only main's wait moves: bitwise the plain plan.
 //   lanes  (one prefill sequence) the table cut into segments at every collective (the op's, and the SP gathers below)
 //          and at every kWhole op; a segment runs lane by lane (each lane a sub-step: the model's launch sees
 //          PCtx::lane), every collective asynchronous (a ticket), joined only before the first call that touches its
@@ -94,6 +101,9 @@ class PComm {
     return gather_rows(p, np, M, s, async);
   }
   virtual void join(int ticket, cudaStream_t s) = 0;
+  // PMode::async: while on, an asynchronous call issued inside a stream capture ends with a non-kernel node on its comm
+  // stream (Comm::async_cut) — a stand-in without one ignores it
+  virtual void async_cut(bool on) { (void)on; }
   // XX_OP_TRACE (measurement, dev): a point of stream s in the collectives' trace (Comm::mark, XX_COMM_TRACE) — a
   // stand-in without one ignores it
   virtual void mark(const char* what, int i, cudaStream_t s) { (void)what, (void)i, (void)s; }
@@ -109,6 +119,7 @@ class CommP final : public PComm {  // the engine's: Comm (P075 tickets, P261 / 
   int gather_rows(const AgPiece* p, int np, int M, cudaStream_t s, bool async) override;
   int exchange_rows(const AgPiece* p, int np, int M, cudaStream_t s, bool async) override;
   void join(int t, cudaStream_t s) override { c_.join(t, s); }
+  void async_cut(bool on) override { c_.async_cut(on); }
   void mark(const char* what, int i, cudaStream_t s) override { c_.mark(what, i, s); }
 
  private:
@@ -156,6 +167,11 @@ struct PColl {
   // e.g. a kCustom call whose work a lanes plan does with the table's other ops (a fused all-reduce + boundary in decode
   // steps: the lanes keep the op's own all-reduce and the boundary op). Default false: every plan as before
   bool dec_only = false;
+  // decode plans with PMode::async (build_dec; header: the async pass): issued with a ticket while this returns true
+  // when the plan is built (plans are keyed by the patch state; null: never — plain), joined where the pass says. The
+  // buffers the op and its collective name are what its join waits for; one that names none is joined before the next
+  // collective (or its part's end): its readers must come after that. Lanes plans never read it
+  std::function<bool()> async;
 };
 struct POp {
   std::string name;
@@ -196,6 +212,7 @@ struct POp {
 
 struct PMode {
   bool sides = false, l2pf = false, sp = false;
+  bool async = false;            // decode / verify: the async pass (header) — PColl::async picks the collectives
   int nside = 3;                 // side streams used (≤ Program::kMaxSides)
   std::vector<int> cuts;         // graph parts: their first layers (increasing, 0 < L < nlayers)
   const Lanes* lanes = nullptr;  // prefill lanes (null / empty: none)

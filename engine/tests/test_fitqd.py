@@ -127,6 +127,8 @@ def main():
     ap.add_argument("--glu", action="store_true", help="P1412 at Muse Glimmer's gate ‖ up only (bits, ms) + the decode "
                     "cache's cost")
     ap.add_argument("--relu2c", action="store_true", help="P1413 at Mistral 5 Flash's shared / dense w1 only (bits, ms)")
+    ap.add_argument("--a8d", action="store_true", help="P1440 gemm8d only: == the A8 contract (host int8 GEMM, exact) "
+                    "at M 1 … 64, every piece size, xr / xh, fp32 / bf16 / acc out, and the a8d rule (decode kind)")
     a = ap.parse_args()
     sys.path.insert(0, a.fitq2)
     import fitq2 as F2
@@ -142,6 +144,10 @@ def main():
         sys.exit(1 if bad else 0)
     if a.relu2c:
         relu2c_test(X, bad)
+        print("PASS" if not bad else "FAIL:\n  " + "\n  ".join(bad))
+        sys.exit(1 if bad else 0)
+    if a.a8d:
+        a8d_test(X, F2, gen, bad)
         print("PASS" if not bad else "FAIL:\n  " + "\n  ".join(bad))
         sys.exit(1 if bad else 0)
     if a.m5f_pf:
@@ -422,6 +428,135 @@ def rand_lin(code, K, N, ro=128):
     so = (torch.randint(0, 2, (N,), device="cuda") * 2 - 1).half() if ro > 1 else torch.empty(0, dtype=torch.half,
                                                                                             device="cuda")
     return st, sr, si, so, K * N * W * 4 / 256 + N * 4
+
+
+def a8_contract(L, x, xform):
+    """the A8 contract's y [M, N] fp32 (fitq_dense.h: block-128 operand of x_rot (xr) or xh, exact int8 block sums, fma
+    chains a K1024 split, the splits' sum, − c8 · S, the epilogue) on the host — main()'s A8 section's arithmetic"""
+    M, K, N = x.shape[0], L.K, L.N
+    xr = (fwht_f32((x.float().cpu().numpy() * L.si.float().cpu().numpy()[None, :]).astype(np.float32)) *
+          KHAD).astype(np.float32)
+    xa = xr if xform == "xr" else xr.astype(np.float16).astype(np.float32)
+    xb = xa.reshape(M, K // 128, 128)
+    amax = np.maximum(np.abs(xb).max(-1), np.float32(1e-8)).astype(np.float32)
+    inv = (np.float32(127.0) / amax).astype(np.float32)
+    ar = np.rint((xb * inv[..., None]).astype(np.float32)).astype(np.int64)
+    sr_ = (amax / np.float32(127.0)).astype(np.float32)
+    sa = ar.sum(-1)
+    ch = np.zeros((M, 32), np.float32)
+    for kb in range(K // 128):
+        ch[:, kb % 32] = fma32(sr_[:, kb], sa[:, kb].astype(np.float32), ch[:, kb % 32])
+    for i in range(5):
+        ch = (ch + ch[:, np.arange(32) ^ (1 << i)]).astype(np.float32)
+    Sr = ch[:, 0]
+    q8 = L.q - 128 if L.wide else L.q
+    c8 = np.float32(L.c - 128 if L.wide else L.c)
+    acc = np.einsum("mbk,bkn->mbn", ar.astype(np.float64), q8.reshape(K // 128, 128, N).astype(np.float64))
+    acc32 = acc.astype(np.float32)  # (exact: |acc| < 2^24)
+    tot = np.zeros((M, N), np.float32)
+    for sp in range((K + 1023) // 1024):
+        t = np.zeros((M, N), np.float32)
+        for kb in range(8 * sp, min(8 * sp + 8, K // 128)):
+            t = fma32(acc32[:, kb, :], sr_[:, kb:kb + 1], t)
+        tot = (tot + t).astype(np.float32)
+    v = fma32(-c8, Sr[:, None], tot)
+    z = (v * (L.sr.cpu().numpy() * np.float32(L.unit)).astype(np.float32)[None, :]).astype(np.float32)
+    if L.rot_out > 1:
+        z = ((fwht_f32(z) * KHAD).astype(np.float32) * L.so.float().cpu().numpy()[None, :]).astype(np.float32)
+    return z
+
+
+def a8d_test(X, F2, gen, bad):
+    """P1440 gemm8d (force 40, pieces of 8 / 4 / 2 column tiles and the rule) == the A8 contract (exact host int8 GEMM)
+    at M 1 … 64, the operand from x_rot (a8_xr) and from xh; bf16 / acc / ldy out == the fp32 call's; FitqModel::a8d's
+    rule (A8 off, a decode-kind call of a small linear) == the same contract"""
+    shapes = [("fq5", 1280, 512, 128), ("fq5", 1536, 384, 128), ("fq5", 5632, 256, 128), ("fq6", 5632, 384, 128),
+              ("fq3p5", 1536, 256, 128), ("fq5", 768, 256, 128), ("fq5p5", 2048, 384, 128), ("fq4", 3072, 256, 128)]
+    Ms = (1, 2, 3, 8, 9, 16, 17, 28, 32, 33, 48, 64)
+    for code, K, N, ro in shapes:
+        L = Lin(F2, code, K, N, ro, gen)
+        x = (torch.randn(64, K, generator=gen) * 2).bfloat16().cuda()
+        tag = f"{code} {K}→{N}"
+        for xform in ("xr", "xh"):
+            X.set_a8_xr(xform == "xr")
+            z = a8_contract(L, x, xform)
+            d8 = []
+            X.set_model(True, True)
+            for M in Ms:
+                for ct, pfa, pre in ((0, -1, -1), (8, -1, -1), (4, -1, -1), (2, -1, -1), (8, 16, 1), (4, 16, 0),
+                                     (2, 0, 1)):
+                    X.test_a8d(ct), X.test_a8d_cfg(pfa, pre)
+                    X.force(40)
+                    y = X.linear(*L.args(), x[:M], 0, None, 0, True, 0).cpu().numpy()
+                    if not np.array_equal(y, z[:M]):
+                        d8.append(f"M {M} ct {ct} pfa {pfa} pre {pre} ({int((y != z[:M]).sum())} differ, "
+                                  f"max {np.abs(y - z[:M]).max():.3g})")
+            X.test_a8d(0), X.test_a8d_cfg(-1, -1)
+            for M in (4, 17, 64):  # the other outputs: == the fp32 call's values
+                X.force(40)
+                zt = torch.from_numpy(z[:M])
+                if not torch.equal(X.linear(*L.args(), x[:M], 1, None, 0, True, 0).cpu(), zt.bfloat16()):
+                    d8.append(f"M {M} bf16 out")
+                y0 = torch.randn(M, N, generator=gen).cuda()
+                if not torch.equal(X.linear(*L.args(), x[:M], 2, y0, 0, True, 0).cpu(), y0.cpu() + zt):
+                    d8.append(f"M {M} acc out")
+                if not torch.equal(X.linear(*L.args(), x[:M], 0, None, 0, True, 2 * N).cpu()[:, :N], zt):
+                    d8.append(f"M {M} ldy")
+            # the rule: A8 off, P1440 on — a decode-kind call of this (small) linear is A8 by gemm8d
+            X.set_model(True, False)
+            X.set_a8d(True)
+            X.force(0)
+            for M in (1, 4, 16, 28):
+                y = X.linear(*L.args(), x[:M], 0, None, 0, True, 0).cpu().numpy()
+                if not np.array_equal(y, z[:M]):
+                    d8.append(f"rule M {M}")
+            X.set_a8d(False)
+            if d8:
+                bad.append(f"{tag} gemm8d {xform}: {d8[:6]}")
+            print(f"{tag:22s} gemm8d {xform}: {'= the A8 contract (M 1 … 64, pieces 8 / 4 / 2 / rule, modes, a8d rule)' if not d8 else d8[:6]}",
+                  flush=True)
+        X.set_a8_xr(True)
+        X.force(0)
+    # P1440 members: fitq_linear_n of two marked linears on one x / σ_in (the latent up's halves) == each its own A8
+    # call; and a marked linear with an unmarked one (each its own call: the A8 one A8, the other A16)
+    L1, L2 = Lin(F2, "fq5", 1536, 384, 128, gen), Lin(F2, "fq5", 1536, 256, 128, gen)
+    L2.si = L1.si
+    x = (torch.randn(64, 1536, generator=gen) * 2).bfloat16().cuda()
+    dm = []
+    for M in (1, 4, 9, 17, 28, 33, 64):
+        X.set_model(True, True), X.set_a8d(False), X.force(40)
+        refs = [X.linear(*L.args(), x[:M], 1, None, 0, True, 0).cpu() for L in (L1, L2)]
+        X.set_model(True, False), X.set_a8d(True), X.set_dk(True), X.force(0)
+        ys = X.linear_n([L1.st, L2.st], [L1.sr, L2.sr], [L1.si, L2.si], [L1.so, L2.so], L1.cv, L1.unit, 128,
+                        [x[:M], x[:M]], 0, False, None)
+        if len(ys) != 2 or not all(torch.equal(y.cpu(), r) for y, r in zip(ys, refs)):
+            dm.append(f"M {M}" + (" not taken" if len(ys) != 2 else ""))
+    X.set_a8d(False), X.set_dk(False), X.force(0)
+    if dm:
+        bad.append(f"a8d members: {dm}")
+    print(f"fq5 1536→384 ‖ 256 a8d members: {'= each A8 call (M 1 … 64)' if not dm else dm}", flush=True)
+    # P1441: the pair w1 → relu2c → w2 through the operand rows == w1's bf16 call (gemm8d), the relu2c pass (Flash's glue
+    # kernel), w2's call — every M, xr / xh
+    for K, H, N in ((1536, 512, 384), (5632, 384, 640)):
+        L1, L2 = Lin(F2, "fq5", K, H, 128, gen), Lin(F2, "fq5", H, N, 128, gen)
+        x = (torch.randn(64, K, generator=gen) * 2).bfloat16().cuda()
+        dp = []
+        for xform in ("xr", "xh"):
+            X.set_a8_xr(xform == "xr")
+            for M in (1, 4, 9, 17, 28, 33, 64):
+                X.set_model(True, True), X.set_a8d(False), X.set_a8p(False), X.force(40)
+                h = X.linear(*L1.args(), x[:M], 1, None, 0, True, 0)
+                h2 = X.relu2c_ref(h.contiguous(), 16.0, 0)[0]
+                ref = X.linear(*L2.args(), h2, 1, None, 0, True, 0).cpu()
+                X.set_model(True, False), X.set_a8d(True), X.set_a8p(True), X.force(0)
+                y = X.a8pair(L1.st, L1.sr, L1.si, L1.so, L2.st, L2.sr, L2.si, L2.so, L1.cv, L1.unit, x[:M], 16.0)
+                if y.numel() == 0 or not torch.equal(y.cpu(), ref):
+                    dp.append(f"{xform} M {M}" + (" not taken" if y.numel() == 0 else ""))
+        X.set_a8d(False), X.set_a8p(False), X.set_a8_xr(True), X.force(0)
+        if dp:
+            bad.append(f"a8p {K}→{H}→{N}: {dp}")
+        print(f"fq5 {K}→{H}→{N} a8p pair: {'= gemm8d w1 bf16 + relu2c + gemm8d w2 (M 1 … 64, xr / xh)' if not dp else dp}",
+              flush=True)
 
 
 def bench_spread(X, copies):

@@ -249,6 +249,7 @@ Comm::Comm(const Topo& t, size_t staging, int channels) : rank_(t.rank), world_(
     CUDA_CHECK(cudaStreamCreateWithPriority(&cs_, cudaStreamNonBlocking, hi));
     if (world_ > 2 && channels >= 2) CUDA_CHECK(cudaStreamCreateWithPriority(&cs2_, cudaStreamNonBlocking, hi));  // P714
     CUDA_CHECK(cudaEventCreateWithFlags(&ready_, cudaEventDisableTiming));
+    CUDA_CHECK(cudaEventCreateWithFlags(&cut_ev_, cudaEventDisableTiming));
     for (auto& e : done_) CUDA_CHECK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
   }
   std::fill(tr_rec_, tr_rec_ + kTickets, -1);
@@ -314,6 +315,7 @@ Comm::~Comm() {
   for (auto& e : done_)
     if (e) cudaEventDestroy(e);
   if (ready_) cudaEventDestroy(ready_);
+  if (cut_ev_) cudaEventDestroy(cut_ev_);
   if (cs_) cudaStreamDestroy(cs_);
   if (cs2_) cudaStreamDestroy(cs2_);
   cudaFree(scratch_);
@@ -565,6 +567,11 @@ int Comm::issue_async(cudaStream_t s, const std::function<void(cudaStream_t)>& f
   CUDA_CHECK(cudaStreamWaitEvent(cs, ready_, 0));
   if (r.e[0] >= 0) r.e[1] = tr_ev(cs);
   f(cs);
+  if (cut_) {  // async_cut (comm.h): in a capture, a non-kernel node as the comm stream's last before the ticket's event
+    cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
+    CUDA_CHECK(cudaStreamIsCapturing(cs, &st));
+    if (st == cudaStreamCaptureStatusActive) CUDA_CHECK(cudaEventRecordWithFlags(cut_ev_, cs, cudaEventRecordExternal));
+  }
   CUDA_CHECK(cudaEventRecord(done_[t], cs));
   if (r.e[0] >= 0) r.e[2] = tr_ev(cs), tr_rec_[t] = int(tr_.size()), tr_.push_back(r);
   open_[t] = true, n_open_++, tch_[t] = ch, n_ch_[ch]++;

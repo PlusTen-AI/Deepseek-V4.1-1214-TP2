@@ -24,6 +24,11 @@
 // outstanding, a plain collective also runs on the comm stream (then s waits for it): collectives keep their issue
 // order on the GPU — the transport takes one call at a time — and both ranks must issue the same calls in the same
 // order. With the patch off, *_async runs the plain collective on s and returns −1 (join(−1) does nothing).
+// async_cut(on) (core/program PMode::async: a decode plan's tickets inside a step graph): while on, an asynchronous
+// call issued while its comm stream is being captured ends with an external event-record node there (core/step.h
+// Sides::cut's form) before its ticket's event — the join on s and the comm stream's next call then take an ordinary
+// edge from it, never a second programmatic in-edge (P077's first kernel after the comm stream's previous call; a PDL
+// launch on s after the join). Eager, or off (the default): nothing added. No patch is read here: the caller sets it.
 //
 // P261 sp_resid — reduce_scatter_bf16: buf [world·n] bf16 (world partials of rows split in world parts): rank r's part
 // [r·n, (r+1)·n) ends as the all-reduce would leave it (world 2: the same bf16(float(a) + float(b)) of the same two
@@ -158,6 +163,7 @@ class Comm {
   void put(const ZcPut* p, int np, cudaStream_t s);
   int put_async(const ZcPut* p, int np, cudaStream_t s);
   void join(int ticket, cudaStream_t s);
+  void async_cut(bool on) { cut_ = on; }  // (above)
   void mark(const char* what, int i, cudaStream_t s);  // XX_COMM_TRACE (above); `what` a string literal
   bool rdma() const { return bool(rd_); }
   // the stall watch (another thread): the transport's call counts (Transport::stall_state; empty: NCCL only)
@@ -198,6 +204,8 @@ class Comm {
   int route_ = 1;                   // P714: 2 = gathers on channel 1
   bool rows_rdma_ = false;          // P716
   cudaEvent_t ready_ = nullptr, done_[kTickets] = {};
+  cudaEvent_t cut_ev_ = nullptr;  // async_cut's node
+  bool cut_ = false;
   bool open_[kTickets] = {};
   int next_ = 0, n_open_ = 0;
   int tch_[kTickets] = {}, n_ch_[2] = {};  // a ticket's channel, the tickets outstanding a channel (P714)

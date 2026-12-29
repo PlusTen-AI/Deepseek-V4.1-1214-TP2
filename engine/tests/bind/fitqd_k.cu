@@ -30,6 +30,12 @@ void fitqd_set_gluw(bool on) { g_fitqd_model.gluw = on; }  // (P1422)
 void fitqd_set_wt64(bool on, bool wcq) { g_fitqd_model.wt64 = on, g_fitqd_model.wcq = wcq; }  // (P1425 / P1426)
 void fitqd_set_whd(bool on) { g_fitqd_model.whd = on; }  // (P1430)
 #endif
+#if PLUS_FITQ_SWITCHES >= 7
+void fitqd_set_a8d(bool on) { g_fitqd_model.a8d = on; }  // (P1440)
+void fitqd_set_a8p(bool on) { g_fitqd_model.a8p = on; }  // (P1441)
+void fitqd_set_tune(bool on) { g_fitqd_model.tune = on; }  // (P900's kFitqA8 rows)
+void fitqd_tune_force(int fam, int v) { tune::g_force[fam] = v; }  // (tools/tune.py: −2 the rule, ≥ 0 a pick, −1 off)
+#endif
 
 // test_fitqd_dec.py --ws: the bytes of a call read as plain sequential streams (a warp a contiguous 16 KB run, 8 16-byte
 // loads a lane in flight, L1 bypassed) — the stream ceiling of a linear's bytes without FITQ's tile order

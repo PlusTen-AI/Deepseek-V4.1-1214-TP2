@@ -402,6 +402,9 @@ if COPY_SHARED and not hasattr(eng, "spec_round_copy"):
     qlog.warn("serve", "decode.copy_shared: this engine has no spec_round_copy — copies stay in rounds of one request")
 if sv["checkpoint_inside"] and not hasattr(eng, "fill_ckpt"):
     qlog.warn("serve", "server.checkpoint_inside: this engine has no fill_ckpt — a planned checkpoint ends the fill")
+if sv["checkpoint_resend"] and not (hasattr(eng, "last_save") and hasattr(eng, "last_load")):
+    qlog.warn("serve", "server.checkpoint_resend: this engine has no last_save / last_load — a resent prompt is read "
+                       "from its prompt-end checkpoint")
 if sv["checkpoint_last"] and not hasattr(eng, "ckpt_save_at"):
     qlog.warn("serve", "server.checkpoint_last: this engine has no ckpt_save_at — the prompt's last row runs alone")
 # [prefix] (diskcache.py): each rank's folder, its worker threads and pinned buffers before the pool sizes around them
@@ -459,7 +462,8 @@ sched = Scheduler(m, chat.eos, sv["slots"], sv["context"], sv["chunk"], think_en
                   ckpt_at_lcp=getattr(model, "CKPT_AT_LCP", False),
                   chunk_big=getattr(model, "CHUNK_BIG", 0), pack=bool(sv["prefill_pack"]),
                   ck_inside=bool(sv["checkpoint_inside"]), gather_ms=float(sv["prefill_gather_ms"]),
-                  ck_last=bool(sv["checkpoint_last"]),
+                  ck_last=bool(sv["checkpoint_last"]), ck_resend=bool(sv["checkpoint_resend"]),
+                  pack_pos=getattr(model, "PACK_MAX_POS", 0),
                   pack_rows=int(sv["prefill_pack_rows"]), gather_idle_ms=float(sv["prefill_gather_idle_ms"]),
                   decode_rounds=int(sv["decode_rounds"]), prediction=PRED, vocab=int(facts["vocab"]))
 if DISK:  # [prefix]: rank 0's books of the saved points (every rank's leftovers reconciled with them)

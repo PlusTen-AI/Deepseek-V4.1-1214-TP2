@@ -740,6 +740,9 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0, guide=None, v
         if getattr(sched, "ck_n", 0):  # P146 checkpoints: saved, not saved (no room), given back / saved over, thinned
             txt += "".join(f"# TYPE {names.METRIC}prefix_ckpt_{k} counter\n{names.METRIC}prefix_ckpt_{k}_total "
                            f"{getattr(sched, 'ck_' + k, 0)}\n" for k in ("saved", "skipped", "evicted", "thinned"))
+            if getattr(sched, "ck_ex", False):  # server.checkpoint_resend: requests placed on a resend checkpoint
+                txt += (f"# TYPE {names.METRIC}prefix_resend_hits counter\n"
+                        f"{names.METRIC}prefix_resend_hits_total {sched.ex_hits}\n")
         if getattr(sched, "disk", None) is not None:  # [prefix]: saves, restores, failures, points and bytes on disk
             txt += sched.disk.metrics(names.METRIC)
         if METRICS is not None:  # MODEL: the model's own lines (e.g. names an earlier release of it exported)

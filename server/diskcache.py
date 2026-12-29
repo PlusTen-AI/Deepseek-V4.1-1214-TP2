@@ -166,9 +166,10 @@ class DiskCache:
     def _point_of(self, s):
         """slot s's newest checkpoint as a save → (q, buffer, point hex, aux, seg hexes), or None (nothing to save:
         none, shorter than MIN_TOKENS, image / video rows below it, its next token unknown)"""
-        if not s.ck:
+        ck = [kv for kv in s.ck.items() if kv[0] not in s.ex]  # (server.checkpoint_resend's: its own prompt only)
+        if not ck:
             return None
-        k, (q, _) = max(s.ck.items(), key=lambda kv: kv[1][0])
+        k, (q, _) = max(ck, key=lambda kv: kv[1][0])
         if q < MIN_TOKENS or (not self.at_lcp and q >= len(s.hist)) or any(r < q for r in s.media):
             return None
         key = (len(s.hist), q, k, s.salt)

@@ -28,6 +28,9 @@
   --whd  P1430 fitq_whd (the fq6 head, rot_out 1, by gemm_wc pieces at ≤ 40 rows): bits at TP2 / TP1 head widths, M 1 …
          40, fp32 out == the decode kernel; then (with --time) cold µs off (the rule: the decode kernel / the prompt GEMM)
          / on
+  --flat item A's table (one run): every Glimmer TP2 and Flash TP2 dense shape (and both heads) — bits of the Glimmer
+         flag set == the decode kernel at M 1 … 64, then cold µs and ×floor by M for Flash's flags today (dk) and the
+         Glimmer set (P1401 … P1430); results/runs/2026-12-29-mg15-spd/u9-flat.log
   --m5f  Mistral 5 Flash's TP2 trunk shapes (M5F_CASES, Flash's flag set: dk on, dk64 / dk128 / dcs / dsw off): P1406 /
          P1411 / both on (force 0) == the decode kernel (force 1, dk off) at M 1 … 32 (fp32 / bf16 / acc out,
          fitq_linear_n), then (with --time) cold µs a call of dk alone / +dkf / +dws / both at M 4 / 16 (Flash's c1 / c4
@@ -84,7 +87,11 @@ def main():
     ap.add_argument("--wcko", action="store_true", help="gemm_wc (force 32): its stream's knockouts (2 the stream with "
                     "the consumers' hand-off and the A copies, 3 no A copies, 4 no consumers, 5 neither) at M 8 / 32, "
                     "then its cold µs at M 1 … 56 — every case, cold")
+    ap.add_argument("--flat", action="store_true", help="item A's bits + µs table (Glimmer + Flash shapes)")
     ap.add_argument("--whd", action="store_true", help="P1430 fitq_whd bits (and --time: its cold µs)")
+    ap.add_argument("--a8d", action="store_true", help="P1440 gemm8d at Flash's small TP2 shapes: bits == the decode "
+                    "kernel's A8 (force 1) by piece size, then (with --time) cold µs: A16 today / A8 today (quant_k + "
+                    "dec_k) / gemm8d by piece size, against the floor")
     ap.add_argument("--wt64", action="store_true", help="P1425 / P1426 bits (and --time: their cold µs)")
     ap.add_argument("--wseq", action="store_true", help="P1421 fitq_wseq bits (and --time: its cold µs)")
     ap.add_argument("--wide", action="store_true", help="P1420 fitq_dkw bits (and --time: its cold µs)")
@@ -112,6 +119,18 @@ def main():
         bad = [] if a.no_bits else whd_bits(X)
         if a.time and not bad:
             whd_time(X)
+        print("PASS" if not bad else "FAIL:\n  " + "\n  ".join(bad[:40]))
+        sys.exit(1 if bad else 0)
+    if a.a8d:
+        bad = [] if a.no_bits else a8d_bits(X)
+        if a.time and not bad:
+            a8d_time(X)
+        print("PASS" if not bad else "FAIL:\n  " + "\n  ".join(bad[:40]))
+        sys.exit(1 if bad else 0)
+    if a.flat:
+        bad = [] if a.no_bits else flat_bits(X)
+        if a.time and not bad:
+            flat_time(X)
         print("PASS" if not bad else "FAIL:\n  " + "\n  ".join(bad[:40]))
         sys.exit(1 if bad else 0)
     if a.wt64:
@@ -695,6 +714,180 @@ def whd_time(X):
               flush=True)
         del L
         torch.cuda.empty_cache()
+
+
+# item A (name, code, K, members' N, rot_out, Ms) — Glimmer TP2 rank shapes, Flash TP2 rank 0 (M5F_CASES) and both heads
+FLAT_G_M = (1, 4, 8, 16, 24, 32, 40, 48, 56, 64)
+FLAT_F_M = (1, 2, 4, 8, 16, 22, 32)
+FLAT_CASES = ([("g." + n, c, K, Ns, 128, FLAT_G_M) for n, c, K, Ns in CASES] +
+              [("g.gu", "fq4", 6656, (9984, 9984), 128, FLAT_G_M), ("g.head", "fq6", 6656, (101024,), 1, FLAT_G_M)] +
+              [("f." + n, c, K, Ns, 128, FLAT_F_M) for n, c, K, Ns in M5F_CASES] +
+              [("f.head", "fq6", 5632, (131072,), 1, FLAT_F_M)])
+
+
+def flat_flags(X, arm):
+    """'flash': Flash's FitqModel today (dk alone); 'glim': Glimmer's (P1401 … P1430)"""
+    if arm == "flash":
+        m5f_flags(X, True, False, False)
+        X.set_dkw(False), X.set_wseq(False), X.set_gluw(False), X.set_wt64(False, False), X.set_whd(False)
+        return
+    glim_flags(X, True, True)
+    X.set_wseq(True), X.set_gluw(True), X.set_wt64(True, True), X.set_whd(True)
+
+
+def flat_bits(X):
+    """the Glimmer set (force 0) == the decode kernel (force 1, dk off), bf16 out, every member"""
+    bad = []
+    for name, code, K, Ns, ro, ms in FLAT_CASES:
+        cv, W, c, unit, wide = CODES[code]
+        L = [rand_lin(code, K, N, ro) for N in Ns]
+        x = (torch.randn(64, K) * 2).bfloat16().cuda()
+        for M in ms:
+            glim_flags(X, False, False)
+            X.force(1)
+            refs = [X.linear(l[0], l[1], l[2], l[3], cv, unit, ro, x[:M], 1, None, 0, True, 0).cpu() for l in L]
+            flat_flags(X, "glim")
+            X.force(0)
+            if len(L) > 1:
+                ys = X.linear_n([l[0] for l in L], [l[1] for l in L], [l[2] for l in L], [l[3] for l in L], cv, unit,
+                                ro, [x[:M]] * len(L), 0, False, None)
+                if not ys:  # (not taken: each member alone)
+                    ys = [X.linear(l[0], l[1], l[2], l[3], cv, unit, ro, x[:M], 1, None, 0, True, 0) for l in L]
+            else:
+                ys = [X.linear(L[0][0], L[0][1], L[0][2], L[0][3], cv, unit, ro, x[:M], 1, None, 0, True, 0)]
+            if not all(torch.equal(y.cpu(), o) for y, o in zip(ys, refs)):
+                bad.append(f"flat {name} {code} M {M}")
+        X.force(0)
+        flat_flags(X, "flash")
+        glim_flags(X, False, False)
+        print(f"bits flat {name:10s} {code} {K}→{'/'.join(map(str, Ns))}: M {ms[0]} … {ms[-1]} "
+              f"{'= the decode kernel' if not any(f' {name} ' in b for b in bad) else 'DIFFERS'}", flush=True)
+        del L
+        torch.cuda.empty_cache()
+    return bad
+
+
+def flat_time(X):
+    """cold µs a call (set) and ×floor (237 GB/s) by M: arms flash / glim (Flash shapes both, Glimmer's glim)"""
+    for name, code, K, Ns, ro, ms in FLAT_CASES:
+        cv, W, c, unit, wide = CODES[code]
+        gb = sum(K * N * W * 4 / 256 + N * 4 for N in Ns)
+        G = max(3, math.ceil(1.0e9 / gb))
+        L = [rand_lin(code, K, N, ro) for _ in range(G) for N in Ns]
+        n = len(Ns)
+        args = ([l[0] for l in L], [l[1] for l in L], [l[2] for l in L], [l[3] for l in L], n, cv, unit, ro)
+        fl = gb / 237e9 * 1e3
+        arms = ("flash", "glim") if name.startswith("f.") else ("glim",)
+        X.force(0)
+        r = []
+        for M in ms:
+            x = torch.randn(M, K, device="cuda").bfloat16()
+            t = []
+            for arm in arms:
+                flat_flags(X, arm)
+                t.append(X.bench_n(*args, x, n > 1, 0, max(12, 2 * G)))
+            r.append(f"M {M:2d} " + " / ".join(f"{v * 1e3:.1f}" for v in t) + " (" +
+                     " / ".join(f"{v / fl:.2f}" for v in t) + "×)")
+        flat_flags(X, "flash")
+        glim_flags(X, False, False)
+        print(f"time flat {name:10s} {code} {K}→{'/'.join(map(str, Ns))} (G {G}; µs {' / '.join(arms)}): " +
+              " · ".join(r) + f"  floor {fl * 1e3:.1f} µs", flush=True)
+        del L
+        torch.cuda.empty_cache()
+
+
+# P1440's shapes (Flash TP2 rank: the small split grids a8d takes) — name, code, K, N
+A8D_CASES = [("gdp.wo", "fq5", 1280, 5632), ("moe.up", "fq5", 1536, 5632), ("moe.uph", "fq5", 1536, 2816),
+             ("moe.down", "fq5", 5632, 1536), ("moe.dh", "fq5", 5632, 768), ("dsa.iq", "fq6", 5632, 1024),
+             ("sh.w1", "fq5", 5632, 3584), ("sh.w2", "fq5", 3584, 5632)]
+A8D_M = (1, 4, 8, 16, 28)
+
+
+def a8d_bits(X):
+    """gemm8d (force 40) at every piece size == the decode kernel's A8 (force 1) at M 1 … 64, bf16 out, xh and xr"""
+    bad = []
+    for name, code, K, N in A8D_CASES:
+        cv, W, c, unit, wide = CODES[code]
+        L = rand_lin(code, K, N)
+        x = (torch.randn(64, K) * 2).bfloat16().cuda()
+        for xr in (False, True):
+            X.set_a8_xr(xr)
+            X.set_model(True, True)
+            for M in (1, 4, 7, 16, 28, 40, 64):
+                X.force(1)
+                ref = X.linear(L[0], L[1], L[2], L[3], cv, unit, 128, x[:M], 1, None, 0, True, 0).cpu()
+                for ct, pfa, pre in ((8, 0, 0), (4, 0, 0), (2, 0, 0), (8, 16, 1), (4, 16, 1), (4, 0, 1), (8, 16, 0)):
+                    X.test_a8d(ct), X.test_a8d_cfg(pfa, pre)
+                    X.force(40)
+                    y = X.linear(L[0], L[1], L[2], L[3], cv, unit, 128, x[:M], 1, None, 0, True, 0).cpu()
+                    if not torch.equal(y, ref):
+                        bad.append(f"a8d {name} xr {int(xr)} M {M} ct {ct} pfa {pfa} pre {pre}")
+        X.test_a8d(0), X.test_a8d_cfg(-1, -1), X.force(0), X.set_model(True, False), X.set_a8_xr(False)
+        print(f"bits a8d {name:8s} {code} {K}→{N}: M 1 … 64, ct 8 / 4 / 2, xh / xr "
+              f"{'= the decode kernel A8' if not any(f' {name} ' in b for b in bad) else 'DIFFERS'}", flush=True)
+        del L
+        torch.cuda.empty_cache()
+    return bad
+
+
+def a8d_time(X):
+    """cold µs a call by M: a16 (Flash's flags today: dk, dws, wseq, whd) · a8 (today's A8: quant_k + dec_k + fin_k) ·
+    gemm8d at pieces of 8 / 4 / 2 column tiles and its rule — and ×floor (237 GB/s)"""
+    for name, code, K, N in A8D_CASES:
+        cv, W, c, unit, wide = CODES[code]
+        gb = K * N * W * 4 / 256 + N * 4
+        warm = os.environ.get("A8D_WARM", "0") == "1"  # (one copy: the weights L2-resident, as after the engine's P350)
+        G = 1 if warm else max(3, math.ceil(1.0e9 / gb))
+        L = [rand_lin(code, K, N) for _ in range(G)]
+        args = ([l[0] for l in L], [l[1] for l in L], [l[2] for l in L], [l[3] for l in L], 1, cv, unit, 128)
+        fl = gb / 237e9 * 1e3
+        # (u1 measured a16 / a8 / d8 / d4 / d2 / rule: logs/unit-u1.log — the new arms only: rolling L2 prefetch 16
+        # tiles (p), the operand pre-pass (q)); warm: a16 against the p / pq forms
+        arms = ("a16", "d8p", "d4p", "d8pq", "d4pq") if warm else ("d8p", "d4p", "d8q", "d4q", "d8pq", "d4pq")
+        r = []
+        for M in A8D_M:
+            x = torch.randn(M, K, device="cuda").bfloat16()
+            t = []
+            for arm in arms:
+                m5f_flags(X, True, False, True)
+                X.set_wseq(True), X.set_whd(True)
+                X.set_model(True, arm != "a16")
+                X.test_a8d(0 if arm == "a16" else int(arm[1]))
+                X.test_a8d_cfg(16 if "p" in arm else 0, 1 if "q" in arm else 0)
+                X.force(0 if arm == "a16" else 40)
+                t.append(X.bench_n(*args, x, False, 0, 200 if warm else max(12, 2 * G)))
+            r.append(f"M {M:2d} " + " / ".join(f"{v * 1e3:.1f}" for v in t) + " (" +
+                     " / ".join(f"{v / fl:.2f}" for v in t) + "×)")
+        X.test_a8d(0), X.test_a8d_cfg(-1, -1), X.force(0), X.set_model(True, False)
+        print(f"time a8d{' warm' if warm else ''} {name:8s} {code} {K}→{N} (G {G}; µs {' / '.join(arms)}): " + " · ".join(r) +
+              f"  floor {fl * 1e3:.1f} µs", flush=True)
+        del L
+        torch.cuda.empty_cache()
+    # P1441: the shared expert's pair (sh.w1 5632 → 3584, relu2c, sh.w2 3584 → 5632) — three launches A16 (today) / three
+    # A8 (a8d) / two (a8p)
+    if os.environ.get("A8D_PAIR", "1") == "0":
+        return
+    cv, W, c, unit, wide = CODES["fq5"]
+    gb = 2 * (5632 * 3584 * W * 4 / 256) + 3584 * 4 + 5632 * 4
+    G = max(3, math.ceil(1.0e9 / gb))
+    P1 = [rand_lin("fq5", 5632, 3584) for _ in range(G)]
+    P2 = [rand_lin("fq5", 3584, 5632) for _ in range(G)]
+    pa = ([l[0] for l in P1], [l[1] for l in P1], [l[2] for l in P1], [l[3] for l in P1],
+          [l[0] for l in P2], [l[1] for l in P2], [l[2] for l in P2], [l[3] for l in P2], cv, unit)
+    fl = gb / 237e9 * 1e3
+    r = []
+    for M in A8D_M:
+        x = torch.randn(M, 5632, device="cuda").bfloat16()
+        t = []
+        for arm in ("a16", "a8d", "a8p"):
+            m5f_flags(X, True, False, True)
+            X.set_wseq(True), X.set_whd(True), X.set_model(True, False)
+            X.set_a8d(arm != "a16"), X.set_a8p(arm == "a8p"), X.force(0)
+            t.append(X.bench_a8pair(*pa, x, 16.0, arm == "a8p", max(12, 2 * G)))
+        r.append(f"M {M:2d} " + " / ".join(f"{v * 1e3:.1f}" for v in t) + " (" + " / ".join(f"{v / fl:.2f}" for v in t) + "×)")
+    X.set_a8d(False), X.set_a8p(False)
+    print(f"time a8p sh.w1+relu2c+sh.w2 (G {G}; µs a16 / a8d / a8p): " + " · ".join(r) + f"  floor {fl * 1e3:.1f} µs",
+          flush=True)
 
 
 def wt64_flags(X, on):

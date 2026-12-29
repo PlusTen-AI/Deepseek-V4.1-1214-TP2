@@ -22,6 +22,10 @@ Scenes:
   last     server.checkpoint_last: a lone prompt's last step reads its last row too, the prompt-end checkpoint saved
            after it by ckpt_save_at (no one-row LAST step) — the same tokens, drafts, checkpoints and resend restore as
            the step of the last row alone, draft rounds and plain decoding; a refused save leaves its buffer free
+  resend   server.checkpoint_resend: the same prompt sent again restores the state its LAST step left (last_load) and
+           draws its first token with no step — the same tokens and drafts, alone and after a packed LAST step; a prompt
+           that extends it is read as before
+  packpos  MODEL PACK_MAX_POS: a prompt longer than it never shares a call; the short ones with it still do
   b1       a long session in one slot (prefill chunks with checkpoints, P146) whose own checkpoints fill the pool: every
            turn is placed and continues its history; an edited turn restores a checkpoint
   b2       ckpt_restore and ckpt_share answering −1: the request is placed again and read from 0, the same tokens
@@ -256,7 +260,7 @@ class Run:
                  reserve=512, floor=4.0, decode_chunk=0, eng=None, mirror=None, world=2, poll_s=0.05, wait_s=30.0,
                  align=1, big=0, copy_shared=False, pack=False, inside=False, mtp=False, gather=0, gather_idle=0,
                  drounds=1, pred=0, hard=0.0, think_open=None, think_other=(), idle=0.0, think_answer=None,
-                 vocab=fake_engine.VOCAB, disk=None):
+                 vocab=fake_engine.VOCAB, disk=None, resend=False):
         self.eng = eng or FakeEngine("rank0", mtp=mtp)
         if self.eng.cfg is None:
             logit = max(slots * (block + 1), 64 if copy else 0)
@@ -274,7 +278,7 @@ class Run:
                            copy_shared=self.eng.cfg["logit_rows"] if copy_shared else 0, pack=pack,
                            ck_inside=inside, gather_ms=gather, gather_idle_ms=gather_idle, decode_rounds=drounds,
                            prediction=pred, think_open=think_open, think_other=think_other, think_answer=think_answer,
-                           vocab=vocab)
+                           vocab=vocab, ck_resend=resend)
         self.disk_ok = None
         if disk is not None:  # [prefix]: {root, vkey, gib, resident, tps} — main.py's start, on the fake's files
             import diskcache
@@ -2285,6 +2289,64 @@ def scene_last():
           f"refused save: {c.fin}, checkpoints {held}, free buffers {len(R.s.ck_free)} of 4")
 
 
+def scene_resend():
+    """server.checkpoint_resend: after a prompt's LAST step its state at the end is kept (last_save); the same prompt
+    sent again restores it (last_load) and draws its first token with no step — the same tokens and drafts (MTP-style
+    drafter) as reading it again, alone and from a packed LAST step; a prompt that extends it is read as before"""
+    P = chat(40, 91, 1)    # (one LAST step)
+    Q = chat(700, 92, 3)   # (fills, then a LAST step: chunk 512)
+    S = chat(60, 93, 1)
+    got = {}
+    for on in (False, True):
+        R = Run(slots=2, chunk=512, checkpoints=16, block=4, mtp=True, resend=on)
+        check(R.s.ck_ex == on, f"resend {on}: ck_ex {R.s.ck_ex}")
+        dr, f = [], R.eng._draft
+        R.eng._draft = lambda s_, last, n, extra=(): dr.append(f(s_, last, n, extra)) or dr[-1]
+        cs = [R.ask(x, 30, temp=0.8, seed=sd).wait() for x, sd in ((P, 3), (P, 3), (Q, 5), (Q, 5), (P + S[:9], 3))]
+        R.stop()
+        lasts = sum(1 for x in R.calls("step") if x[0] == iface.LAST)
+        got[on] = ([c.out for c in cs], dr)
+        hit = [c.r.reuse == "resent" and c.r.cached == len(c.r.prompt) for c in cs]
+        check(hit == [False, on, False, on, False] and lasts == (3 if on else 5) and
+              len(R.calls("last_load")) == (2 if on else 0),
+              f"resend {on}: hits {hit}, {lasts} LAST steps, {len(R.calls('last_load'))} last_load")
+    check(got[False][0] == got[True][0], f"resend: tokens differ ({[diff(x, y) for x, y in zip(*[got[o][0] for o in (0, 1)])]})")
+    check(got[False][1] == got[True][1], "resend: drafts differ")
+    # packed: two prompts read in one LAST step (prefill_pack, an idle burst), each resent alone
+    got = {}
+    for on in (False, True):
+        R = Run(slots=4, chunk=512, checkpoints=16, block=4, mtp=True, pack=True, gather_idle=60, resend=on)
+        a, b = R.ask(P, 20, temp=0.8, seed=7), R.ask(S, 20, temp=0.8, seed=8)
+        a.wait(), b.wait()
+        c, d = R.ask(S, 25, temp=0.8, seed=8).wait(), R.ask(P, 25, temp=0.8, seed=7).wait()
+        R.stop()
+        packed = [x for x in R.calls("step") if x[0] == iface.LAST and len(x[3]) == 2]
+        got[on] = [x.out for x in (a, b, c, d)]
+        check(len(packed) == 1 and [x.r.reuse == "resent" for x in (c, d)] == [on, on],
+              f"resend {on} packed: {len(packed)} packed LAST steps, reuse {c.r.reuse} / {d.r.reuse}")
+    check(got[False] == got[True], "resend packed: tokens differ")
+
+
+def scene_packpos():
+    """MODEL PACK_MAX_POS (server.prefill_pack): a prompt longer than it is read alone — never in a call of several
+    sequences — while the short ones that came with it still share theirs; tokens as without packing"""
+    A, B, C = chat(300, 95, 1), chat(100, 96, 1), chat(90, 97, 1)
+    got = {}
+    for pack in (False, True):
+        R = Run(slots=4, chunk=512, checkpoints=16, block=4, mtp=True, pack=pack, gather_idle=60)
+        R.s.pack_pos = 256
+        cs = [R.ask(x, 20, temp=0.8, seed=i) for i, x in enumerate((A, B, C))]
+        for c in cs:
+            c.wait()
+        R.stop()
+        got[pack] = [c.out for c in cs]
+        multi = [x for x in R.calls("step") + R.calls("fill") if len(x[3]) > 1]
+        a = cs[0].r.slot.i
+        check((len(multi) >= 1) == pack and all(a not in x[3] for x in multi),
+              f"packpos {pack}: {len(multi)} calls of several sequences {[x[3] for x in multi]}, the long one's slot {a}")
+    check(got[False] == got[True], "packpos: tokens differ")
+
+
 def _clock(log, slot, F=64):
     """a virtual clock over an engine log (a call costs F + its prompt rows; a decode round F) → the time slot's prompt
     gave its first token (its LAST step's end)"""
@@ -4212,7 +4274,7 @@ def scene_msgs():
               f"a cut call: closed with what went out, max_tokens ({sm['stop_reason']})")
 
 
-SCENES = {"align": scene_align, "big": scene_big, "same": scene_same, "pack": scene_pack, "packrows": scene_packrows, "gather": scene_gather, "inside": scene_inside, "last": scene_last, "b1": scene_b1, "b2": scene_b2, "e2": scene_e2, "place": scene_place,
+SCENES = {"align": scene_align, "big": scene_big, "same": scene_same, "pack": scene_pack, "packrows": scene_packrows, "gather": scene_gather, "inside": scene_inside, "last": scene_last, "resend": scene_resend, "packpos": scene_packpos, "b1": scene_b1, "b2": scene_b2, "e2": scene_e2, "place": scene_place,
           "forced": scene_forced, "forcedopen": scene_forcedopen, "header": scene_header, "grammar": scene_grammar, "drain": scene_drain, "world1": lambda: scene_world(1), "world3": lambda: scene_world(3),
           "world4": lambda: scene_world(4), "ckdraft": scene_ckdraft, "media": scene_media, "mfree": scene_mfree,
           "pred": scene_pred, "sse": scene_sse, "lp": scene_lp, "api": scene_api, "reclaim": scene_reclaim, "idlerecl": scene_idlerecl, "hard": scene_hard, "mem503": scene_mem503, "norecl": scene_noreclaim, "ckroom": scene_ckroom,

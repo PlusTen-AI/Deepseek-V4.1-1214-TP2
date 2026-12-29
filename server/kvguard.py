@@ -138,7 +138,9 @@ class KvGuard:
             dk = getattr(sched, "disk", None) if save else None
             if dk is not None:  # [prefix]: what goes back is saved first (its newest point), the request waiting
                 s = sched.slots[x] if kind else sched.ck_of[x]
-                if s.req is None and (kind or x == max(s.ck, key=lambda kk: s.ck[kk][0])) and dk.hold(sched, s):
+                if s.req is None and (kind or (x not in s.ex and x == max((kk for kk in s.ck if kk not in s.ex),
+                                                                          key=lambda kk: s.ck[kk][0]))) \
+                        and dk.hold(sched, s):
                     return False
             if kind:
                 sched._reset(sched.slots[x])
@@ -147,15 +149,25 @@ class KvGuard:
                 sched.ck_evicted += 1
         return True
 
-    def ckpt_room(self, sched, need, s, must=True, avoid=()):
+    def ckpt_room(self, sched, need, s, must=True, avoid=(), ex=False):
         """P146: slot s's new checkpoint's `need` chunks free beyond the running requests' promises — what the pool
         keeps gives them back as for a request, as many as it takes: (a) the chunk-end checkpoints, oldest first;
         must (a prompt-end one: before the last row, a planned point) then (b) the other idle slots' caches (with their
         checkpoints), least recently used first, and (c) the other slots' prompt-end checkpoints, least recently used
-        first. Never s's own, `avoid` (the buffer it saves over) or a running request's reservation → whether it fits"""
+        first. Never s's own, `avoid` (the buffer it saves over) or a running request's reservation → whether it fits.
+        ex (server.checkpoint_resend's checkpoint): only the other slots' resend checkpoints, least recently used first"""
         if not self.pool:
             return True
         while self.eng.kv_free() - self.promised(sched) < need:
+            if ex:
+                c = [(t, k) for k, t in sched.ck_t.items()
+                     if k not in avoid and sched.ck_of.get(k) not in (s, None) and k in sched.ck_of[k].ex]
+                if not c:
+                    return False
+                k = min(c)[1]
+                sched._ck_drop(sched.ck_of[k], k)
+                sched.ck_evicted += 1
+                continue
             c = [(sched.ck_t.get(k, 0.0), k) for k in sched.ck_mid
                  if k not in avoid and sched.ck_of.get(k) not in (s, None)]
             if not c and must:

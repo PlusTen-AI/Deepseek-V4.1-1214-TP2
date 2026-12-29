@@ -44,6 +44,12 @@ step's host arrays and picks the mode; `forward` becomes `prog.run(prog.plan(M, 
     second collective after it — main ops and side ops that fork after it (one forked before reads its own) —, inside
     its part (≤ 16 ranges; the window budget cuts the bytes).
   - `cuts` (P383): graph parts before the given layers; each part ends with every side stream and prefetch joined.
+  - `async` (decode / verify, `PMode::async`; the collectives whose `PColl::async` holds): issued with a P075 ticket,
+    joined on main before the first later main call that conflicts, the fork of a side op that conflicts (a P672-chained
+    one: kept plain), the next collective (never two transport calls in flight — `Comm::ar_rows` needs none open) or
+    the part's end; inside a capture each such call ends with a cut on the comm stream (`PComm::async_cut` →
+    `Comm::async_cut`: no kernel with two programmatic in-edges). A collective that names no buffers is joined before
+    the next collective: its readers must come after it. Default off (null predicate, flag false): plans as before.
   - conc rows (P530): `decode_path()` picks the decode plan for decode-kind steps; a side op also needs M ≤ `side_rows`.
   - `lanes` (P075 / P260): the table cut into segments at every collective (and SP gather) and every kWhole op; a
     segment runs lane by lane (each lane a sub-step: `PCtx::lane`), collectives asynchronous (tickets), joined only

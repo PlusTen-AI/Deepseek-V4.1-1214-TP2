@@ -27,6 +27,7 @@
 //            a producer warp's bulk copies into a shared-memory ring, consumer warps with the turned MMA; see its section
 //   gemm8w_k the A8 prefill GEMM: gemm_k's tile and chains, warp-specialized (a producer warpgroup stages a ring of 3
 //            blocks on mbarriers, the 8 consumer warps decode / multiply / scale without a CTA barrier in the loop)
+//   gemm8d   P1440 (FitqModel::a8d): A8 calls of ≤ 64 rows in one kernel (or a set) — see its section
 //   gemm8c_k gemm8w_k on the decode cache's fragments; gemm8r_k (P1410) persistent, warps of whole rows, the epilogue
 //            in registers, the members of a prompt chunk in one launch (FitqModel::pf_res SMs left free); gemm8r_k<true>
 //            (fitq_glu_n, P1412) a gate ‖ up pair with the SwiGLU in the epilogue
@@ -42,6 +43,7 @@
 #include <vector>
 
 #include "core/log.h"
+#include "core/tune.h"
 #include "kernels/expert/fmt_fitq.cuh"
 #include "kernels/fitq/fitq_dense.h"
 #include "kernels/latent/dev.cuh"
@@ -96,6 +98,13 @@ struct Args {
 // glue swiglu_f32 (muse's gate ‖ up epilogue) operation for operation
 __device__ __forceinline__ float glu_f32(float g, float u) {
   return __fmul_rn(__fdiv_rn(g, __fadd_rn(1.0f, expf(-g))), u);
+}
+// P1413: the clamped squared ReLU of a bf16 output h (kernels/gemm/gemm_fmt.cuh gk::relu2c, verbatim — Mistral's fork
+// mlp.py: c · tanh(h · ci) (tanhf = libdevice), max(0, ·) with NaN kept, squared; the caller rounds to bf16)
+__device__ __forceinline__ float relu2c_f(float h, float c, float ci) {
+  const float cl = __fmul_rn(c, tanhf(__fmul_rn(h, ci)));
+  const float r = cl != cl ? cl : fmaxf(cl, 0.f);
+  return __fmul_rn(r, r);
 }
 constexpr int kGluU = 3;  // (P1422) an epilogue mode past fmt_fitq.cuh's kF32 / kBF16 / kAcc
 __device__ __forceinline__ const uint8_t* a8_row(const Args& a, int r) {
@@ -1119,6 +1128,436 @@ void run_fk(const Mem* c, int n, int M, cudaStream_t st, void* ws) {
 bool fused(const FitqLin& w, int M) {
   const int sc = split_ctas(w);
   return !big(sc) && w.out <= kOut && (M <= 4 || (sc < 64 && M <= kRows));  // (fk_k: 128 counters a member)
+}
+
+// ---- P1440 fitq_a8d: A8 calls of 1 … 64 rows in one kernel (gemm8d) -------------------------------------------------
+// The A8 form of fitq_dense.h (block-128 operand, s8 × s8 int32 block sums, T_s = fma(fl(acc_b), s_b, ·) from +0 in each
+// K1024 split, v = ((+0 + T_0) + T_1) + …, v = fma(−c8, S, v), the epilogue) — dec_k<…, true>'s chains, so the same bits
+// as quant_k + dec_k (+ fin_k) — with no quant_k and no fin_k launch:
+//   · CTA = a 128-column block's piece of CT column tiles (Q = 8 / CT pieces a block) × one K1024 split; 8 warps =
+//     CT column tiles × KP = 8 / CT parts of the split's 128-blocks (contiguous runs, in order);
+//   · the warp's tiles of its blocks requested before griddepcontrol.wait (8 in registers), the CTA's k rows of the split
+//     L2-prefetched (bulk) all at once;
+//   · after the wait the rows' operand of the split's blocks into shared memory: quantized there (a warp a (row, block):
+//     quant_k's rotation and quant8 — xh, or the fp32 x_rot under FitqModel::a8_xr), the blocks' (s, Σa) to ws for the S
+//     sum (the piece q 0 of each (block, split): every block written before its column block's last CTA counts in);
+//   · the turned MMA (mma.m16n8k32 s8: A = a k32 pair of tiles' frag8 — 16 outputs —, B = 8 rows of the operand): ⌈M / 8⌉
+//     MMAs a k32 step, the block's 4 steps one exact int32 chain; the first part's warp folds its blocks into T in order,
+//     the later parts hold their blocks' sums in registers and continue T after the previous part hands it over (shared
+//     memory, KP − 1 turns): T's fma chain in block order, as dec_k;
+//   · T to ws z [S][M][out]; the column block's last CTA (an atomic count, fk_k's counters) sums the splits' T from +0
+//     in order (__ldcg), S = Σ_b s_b · fl(Σa_b) in quant_k's order (32 chains j over the blocks j, j + 32, … from +0, the
+//     xor butterfly 1 … 16, lane 0's) from ws, v = fma(−c8, S, v), the epilogue.
+// Same products in the same int32 chains, the same fma chain and sums: the same bits as the decode kernel's A8 form
+// (test_fitqd_dec.py --a8d: == force 1 at M 1 … 64, every output mode).
+namespace a8d {
+struct Args8 {
+  // members (fitq_linear_n: one in, one x and σ_in when the operand is the pre-pass's; else 1): t, s_row, sin, sout,
+  // unit, c8, in, out, M, ldx, ldy, S, omode, rot, x, y, z (the member's splits' T)
+  Args a[kMaxN];
+  float2* sab[kMaxN];  // [M][in/128] (s_b, fl(Σa_b)) a member
+  int c0[kMaxN + 1];   // the members' first CTAs
+  int n;
+  int* cnt;      // a counter a 128-column block, member i at cnt + 128 i (0 between calls)
+  int xr;        // FitqModel::a8_xr: the operand from rot128f's fp32 x_rot (else rot128's xh)
+  // P1441 fitq_a8p: the operand given as rows [a: in int8][(s_b, fl(Σa_b)): in / 128 float2] (null: x or rb8's)
+  const uint8_t* opb;
+  int opld;  // its row bytes
+  // P1441: the output as the next linear's operand rows (that layout; null: y) — the bf16 values (relu2c on them when
+  // act_c ≠ 0: P1413's operations) rotated by osin and quantized as quant_k would read them from a bf16 buffer
+  uint8_t* ob;
+  int obld;
+  const half* osin;
+  float act_c, act_ci;
+  // L2 prefetch: 0 the CTA's k rows of its split all at once before the wait; > 0 each warp its own tiles that many
+  // ahead of its register stream (rolling, as gemm_n's)
+  int pfa;
+};
+constexpr int kOpPad = 16;  // bytes past a row's operand in shared memory (the B loads: 8 rows, 4 lanes, no conflicts)
+template <int NJ, int CT>
+constexpr int mb() { return NJ <= 2 ? 3 : NJ <= 4 ? 2 : 1; }
+size_t smem(int NJ, int CT, int nt) {
+  const int KP = 8 / CT;
+  return size_t(8 * NJ) * (nt * 16 + kOpPad) + size_t(8 * NJ) * 8 * 4 + (KP > 1 ? size_t(CT) * NJ * 512 : 0);
+}
+int g_ct = 0;  // tests: the pieces' column tiles forced (8 / 4 / 2; 0 the rule)
+int g_pfa = -1, g_pre = -1;  // tests: the L2 prefetch (pfa) and the operand pre-pass (0 / 1) forced (−1: the rule)
+}  // namespace a8d
+// P1441: one row's 128 columns of block nb as the next linear's operand block nb — finish_store<kBF16, true>'s values,
+// bf16 as its store rounds them (P1413's relu2c on them when act_c ≠ 0), then quant_k's rotation of those bf16 values
+// (rot128 / rot128f's operations on the next σ_in) and quant8 → [a][(s, fl(Σa))] of row `row`
+__device__ __forceinline__ void a8d_out(const a8d::Args8& an, const Args& a, float (&v)[4], int lane, int row, int nb) {
+  const int col = nb * 128 + 4 * lane;
+  const float4 s = *reinterpret_cast<const float4*>(a.s_row + col);
+  v[0] = __fmul_rn(v[0], __fmul_rn(s.x, a.unit)), v[1] = __fmul_rn(v[1], __fmul_rn(s.y, a.unit));
+  v[2] = __fmul_rn(v[2], __fmul_rn(s.z, a.unit)), v[3] = __fmul_rn(v[3], __fmul_rn(s.w, a.unit));
+  fwht128(v, lane);
+  float so[4], si[4], h[4];
+  load4(a.sout + col, so);
+#pragma unroll
+  for (int j = 0; j < 4; ++j) v[j] = __fmul_rn(__fmul_rn(v[j], kHad), so[j]);
+#pragma unroll
+  for (int j = 0; j < 4; j += 2) {
+    __nv_bfloat162 w = __floats2bfloat162_rn(v[j], v[j + 1]);
+    if (an.act_c != 0.f) {
+      const float2 t = __bfloat1622float2(w);
+      w = __floats2bfloat162_rn(relu2c_f(t.x, an.act_c, an.act_ci), relu2c_f(t.y, an.act_c, an.act_ci));
+    }
+    const float2 t = __bfloat1622float2(w);
+    h[j] = t.x, h[j + 1] = t.y;
+  }
+  load4(an.osin + col, si);
+#pragma unroll
+  for (int j = 0; j < 4; ++j) h[j] = __fmul_rn(h[j], si[j]);
+  fwht128(h, lane);
+  if (an.xr) {
+#pragma unroll
+    for (int j = 0; j < 4; ++j) h[j] = __fmul_rn(h[j], kHad);
+  } else {
+    const float2 p = __half22float2(__floats2half2_rn(__fmul_rn(h[0], kHad), __fmul_rn(h[1], kHad)));
+    const float2 q = __half22float2(__floats2half2_rn(__fmul_rn(h[2], kHad), __fmul_rn(h[3], kHad)));
+    h[0] = p.x, h[1] = p.y, h[2] = q.x, h[3] = q.y;
+  }
+  float sc;
+  int sa;
+  const uint32_t pk = quant8(h, sc, sa);
+  uint8_t* o = an.ob + size_t(row) * an.obld;
+  reinterpret_cast<uint32_t*>(o)[nb * 32 + lane] = pk;
+  if (lane == 0) reinterpret_cast<float2*>(o + a.out)[nb] = make_float2(sc, float(sa));
+}
+template <int CODE, class XT, int CT, int NJ>
+__global__ void __launch_bounds__(kThreads, (a8d::mb<NJ, CT>())) gemm8d(const __grid_constant__ a8d::Args8 an) {
+  using FT = FTile<CODE>;
+  constexpr int VW = FT::VW, W = Code<CODE>::W, KP = 8 / CT, BW = (8 + KP - 1) / KP, PF = 8;
+  extern __shared__ __align__(16) uint8_t sm8[];
+  __shared__ int last;
+  int mi = 0;
+#pragma unroll
+  for (int j = 1; j < kMaxN; ++j)
+    if (j < an.n && int(blockIdx.x) >= an.c0[j]) mi = j;
+  const Args& a = an.a[mi];
+  float2* const sab = an.sab[mi];
+  int* const cnt = an.cnt + 128 * mi;
+  pdl_launch();  // (as gemm_n: the next op's weights requested under this grid's last wave)
+  constexpr int Q = 8 / CT;
+  const int NB = a.out / 128, per = NB * Q, bx = int(blockIdx.x) - an.c0[mi];
+  const int s = bx / per, rem = bx - s * per, nb = rem / Q, q = rem - nb * Q;  // (the short last split: the last CTAs)
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t4 = lane & 3;
+  const int ctl = warp % CT, kp = warp / CT, ct = nb * 8 + q * CT + ctl;
+  const int KT = a.in / 16, kt0 = s * 64, nt = min(64, KT - kt0), nbk = nt / 8;
+  const int bw0 = kp * nbk / KP, nbw = (kp + 1) * nbk / KP - bw0, ntw = nbw * 8;  // this warp's blocks of the split
+  const size_t ks = size_t(a.out / 16) * W;
+  const uint32_t* tp = a.t + size_t(kt0 + bw0 * 8) * ks + size_t(ct) * W;
+  uint32_t buf[PF][VW];
+#pragma unroll
+  for (int d = 0; d < PF; ++d)
+    if (d < ntw) FT::load(tp + size_t(d) * ks, lane, buf[d]);
+  const int pfa = an.pfa;
+  if (pfa == 0 && warp == 0) {  // the CTA's k rows of the split (its CT tiles each), all ahead
+    const uint32_t* rp = a.t + size_t(kt0) * ks + size_t(nb * 8 + q * CT) * W;
+    for (int i = lane; i < nt; i += 32) l2pf(rp + size_t(i) * ks, uint32_t(CT * W * 4));
+  } else if (pfa > 0) {  // the warp's tiles PF … PF + pfa − 1 (a lane a tile)
+    for (int i = PF + lane; i < min(ntw, PF + pfa); i += 32) l2pf(tp + size_t(i) * ks, uint32_t(W * 4));
+  }
+  const FLane<CODE> L(lane);
+  const int M = a.M, nkb = a.in / 128, OPS = nt * 16 + a8d::kOpPad;
+  uint8_t* opA = sm8;                                                      // [8 NJ][OPS]: the split's operand bytes
+  float* sS = reinterpret_cast<float*>(sm8 + size_t(8 * NJ) * OPS);        // [8 NJ][8]: its block scales
+  float* tS = sS + 8 * NJ * 8;                                             // [CT][NJ][4][32]: T handed over (KP > 1)
+  pdl_wait();
+  if (an.opb) {  // P1441: the previous call's operand rows — the split's bytes and the blocks' s
+    const int wpr = nt * 4;
+    for (int u = threadIdx.x; u < M * wpr; u += kThreads) {
+      const int r = u / wpr, w = u - r * wpr;
+      reinterpret_cast<uint32_t*>(opA + size_t(r) * OPS)[w] =
+          reinterpret_cast<const uint32_t*>(an.opb + size_t(r) * an.opld + kt0 * 16)[w];
+    }
+    for (int u = threadIdx.x; u < M * nbk; u += kThreads) {
+      const int r = u / nbk, b = u - r * nbk;
+      sS[r * 8 + b] = reinterpret_cast<const float2*>(an.opb + size_t(r) * an.opld + a.in)[kt0 / 8 + b].x;
+    }
+  } else if (a.rb8) {  // a given operand (rows [a | s | S]): the split's bytes and scales
+    const int wpr = nt * 4;
+    for (int u = threadIdx.x; u < M * wpr; u += kThreads) {
+      const int r = u / wpr, w = u - r * wpr;
+      reinterpret_cast<uint32_t*>(opA + size_t(r) * OPS)[w] = reinterpret_cast<const uint32_t*>(a8_row(a, r) + kt0 * 16)[w];
+    }
+    for (int u = threadIdx.x; u < M * nbk; u += kThreads) {
+      const int r = u / nbk, b = u - r * nbk;
+      sS[r * 8 + b] = *s8_at(a, r, kt0 / 8 + b);
+    }
+  } else {  // quant_k's operand of the split's blocks: a warp a (row, block)
+    for (int u = warp; u < M * nbk; u += kWarps) {
+      const int r = u / nbk, b = u - r * nbk, kb = kt0 / 8 + b;
+      const XT* xrow = static_cast<const XT*>(a.x) + size_t(r) * a.ldx;
+      float v[4];
+      if (an.xr) {
+        rot128f(xrow, a.sin, kb * 128, lane, v);
+      } else {
+        uint32_t h[2];
+        exl3::rot128(xrow, a.sin, kb * 128, lane, h);
+        const float2 p = __half22float2(*reinterpret_cast<const half2*>(&h[0]));
+        const float2 p2 = __half22float2(*reinterpret_cast<const half2*>(&h[1]));
+        v[0] = p.x, v[1] = p.y, v[2] = p2.x, v[3] = p2.y;
+      }
+      float sc;
+      int sa;
+      const uint32_t pk = quant8(v, sc, sa);
+      reinterpret_cast<uint32_t*>(opA + size_t(r) * OPS + b * 128)[lane] = pk;
+      if (lane == 0) {
+        sS[r * 8 + b] = sc;
+        if (q == 0) sab[size_t(r) * nkb + kb] = make_float2(sc, float(sa));
+      }
+    }
+  }
+  __syncthreads();
+  float T[NJ][4];
+#pragma unroll
+  for (int j = 0; j < NJ; ++j) T[j][0] = T[j][1] = T[j][2] = T[j][3] = 0.f;
+  int acc[KP > 1 ? BW : 1][NJ][4];  // (KP > 1, the later parts: their blocks' sums until T reaches them)
+  auto fold = [&](const int (&d)[NJ][4], int b) {  // T = fma(fl(acc_b), s_b(row), T) — dec_k's chain step
+#pragma unroll
+    for (int j = 0; j < NJ; ++j) {
+      const int n0 = 8 * j + 2 * t4;
+      const float s0 = n0 < M ? sS[n0 * 8 + b] : 0.f, s1 = n0 + 1 < M ? sS[(n0 + 1) * 8 + b] : 0.f;
+      T[j][0] = __fmaf_rn(float(d[j][0]), s0, T[j][0]), T[j][1] = __fmaf_rn(float(d[j][1]), s1, T[j][1]);
+      T[j][2] = __fmaf_rn(float(d[j][2]), s0, T[j][2]), T[j][3] = __fmaf_rn(float(d[j][3]), s1, T[j][3]);
+    }
+  };
+#pragma unroll
+  for (int bb = 0; bb < BW; ++bb) {
+    if (bb >= nbw) break;  // (warp-uniform)
+    const int b = bw0 + bb;
+    int d[NJ][4];
+#pragma unroll
+    for (int kk = 0; kk < 4; ++kk) {
+      const int i = bb * 8 + 2 * kk;
+      uint32_t e0, e1, f0, f1;
+      FT::frag8(buf[2 * kk], L, e0, e1);
+      FT::frag8(buf[2 * kk + 1], L, f0, f1);
+      if (i + PF < ntw) FT::load(tp + size_t(i + PF) * ks, lane, buf[2 * kk]);
+      if (i + 1 + PF < ntw) FT::load(tp + size_t(i + 1 + PF) * ks, lane, buf[2 * kk + 1]);
+      if (pfa > 0 && lane < 2 && i + lane + PF + pfa < ntw) l2pf(tp + size_t(i + lane + PF + pfa) * ks, uint32_t(W * 4));
+      const uint32_t af[4] = {e0, e1, f0, f1};  // (outputs g / g + 8 × k 4t4 … | 16 + 4t4 …: the turned A)
+      const int ko = b * 128 + kk * 32 + 4 * t4;
+#pragma unroll
+      for (int j = 0; j < NJ; ++j) {
+        const int n = 8 * j + g;
+        uint32_t bf[2] = {0u, 0u};
+        if (n < M) {
+          const uint8_t* p = opA + size_t(n) * OPS + ko;
+          bf[0] = *reinterpret_cast<const uint32_t*>(p), bf[1] = *reinterpret_cast<const uint32_t*>(p + 16);
+        }
+        if (kk == 0) exl3::mma8_0(d[j], af, bf);
+        else exl3::mma8(d[j], af, bf);
+      }
+    }
+    if (kp == 0) {
+      fold(d, b);
+    } else if constexpr (KP > 1) {
+#pragma unroll
+      for (int j = 0; j < NJ; ++j)
+#pragma unroll
+        for (int e = 0; e < 4; ++e) acc[bb][j][e] = d[j][e];
+    }
+  }
+  if constexpr (KP > 1) {  // T handed from part p − 1 to part p, in block order
+    float* th = tS + size_t(ctl) * NJ * 128 + lane;
+    for (int p = 1; p < KP; ++p) {
+      if (kp == p - 1)
+#pragma unroll
+        for (int j = 0; j < NJ; ++j)
+#pragma unroll
+          for (int e = 0; e < 4; ++e) th[(j * 4 + e) * 32] = T[j][e];
+      __syncthreads();
+      if (kp == p) {
+#pragma unroll
+        for (int j = 0; j < NJ; ++j)
+#pragma unroll
+          for (int e = 0; e < 4; ++e) T[j][e] = th[(j * 4 + e) * 32];
+#pragma unroll
+        for (int bb = 0; bb < BW; ++bb) {
+          if (bb >= nbw) break;
+          fold(acc[bb], bw0 + bb);
+        }
+      }
+      __syncthreads();
+    }
+  }
+  if (kp == KP - 1) {  // the split's T of the warp's column tile → z [s][row][col] (D: outputs g / g + 8, rows 2t4 / +1)
+    const int col = ct * 16 + g;
+    float* Z = a.z + size_t(s) * M * a.out + col;
+#pragma unroll
+    for (int j = 0; j < NJ; ++j) {
+      const int n0 = 8 * j + 2 * t4;
+      if (n0 < M) Z[size_t(n0) * a.out] = T[j][0], Z[size_t(n0) * a.out + 8] = T[j][2];
+      if (n0 + 1 < M) Z[size_t(n0 + 1) * a.out] = T[j][1], Z[size_t(n0 + 1) * a.out + 8] = T[j][3];
+    }
+  }
+  __threadfence();
+  __syncthreads();
+  if (threadIdx.x == 0) last = atomicAdd(cnt + nb, 1) == a.S * Q - 1;
+  __syncthreads();
+  if (!last) return;
+  __threadfence();  // the column block's other CTAs' T and (s, Σa) are visible
+  const size_t gs = size_t(M) * a.out;
+  Args e = a;
+  for (int r = warp; r < M; r += kWarps) {
+    const size_t at = size_t(r) * a.out + nb * 128 + 4 * lane;
+    float v[4] = {0.f, 0.f, 0.f, 0.f};
+    for (int sp = 0; sp < a.S; ++sp) {
+      const float4 p = __ldcg(reinterpret_cast<const float4*>(a.z + sp * gs + at));
+      v[0] = __fadd_rn(v[0], p.x), v[1] = __fadd_rn(v[1], p.y), v[2] = __fadd_rn(v[2], p.z), v[3] = __fadd_rn(v[3], p.w);
+    }
+    if (!a.rb8 && a.c8 != 0.f) {  // S from the blocks' (s, Σa): quant_k's chains and butterfly, lane 0's value
+      const float2* sp = an.opb ? reinterpret_cast<const float2*>(an.opb + size_t(r) * an.opld + a.in)
+                                : sab + size_t(r) * nkb;
+      float c = 0.f;
+      for (int kb = lane; kb < nkb; kb += 32) {
+        const float2 u = __ldcg(sp + kb);
+        c = __fmaf_rn(u.x, u.y, c);
+      }
+#pragma unroll
+      for (int m = 1; m < 32; m <<= 1) c = __fadd_rn(c, __shfl_xor_sync(~0u, c, m));
+      const float S = __shfl_sync(~0u, c, 0);
+#pragma unroll
+      for (int j = 0; j < 4; ++j) v[j] = __fmaf_rn(-a.c8, S, v[j]);
+      e.c8 = 0.f;  // (applied)
+    }
+    if (an.ob) a8d_out(an, e, v, lane, r, nb);
+    else epi(e, v, lane, r, nb * 128 + 4 * lane);
+  }
+  if (threadIdx.x == 0) cnt[nb] = 0;  // (the next call of this ws: every count from 0)
+}
+// P1440's operand pre-pass (gemm8d's calls past a few rows: one quantization a row instead of one a CTA): rows [a: in
+// int8][(s_b, fl(Σa_b)): in / 128 float2] — a warp a (row, block), quant_k's rotation and quant8 (the same bits); a
+// programmatic dependent that lets gemm8d launch at once (its weight stream before its own wait)
+template <class XT>
+__global__ void __launch_bounds__(256) quant_r(const XT* x, int ldx, const half* sin, int in, int M, uint8_t* op,
+                                               int opld, int xr) {
+  pdl_launch(), pdl_wait();
+  const int u = int(blockIdx.x) * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31, nkb = in / 128;
+  if (u >= M * nkb) return;
+  const int r = u / nkb, kb = u - r * nkb;
+  const XT* xrow = x + size_t(r) * ldx;
+  float v[4];
+  if (xr) {
+    rot128f(xrow, sin, kb * 128, lane, v);
+  } else {
+    uint32_t h[2];
+    exl3::rot128(xrow, sin, kb * 128, lane, h);
+    const float2 p = __half22float2(*reinterpret_cast<const half2*>(&h[0]));
+    const float2 p2 = __half22float2(*reinterpret_cast<const half2*>(&h[1]));
+    v[0] = p.x, v[1] = p.y, v[2] = p2.x, v[3] = p2.y;
+  }
+  float sc;
+  int sa;
+  const uint32_t pk = quant8(v, sc, sa);
+  uint8_t* o = op + size_t(r) * opld;
+  reinterpret_cast<uint32_t*>(o)[kb * 32 + lane] = pk;
+  if (lane == 0) reinterpret_cast<float2*>(o + in)[kb] = make_float2(sc, float(sa));
+}
+// the calls gemm8d takes: 1 … 64 rows, rot_out 128, out a multiple of 128 and ≤ dk's widths (128 counters a call)
+bool a8d_takes(const FitqLin& w, int M) { return M >= 1 && M <= 64 && w.rot_out > 1 && w.out % 128 == 0 && w.out <= kOut; }
+// FitqModel::a8d's linears (the linear alone, never M: its decode-kind rows are A8 at every M): the ones the model marks
+// (FitqLin::a8d) that gemm8d takes — rot_out 128, ≤ dk's widths
+bool a8d_shape(const FitqLin& w) { return w.a8d && w.rot_out > 1 && w.out % 128 == 0 && w.out <= kOut; }
+// the pieces' column tiles CT (tests: a8d::g_ct): 4 (two parts of the split's blocks a column tile) for the grids under
+// two waves of a CTA an SM from 4 rows, else 8 — cold unit µs, Flash TP2 (results/runs/2026-12-29-fitq-a8dec
+// logs/unit-u1 / u2): gdp.wo M 4 / 8 / 16 25.3 / 26.3 / 29.0 (CT 8 28.0 / 30.0 / 34.8), the indexer's wq_b 21.7 /
+// 22.5 / 28.4 (24.4 / 26.0 / 29.4); the shared w1 / w2 (168 / 176 CTAs) CT 8
+// (u3, the weights L2-resident as after the engine's P350 prefetch: gdp.wo M 1 CT 4 14.4 / CT 8 18.2, moe.up 16.3 /
+// 22.6 µs — the rule from 1 row)
+int a8d_ct(const FitqLin& w, int M) {
+  if (a8d::g_ct) return M > 32 ? 8 : a8d::g_ct;
+  if (M > 32) return 8;
+  return split_ctas(w) < 2 * sms() ? 4 : 8;
+}
+// the operand pre-pass (tests: a8d::g_pre): from 8 rows, and from 4 on the wide calls (≥ 2048 outputs) — one
+// quantization a row instead of one a CTA (unit u2: gdp.wo M 16 29.0 against 36.1, the shared w1 M 4 59.2 / 63.5);
+// below, each CTA its own rows (the pre-pass launch costs more: the latent down half M 1 15.5 / 24.7)
+bool a8d_pre(const FitqLin& w, int M) {
+  return a8d::g_pre >= 0 ? a8d::g_pre == 1 : M >= 8 || (M >= 4 && w.out >= 2048);
+}
+// P1441 fitq_a8p: a pair w1 → w2 (w1's outputs w2's inputs) through the operand rows — both a8d's linears at M
+bool a8p_takes(const FitqLin& w1, const FitqLin& w2, int M) {
+  const FitqModel m = fitq_model();
+  return m.a8d && m.a8p && a8d_shape(w1) && a8d_shape(w2) && a8d_takes(w1, M) && a8d_takes(w2, M) && w1.out == w2.in;
+}
+size_t a8d_op_ld(int in) { return al16(size_t(in) + size_t(in / 128) * 8); }  // a pre-pass operand row
+size_t a8d_ws_bytes(const FitqLin& w, int M) {  // the splits' T, the (s, Σa) pairs, the pre-pass operand rows
+  M = std::min(M, 64);
+  return al16(size_t(nsplit(w.in)) * M * w.out * 4) + al16(size_t(M) * (w.in / 128) * 8) + size_t(M) * a8d_op_ld(w.in);
+}
+// members b[0 … n) (one code and in; n > 1: one x, ldx and σ_in — fitq_linear_n's set) as one gemm8d launch (the
+// operand pre-pass once for all); ws: each member's T and (s, Σa) in turn, then the pre-pass rows
+template <class XT>
+void run_a8d_n(const Args* b, int n, int code, int M, cudaStream_t st, void* ws, bool xr, const a8d::Args8* ex = nullptr) {
+  a8d::Args8 an{};
+  if (ex) an = *ex;  // (P1441's operand in / out fields: n 1)
+  char* p = static_cast<char*>(ws);
+  int ctas = 0, outs = 0;
+  FitqLin w{};
+  w.in = b[0].in;
+  for (int i = 0; i < n; ++i) outs += b[i].out;
+  w.out = outs;  // (the rule and the table: the launch's Σ out)
+  int CT = a8d_ct(w, M);
+  FitqLin w0 = w;
+  w0.out = b[0].out;
+  bool pre = !an.opb && !b[0].rb8 && a8d_pre(w0, M);  // (x given: the operand pre-pass by the rule — a member's width)
+  // P900 tune (FitqModel::tune): the model's table row for this shape and M (CT + 10 · pre; tests' forcings first)
+  if (M <= 32 && !a8d::g_ct && a8d::g_pre < 0) {
+    const int pk = tune::pick(tune::kFitqA8, code, outs, w.in, 0, M, fitq_model().tune);
+    if (pk >= 0) CT = pk % 10, pre = !an.opb && !b[0].rb8 && pk >= 10;
+  }
+  for (int i = 0; i < n; ++i) {
+    an.a[i] = b[i];
+    an.a[i].z = reinterpret_cast<float*>(p);
+    p += al16(size_t(nsplit(b[i].in)) * M * b[i].out * 4);
+    an.sab[i] = reinterpret_cast<float2*>(p);
+    p += al16(size_t(M) * (b[i].in / 128) * 8);
+    an.c0[i] = ctas, ctas += (b[i].out / 128) * (8 / CT) * nsplit(b[i].in);
+  }
+  an.c0[n] = ctas, an.n = n;
+  an.cnt = counters(ws);
+  an.xr = xr ? 1 : 0;
+  const Args& base = b[0];
+  const int NJ = cdiv(M, 8), nt = std::min(64, base.in / 16);
+  // the L2 prefetch: each warp's tiles 16 ahead (unit u2 against all rows at once: gdp.wo M 1 24.2 / 31.1, moe.up 27.7 /
+  // 33.4, moe.dh 15.5 / 17.9 µs — tests: g_pfa)
+  an.pfa = a8d::g_pfa >= 0 ? a8d::g_pfa : 16;
+  if (pre) {
+    uint8_t* op = reinterpret_cast<uint8_t*>(p);
+    const int ld = int(a8d_op_ld(base.in)), units = M * (base.in / 128);
+    launch(quant_r<XT>, dim3(cdiv(units, 8)), dim3(256), 0, st, static_cast<const XT*>(base.x), base.ldx, base.sin,
+           base.in, M, op, ld, an.xr);
+    an.opb = op, an.opld = ld;
+  }
+  by_code(code, [&](auto cc) {
+    constexpr int Cd = decltype(cc)::value;
+    auto go = [&](auto ctv, auto njv) {
+      constexpr int C = decltype(ctv)::value, J = decltype(njv)::value;
+      const size_t sm = a8d::smem(J, C, nt);
+      launch(gemm8d<Cd, XT, C, J>, dim3(ctas), dim3(kThreads), sm, st, an);
+    };
+    if (NJ > 4) go(std::integral_constant<int, 8>{}, std::integral_constant<int, 8>{});
+    else if (CT == 8) {
+      if (NJ == 1) go(std::integral_constant<int, 8>{}, std::integral_constant<int, 1>{});
+      else if (NJ == 2) go(std::integral_constant<int, 8>{}, std::integral_constant<int, 2>{});
+      else if (NJ == 3) go(std::integral_constant<int, 8>{}, std::integral_constant<int, 3>{});
+      else go(std::integral_constant<int, 8>{}, std::integral_constant<int, 4>{});
+    } else if (CT == 4) {
+      if (NJ == 1) go(std::integral_constant<int, 4>{}, std::integral_constant<int, 1>{});
+      else if (NJ == 2) go(std::integral_constant<int, 4>{}, std::integral_constant<int, 2>{});
+      else if (NJ == 3) go(std::integral_constant<int, 4>{}, std::integral_constant<int, 3>{});
+      else go(std::integral_constant<int, 4>{}, std::integral_constant<int, 4>{});
+    } else {
+      if (NJ == 1) go(std::integral_constant<int, 2>{}, std::integral_constant<int, 1>{});
+      else if (NJ == 2) go(std::integral_constant<int, 2>{}, std::integral_constant<int, 2>{});
+      else if (NJ == 3) go(std::integral_constant<int, 2>{}, std::integral_constant<int, 3>{});
+      else go(std::integral_constant<int, 2>{}, std::integral_constant<int, 4>{});
+    }
+  });
 }
 
 // ---- P1406 fitq_dkf: the three-kernel form's finish in the GEMM ----------------------------------------------------
@@ -2593,13 +3032,6 @@ static_assert(SMEM <= kSmemBlock, "gemm8r smem");
 // P1412: a CTA's scratch — each consumer thread's 64 fp32 epilogue values of the gate's tile (8 column tiles × 2 × 4),
 // a value i of thread t at [i][t] (coalesced; written and read back by the same thread only)
 constexpr int kGluWs = 64 * c8k::NC;
-// P1413: the clamped squared ReLU of a bf16 output h (kernels/gemm/gemm_fmt.cuh gk::relu2c, verbatim — Mistral's fork
-// mlp.py: c · tanh(h · ci) (tanhf = libdevice), max(0, ·) with NaN kept, squared; the caller rounds to bf16)
-__device__ __forceinline__ float relu2c_f(float h, float c, float ci) {
-  const float cl = __fmul_rn(c, tanhf(__fmul_rn(h, ci)));
-  const float r = cl != cl ? cl : fmaxf(cl, 0.f);
-  return __fmul_rn(r, r);
-}
 // (glu_f32: above, beside Args)
 __device__ __forceinline__ void tile8(const Args8N& an, int t, int nrb, int per, int& mi, int& nb, int& m0) {
   const int grp = t / per, rb0 = grp * kGemmGroup, gs = min(kGemmGroup, nrb - rb0);
@@ -2954,6 +3386,18 @@ void init_once() {
       wt(std::integral_constant<int, 1>{}), wt(std::integral_constant<int, 2>{}), wt(std::integral_constant<int, 3>{});
       wt(std::integral_constant<int, 4>{}), wt(std::integral_constant<int, 5>{}), wt(std::integral_constant<int, 6>{});
       wt(std::integral_constant<int, 7>{}), wt(std::integral_constant<int, 8>{});  // (8: P1425)
+      auto a8 = [&](auto ctv, auto njv) {  // (P1440: NJ 8 past 48 KB)
+        constexpr int CT = decltype(ctv)::value, J = decltype(njv)::value;
+        opt((const void*)fdk::gemm8d<C, bf16, CT, J>, int(fdk::a8d::smem(J, CT, 64)));
+      };
+      using I1 = std::integral_constant<int, 1>;
+      using I2 = std::integral_constant<int, 2>;
+      using I3 = std::integral_constant<int, 3>;
+      using I4 = std::integral_constant<int, 4>;
+      using I8 = std::integral_constant<int, 8>;
+      a8(I8{}, I1{}), a8(I8{}, I2{}), a8(I8{}, I3{}), a8(I8{}, I4{}), a8(I8{}, I8{});
+      a8(I4{}, I1{}), a8(I4{}, I2{}), a8(I4{}, I3{}), a8(I4{}, I4{});
+      a8(I2{}, I1{}), a8(I2{}, I2{}), a8(I2{}, I3{}), a8(I2{}, I4{});
     };
     codes(std::integral_constant<int, 0x87>{}), codes(std::integral_constant<int, 0x8A>{});
     codes(std::integral_constant<int, 0x8C>{});
@@ -3118,9 +3562,19 @@ void run(const FitqLin& w, int kind, const XT* x, int M, int ldx, void* y, int l
   if (!ldy) ldy = w.out;
   if (ldy < w.out || ldy % 4) qlog::fail("fitq", "ldy %d for %d outputs", ldy, w.out);
   init_once();
-  const bool a8 = a8_for(kind);
+  const FitqModel fm = fitq_model();
+  // P1440 fitq_a8d: the decode kinds of its linears (fdk::a8d_shape) A8 too
+  const bool a8 = a8_for(kind) || (fm.a8d && kind != 1 && fdk::a8d_shape(w));
   if (a8 && !ws) qlog::fail("fitq", "A8 needs a workspace");
   Args a = args_of(w, M, ldx, y, ldy, omode, x);
+  // P1440: an A8 call of ≤ 64 rows by gemm8d (force 40: any A8 call it takes) — the decode kernel's A8 bits
+  if constexpr (std::is_same<XT, bf16>::value) {  // (fp32 x: the A8 path below)
+    if (a8 && fdk::a8d_takes(w, M) && ((g_force == 0 && fm.a8d) || g_force == 40)) {
+      by_code(w.code, [&](auto c) { a.c8 = c8<decltype(c)::value>(); });
+      fdk::run_a8d_n<XT>(&a, 1, w.code, M, s, ws, fm.a8_xr);
+      return;
+    }
+  }
   // P1430 fitq_whd: the head (rot_out 1, wider than dk takes) at ≤ 40 rows by P1421's gemm_wc sequence
   if (!a8 && ws && w.rot_out == 1 && w.out > fdk::kOut && (g_force == 0 || g_force == 34) && fitq_model().dk) {
     const fdk::Mem c{&w, x, ldx, y, ldy, omode};
@@ -3318,7 +3772,8 @@ void fitq_signs(const uint32_t* bits, int i0, int n, half* out) {
 
 size_t fitq_ws_bytes(const FitqLin& w, int M) {
   if (M <= 0) return 0;
-  return std::max({al16(size_t(M) * w.in * 2), op8_bytes(w, M) + part_bytes(w, M), fdk::ws_bytes(w, M)});
+  return std::max({al16(size_t(M) * w.in * 2), op8_bytes(w, M) + part_bytes(w, M), fdk::ws_bytes(w, M),
+                   fitq_model().a8d || g_force == 40 ? fdk::a8d_ws_bytes(w, M) : size_t(0)});  // (P1440 on: gemm8d's T and (s, Σa))
 }
 void fitq_linear(const FitqLin& w, int kind, const bf16* x, int M, int ldx, float* y, cudaStream_t s, void* ws, int ldy) {
   run(w, kind, x, M, ldx, y, ldy, kF32, s, ws);
@@ -3347,6 +3802,31 @@ bool fitq_linear_n(const FitqCall* c, int n, int kind, int M, cudaStream_t s, vo
   if (op) return false;  // (a given operand: prompt chunks only)
   const FitqModel m = fitq_model();
   if (!m.dk || m.a8 || !ws || n < 1 || n > fdk::kMaxN || kind < 0 || kind > 4 || M <= 0) return false;
+  // P1440: members A8 in the decode kinds — all of them (one code and in, one x and σ_in, bf16 out, ≤ 64 rows) as one
+  // gemm8d launch; a set with some A8 member and some not: each its own call
+  if (m.a8d) {
+    int na = 0;
+    for (int i = 0; i < n; ++i) na += c[i].w && fdk::a8d_shape(*c[i].w);
+    if (na) {
+      if (na != n) return false;
+      for (int i = 0; i < n; ++i) {
+        check(*c[i].w);
+        if (c[i].yf || !c[i].y || c[i].w->code != c[0].w->code || c[i].w->in != c[0].w->in || c[i].x != c[0].x ||
+            c[i].ldx != c[0].ldx || c[i].w->sin != c[0].w->sin || !fdk::a8d_takes(*c[i].w, M) || g_force != 0)
+          return false;
+      }
+      init_once();
+      Args b[fdk::kMaxN];
+      for (int i = 0; i < n; ++i) {
+        const int ldy = c[i].ldy ? c[i].ldy : c[i].w->out;
+        if (ldy < c[i].w->out || ldy % 4) qlog::fail("fitq", "ldy %d for %d outputs", ldy, c[i].w->out);
+        b[i] = args_of(*c[i].w, M, c[i].ldx, c[i].y, ldy, kBF16, c[i].x);
+        by_code(c[i].w->code, [&](auto cc) { b[i].c8 = c8<decltype(cc)::value>(); });
+      }
+      fdk::run_a8d_n<bf16>(b, n, c[0].w->code, M, s, ws, m.a8_xr);
+      return true;
+    }
+  }
   fdk::Mem mc[fdk::kMaxN];
   bool f32 = false;
   for (int i = 0; i < n; ++i) {
@@ -3379,6 +3859,11 @@ bool fitq_linear_n(const FitqCall* c, int n, int kind, int M, cudaStream_t s, vo
 size_t fitq_ws_bytes_n(const FitqLin* const* w, int n, int M) {
   size_t b = 0;
   for (int i = 0; i < n; ++i) b = std::max(b, fitq_ws_bytes(*w[i], M));
+  if (M > 0 && n <= fdk::kMaxN && (fitq_model().a8d || g_force == 40)) {  // (P1440: the members' gemm8d launch)
+    size_t a = 0;
+    for (int i = 0; i < n; ++i) a += fdk::a8d_ws_bytes(*w[i], M);
+    b = std::max(b, a);
+  }
   return M > 0 && n <= fdk::kMaxN ? std::max(b, fdk::ws_bytes_n(w, n, M)) : b;
 }
 // P1422 fitq_gluw (decode kinds): the pair through P1421's sequence — the gate's pieces (fp32 into c[0].yf), then the
@@ -3393,6 +3878,7 @@ bool glu_dec(const FitqCall* c, int M, bf16* y, int ldy, cudaStream_t s, void* w
     check(*c[i].w);
     if (c[i].w->in != c[0].w->in || c[i].w->out != c[0].w->out || c[i].w->rot_out == 1 || !fdk::takes(*c[i].w, M))
       return false;
+    if (fm.a8d && fdk::a8d_shape(*c[i].w)) return false;  // (P1440: A8 calls)
   }
   if ((c[0].ldy ? c[0].ldy : c[0].w->out) != ldy || ldy < c[0].w->out || ldy % 4) return false;
   const fdk::Mem mc[2] = {fdk::Mem{c[0].w, c[0].x, c[0].ldx, c[0].yf, ldy, kF32},
@@ -3411,6 +3897,36 @@ size_t fitq_ws_bytes_glu(const FitqLin& w, int M) { return M > 0 ? op8_bytes(w, 
 bool fitq_linear_relu2c(const FitqLin& w, int kind, const bf16* x, int M, int ldx, bf16* y, float c, cudaStream_t s,
                         void* ws, int ldy) {
   return kind == 1 && relu2c_1(w, x, M, ldx, y, ldy, c, s, ws);
+}
+bool fitq_a8p_takes(const FitqLin& w1, const FitqLin& w2, int kind, int M) {
+  return kind != 1 && g_force == 0 && fdk::a8p_takes(w1, w2, M);
+}
+size_t fitq_a8op_row_bytes(const FitqLin& w2) { return size_t(w2.in) + size_t(w2.in / 128) * 8; }
+void fitq_linear_a8o(const FitqLin& w1, const FitqLin& w2, int kind, const bf16* x, int M, int ldx, float c, void* op,
+                     int op_ld, cudaStream_t s, void* ws) {
+  check(w1), check(w2);
+  if (!ws || !op || !fitq_a8p_takes(w1, w2, kind, M) || op_ld % 16 || size_t(op_ld) < fitq_a8op_row_bytes(w2))
+    qlog::fail("fitq", "a8o: a pair it does not take (%d→%d→%d, M %d)", w1.in, w1.out, w2.out, M);
+  init_once();
+  Args a = args_of(w1, M, ldx, nullptr, w1.out, kBF16, x);
+  by_code(w1.code, [&](auto cc) { a.c8 = c8<decltype(cc)::value>(); });
+  fdk::a8d::Args8 ex{};
+  ex.ob = static_cast<uint8_t*>(op), ex.obld = op_ld, ex.osin = w2.sin;
+  ex.act_c = c, ex.act_ci = c != 0.f ? float(1.0 / double(c)) : 0.f;  // (fl(1/c): the separate pass's argument)
+  fdk::run_a8d_n<bf16>(&a, 1, w1.code, M, s, ws, fitq_model().a8_xr, &ex);
+}
+void fitq_linear_a8i(const FitqLin& w2, const FitqLin& w1, int kind, const void* op, int op_ld, int M, bf16* y, int ldy,
+                     cudaStream_t s, void* ws) {
+  check(w2);
+  if (!ldy) ldy = w2.out;
+  if (!ws || !op || !fitq_a8p_takes(w1, w2, kind, M) || ldy < w2.out || ldy % 4)
+    qlog::fail("fitq", "a8i: a pair it does not take (%d→%d, M %d)", w2.in, w2.out, M);
+  init_once();
+  Args a = args_of(w2, M, 0, y, ldy, kBF16, nullptr);
+  by_code(w2.code, [&](auto cc) { a.c8 = c8<decltype(cc)::value>(); });
+  fdk::a8d::Args8 ex{};
+  ex.opb = static_cast<const uint8_t*>(op), ex.opld = op_ld;
+  fdk::run_a8d_n<bf16>(&a, 1, w2.code, M, s, ws, fitq_model().a8_xr, &ex);
 }
 void fitq_init() { init_once(); }
 void fitq_dcache_init(size_t bytes, cudaStream_t s) {
@@ -3471,5 +3987,12 @@ void fitq_test_ring(int slots) { fdk::g_ring = slots; }
 void fitq_test_cfg(int mtb, int mb, int lv) { fdk::g_mtb = mtb, fdk::g_mb = mb, fdk::g_lv = lv; }
 void fitq_test_ws(int ko, int pfa) { fdk::g_wcko = ko, fdk::g_wcpfa = pfa; }
 void fitq_test_wcs(int pb) { fdk::g_wcs_pb = pb; }
+void fitq_test_a8d(int ct) { fdk::a8d::g_ct = ct; }
+void fitq_test_a8d_cfg(int pfa, int pre) { fdk::a8d::g_pfa = pfa, fdk::a8d::g_pre = pre; }
+int fitq_test_a8d_rule(int in, int out, int M) {  // (tools/tune.py: the rule's pick, CT + 10 · pre)
+  FitqLin w{};
+  w.in = in, w.out = out;
+  return fdk::a8d_ct(w, M) + (fdk::a8d_pre(w, M) ? 10 : 0);
+}
 
 }  // namespace PLUS_NS

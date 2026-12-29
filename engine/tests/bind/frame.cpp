@@ -11,6 +11,8 @@
 //   pre: embed (rep) · post: head (whole: logit rows → lm_head fp32)
 // One GPU (world 1): the collectives through a stand-in on its own comm stream (an all-reduce doubles its rows, a gather
 // copies this rank's part — real work, so a missing join changes bytes). TP2: Comm (tools/tp2.sh).
+// Cases dec.async / verify.async: dec / verify with the async pass (PMode::async; every collective's PColl::async
+// holds) — tickets joined before their first reader, the comm stream's calls cut inside the graph captures.
 #include <torch/extension.h>
 
 #include <cuda_runtime.h>
@@ -48,11 +50,13 @@ class Solo final : public PComm {  // world 1 stand-in (see the header)
     CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&lo, &hi));
     CUDA_CHECK(cudaStreamCreateWithPriority(&cs_, cudaStreamNonBlocking, hi));
     CUDA_CHECK(cudaEventCreateWithFlags(&ready_, cudaEventDisableTiming));
+    CUDA_CHECK(cudaEventCreateWithFlags(&cut_ev_, cudaEventDisableTiming));
     for (auto& e : done_) CUDA_CHECK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
   }
   ~Solo() override {
     cudaStreamSynchronize(cs_);
     for (auto& e : done_) cudaEventDestroy(e);
+    cudaEventDestroy(cut_ev_);
     cudaEventDestroy(ready_);
     cudaStreamDestroy(cs_);
   }
@@ -76,10 +80,12 @@ class Solo final : public PComm {  // world 1 stand-in (see the header)
   void join(int t, cudaStream_t s) override {
     if (t >= 0) CUDA_CHECK(cudaStreamWaitEvent(s, done_[t], 0));
   }
+  void async_cut(bool on) override { cut_ = on; }  // (Comm::async_cut's form)
 
  private:
   cudaStream_t cs_ = nullptr;
-  cudaEvent_t ready_ = nullptr, done_[64] = {};
+  cudaEvent_t ready_ = nullptr, done_[64] = {}, cut_ev_ = nullptr;
+  bool cut_ = false;
   int next_ = 0;
   int issue(cudaStream_t s, bool async, const std::function<void(cudaStream_t)>& f) {
     if (!async) return f(s), -1;
@@ -88,6 +94,11 @@ class Solo final : public PComm {  // world 1 stand-in (see the header)
     CUDA_CHECK(cudaEventRecord(ready_, s));
     CUDA_CHECK(cudaStreamWaitEvent(cs_, ready_, 0));
     f(cs_);
+    if (cut_) {
+      cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
+      CUDA_CHECK(cudaStreamIsCapturing(cs_, &st));
+      if (st == cudaStreamCaptureStatusActive) CUDA_CHECK(cudaEventRecordWithFlags(cut_ev_, cs_, cudaEventRecordExternal));
+    }
     CUDA_CHECK(cudaEventRecord(done_[t], cs_));
     return t;
   }
@@ -302,6 +313,7 @@ struct Toy {
       o.run = [=](const PCtx& c) { lin_forward(la[c.layer / 2].o, at(Y, c.r0, H), at(Z, c.r0, H), c.n, c.s); };
       o.weights = lin(&LA::o), o.pdl = pdl_lin();
       o.coll.kind = PColl::kAllReduce, o.coll.buf = bZ, o.coll.window = 1;
+      o.coll.async = [] { return true; };  // (the .async cases)
       A.push_back(o);
     }
     auto res = [&](const char* n, int bz, bf16* z) {
@@ -341,6 +353,7 @@ struct Toy {
       POp o = op("comb", {bE, bSH}, {bZ2}, Rows::kCols);
       o.run = [=](const PCtx& c) { add_bf16(at(E, c.r0, H), at(SH, c.r0, H), size_t(c.n) * H, at(Z2, c.r0, H), c.s); };
       o.coll.kind = PColl::kAllReduce, o.coll.buf = bZ2, o.coll.window = 0;
+      o.coll.async = [] { return true; };  // (the .async cases)
       A.push_back(o);
     }
     A.push_back(res("res2", bZ2, Z2));
@@ -357,6 +370,7 @@ struct Toy {
       o.run = [=](const PCtx& c) { lin_forward(lb[c.layer / 2].c, at(Q, c.r0, H), at(CAND, c.r0, CW), c.n, c.s); };
       o.weights = linb(&LB::c), o.pdl = pdl_lin(), o.own_first = true;
       o.coll.kind = PColl::kGather, o.coll.reads = {bCA}, o.coll.writes = {bCA2}, o.coll.window = 2;
+      o.coll.async = [] { return true; };  // (the .async cases)
       o.coll.pieces = [=](const PCtx& c, AgPiece* pc) {
         pc[0] = AgPiece{at(CAND, c.r0, CW), at(CAND2, c.r0, CW * world), CW * 2, (long long)CW * 2 * world, 0, CW * 2,
                         CW * 2};
@@ -386,6 +400,7 @@ struct Toy {
       o.run = [=](const PCtx& c) { lin_forward(lb[c.layer / 2].o, at(Y, c.r0, H), at(Z, c.r0, H), c.n, c.s); };
       o.weights = linb(&LB::o), o.pdl = pdl_lin();
       o.coll.kind = PColl::kAllReduce, o.coll.buf = bZ, o.coll.window = 1;
+      o.coll.async = [] { return true; };  // (the .async cases)
       Bk.push_back(o);
     }
     Bk.push_back(res("res1", bZ, Z));
@@ -408,6 +423,7 @@ struct Toy {
       o.run = [=](const PCtx& c) { lin_forward(lb[c.layer / 2].d, at(AX, c.r0, F), at(Z2, c.r0, H), c.n, c.s); };
       o.weights = linb(&LB::d), o.pdl = pdl_lin();
       o.coll.kind = PColl::kAllReduce, o.coll.buf = bZ2, o.coll.window = 0;
+      o.coll.async = [] { return true; };  // (the .async cases)
       Bk.push_back(o);
     }
     Bk.push_back(res("res2", bZ2, Z2));
@@ -476,7 +492,8 @@ struct Toy {
     std::vector<int> slots, rows, keep, lrows;
     bool verify;
   };
-  Case kase(const std::string& n) {
+  Case kase(const std::string& n0) {
+    const std::string n = asy(n0) ? n0.substr(0, n0.size() - 6) : n0;  // (dec.async / verify.async: dec / verify's)
     if (n == "dec") return Case{{0}, {1}, {}, {0}, false};
     if (n == "verify") {
       std::vector<int> l;
@@ -486,6 +503,7 @@ struct Toy {
     if (n == "prefill" || n == "prefill.wave") return Case{{3}, {1024}, {}, {0, 255, 256, 511, 512, 767, 768, 1023}, false};
     qlog::fail("toy", "case %s", n.c_str());
   }
+  static bool asy(const std::string& n) { return n.size() > 6 && n.compare(n.size() - 6, 6, ".async") == 0; }
   PMode mode(const std::string& n, bool derived) {
     PMode m;
     if (!derived) return m;
@@ -493,7 +511,7 @@ struct Toy {
       lanes.plan(M, 4, 128);
       m.lanes = &lanes, m.sp = world == 2, m.wave = n == "prefill.wave" ? 1 : 0;
     } else {
-      m.sides = true, m.l2pf = true, m.nside = 3, m.cuts = prog.auto_cuts(2, 1.0);
+      m.sides = true, m.l2pf = true, m.nside = 3, m.cuts = prog.auto_cuts(2, 1.0), m.async = asy(n);
     }
     return m;
   }

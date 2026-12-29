@@ -1302,7 +1302,15 @@ class Ctl:
                            f"{self.workers_txt()} · image {self.tag} · loading (the first start on a machine also "
                            "compiles the engine)")
         t0, gone = time.time(), {}
+        # MODEL (server/model.py START_PROGRESS, optional): rank 0's log lines of a long first-start step of the model's
+        # own, printed as they come; each new one restarts start_timeout's clock (none: nothing before ready)
+        prog, shown, t_last = getattr(model, "START_PROGRESS", None), 0, t0
         while self.health() != 200:  # any rank gone → all down
+            if prog:
+                new = self.screen(0, self.serve, pat=prog).splitlines()
+                if len(new) > shown:
+                    print("\n".join(new[shown:]), flush=True)
+                    shown, t_last = len(new), time.time()
             for r in self.ranks:
                 s = self.state(r, self.serve, unknown=True)
                 if s == "?":  # ssh did not answer: unknown, look again next round (start_timeout still bounds the wait)
@@ -1316,7 +1324,7 @@ class Ctl:
                     self.down(quiet=True)
                     qlog.fail("start", f"{self.node(r)}: rank {r} stopped ({s or 'gone'}) — {self.ranks_txt} "
                                        f"{'are' if self.world > 1 else 'is'} down; logs in {self.work[r]}/results/{self.logdir}/")
-            if time.time() - t0 > sv["start_timeout"]:
+            if time.time() - t_last > sv["start_timeout"]:
                 self.down(quiet=True)
                 qlog.fail("start", f"not ready in {sv['start_timeout']} s (server.start_timeout) — {self.ranks_txt} "
                                    f"{'are' if self.world > 1 else 'is'} down")

@@ -228,13 +228,14 @@ const Program::Plan& Program::plan(int M, const PMode& m0) {
   if (insts_.empty()) flatten();
   PMode m = m0;
   const bool lanes = m.lanes && !m.lanes->empty();
-  if (sync_mode()) m.sides = m.l2pf = false, m.cuts.clear();  // (lanes stay: the rows each call takes)
+  if (sync_mode()) m.sides = m.l2pf = m.async = false, m.cuts.clear();  // (lanes stay: the rows each call takes)
   std::vector<long> key{M, m.sides, m.l2pf, m.sp && lanes, m.nside, comm_ ? comm_->rank() : 0, long(m.cuts.size())};
   for (int c : m.cuts) key.push_back(c);
   key.push_back(lanes ? long(m.lanes->b.size()) : -1L);
   if (lanes)
     for (int x : m.lanes->b) key.push_back(x);
   if (lanes && m.wave > 0) key.push_back(-1000L - m.wave);  // (the wavefront order: its own plan; off — the key as before)
+  if (m.async && !lanes) key.push_back(-2000L);  // (the async pass: its own plan; off — the key as before)
   key.push_back(long(std::hash<std::string>{}(patch::active())));  // (op gates; tests switch patches in-process)
   for (auto& p : plans_)
     if (p->key == key) return *p;
@@ -343,6 +344,38 @@ std::unique_ptr<Program::Plan> Program::build_dec(int M, const PMode& m) {
   }
   std::vector<int> nxt(N + 1, -1);  // the next main call at or after a position
   for (int i = N - 1; i >= 0; i--) nxt[i] = !sid[i] && (insts_[i].op->run || con[i]) ? i : nxt[i + 1];
+  // the async pass (PMode::async, PColl::async): such a main collective takes a ticket, joined before position aj[i] —
+  // at its start (a conflicting main call, or the fork of a conflicting side op there) or, ac[i], right before that
+  // position's collective (the next one the plan issues); aj −1: at its part's end
+  std::vector<char> asy(N, 0), ac(N, 0);
+  std::vector<int> aj(N, -1), slot(N, -1);
+  for (int i = 0; i < N && m.async; i++) {
+    const PColl& c = insts_[i].op->coll;
+    if (!con[i] || sid[i] || !c.async || !c.async()) continue;
+    asy[i] = 1;
+    for (int q = i + 1; q < ps[part[i] + 1] && asy[i]; q++) {
+      bool at = !sid[q] && insts_[q].op->run && conflict(i, q);
+      for (int f : forks_at[q])
+        if (conflict(i, f)) {
+          at = true;
+          if (chained[f]) asy[i] = 0;  // (P672: its stream's fork came earlier — a join on main would not reach it)
+        }
+      if (at) {
+        aj[i] = q;
+        break;
+      }
+      if (!sid[q] && con[q]) {
+        aj[i] = q, ac[i] = 1;
+        break;
+      }
+    }
+  }
+  std::vector<std::vector<int>> aj_at(N), ac_at(N), a_end(np);
+  for (int i = 0; i < N; i++)
+    if (asy[i]) (aj[i] < 0 ? a_end[part[i]] : ac[i] ? ac_at[aj[i]] : aj_at[aj[i]]).push_back(i);
+  auto ajoin = [&](std::vector<It>& it, const std::vector<int>& v) {
+    for (int i : v) it.push_back(It{It::kJoin, i, 0, 0, -1, 0, slot[i]});
+  };
   auto pdl = [&](int i) { return i >= 0 && insts_[i].op->pdl && insts_[i].op->pdl(M); };
   std::vector<int> ev(N, -1);
   std::vector<char> evf(kEvents, 1);
@@ -356,6 +389,7 @@ std::unique_ptr<Program::Plan> Program::build_dec(int M, const PMode& m) {
       evf[ev[i]] = 1;
     };
     for (int pos = ps[p]; pos < ps[p + 1]; pos++) {
+      ajoin(it, aj_at[pos]);  // (the async pass: tickets whose first conflict is here)
       for (int i : joins_at[pos]) wait(i);
       for (int i : forks_at[pos]) {
         const int t = sid[i];
@@ -413,8 +447,11 @@ std::unique_ptr<Program::Plan> Program::build_dec(int M, const PMode& m) {
           it.push_back(It{It::kPf, pos, 0, 0, -1, 0, int(P->pf.size()) - 1, in.op->coll.window});
         }
       }
-      it.push_back(It{It::kColl, pos, 0, M, -1, 0, -1, 0});
+      ajoin(it, ac_at[pos]);  // (the async pass: open tickets before the next collective)
+      if (asy[pos]) slot[pos] = P->tickets++;
+      it.push_back(It{It::kColl, pos, 0, M, -1, 0, slot[pos], 0});
     }
+    ajoin(it, a_end[p]);
     for (int i : end_joins[p]) wait(i);
     it.push_back(It{It::kEnd});
   }
@@ -851,6 +888,8 @@ void Program::exec(const Plan& P, int part) {
           // runs there, so its wait and transfer lie between them; an asynchronous one's are in its own trace record)
           const int code = ((in.layer + 2) * 100 + x.lane + 1) * 10;
           if (optr) comm_->mark(o.name.c_str(), code + 2, main_);
+          const bool cut = async && !P.lanes;  // (the async pass: in a capture the call ends with a cut — PComm::async_cut)
+          if (cut) comm_->async_cut(true);
           if (o.coll.kind == PColl::kAllReduce) {
             const Buf& b = bufs_[o.coll.buf];
             uint8_t* q = static_cast<uint8_t*>(b.p) + size_t(x.r0) * b.row;
@@ -867,6 +906,7 @@ void Program::exec(const Plan& P, int part) {
           } else {
             t = o.coll.custom(c, *comm_, async);
           }
+          if (cut) comm_->async_cut(false);
           if (async) tk[x.a] = t;
           else if (t >= 0) comm_->join(t, main_);
           if (optr) comm_->mark(o.name.c_str(), code + 3, main_);

@@ -310,6 +310,7 @@ class Req:
         self.state = "wait"  # wait → prefill → decode (⇄ inject) → done
         self.pf = 0  # next prompt position to run
         self.cached = 0
+        self.ex = False  # server.checkpoint_resend: placed on a resend checkpoint, its first token not drawn yet
         self.last = None  # last emitted token (not yet run)
         self.n_out = 0
         self.t0, self.t_first = time.time(), None
@@ -415,6 +416,7 @@ class Slot:
     def __init__(self, i):
         self.i, self.hist, self.req, self.used = i, [], None, 0.0  # hist: the tokens the caches hold
         self.ck = {}  # P146: pool buffer → (history position, pool chunks) of the checkpoints this slot holds
+        self.ex = set()  # server.checkpoint_resend: those of them saved after a prompt's LAST step (_ck_resend)
         self.media = {}  # first row of each image / video-group run in hist → (digest, group) (feature rows share ids)
         self.salt = None  # the cache_salt its history and checkpoints were written under (Req.salt)
         self.plen = 0  # the prompt length of its last request (the rest of its history: that request's reply)
@@ -477,7 +479,7 @@ class Scheduler:
                  decode_chunk=0, msg_start=(), think_open=None, think_other=(),
                  think_answer=None, ckpt_align=1, ckpt_at_lcp=False, chunk_big=0, copy_shared=0, pack=False, ck_inside=False,
                  gather_ms=0, ck_last=False, pack_rows=0, gather_idle_ms=0, decode_rounds=1, prediction=0, vocab=0,
-                 disk=None):
+                 disk=None, ck_resend=False, pack_pos=0):
         self.eng, self.eos, self.ctx, self.chunk = eng, set(eos), ctx, chunk
         # server.prefill_pack: the pieces of several prompts being read in one call (_pack; the engine gives a row the
         # same bits whatever rows share its step — docs/iface.md §1.3)
@@ -485,6 +487,9 @@ class Scheduler:
         # server.prefill_pack_rows (with prefill_pack; 0 = no limit): a prompt joins another's call only while the rows
         # it has left are at most this many (_pack)
         self.pack_rows = max(0, int(pack_rows or 0))
+        # MODEL: server/model.py PACK_MAX_POS (0 = no limit): only prompts of at most that many tokens share a call — an
+        # engine whose rows keep their bits in a shared step only below that position (_packable)
+        self.pack_pos = max(0, int(pack_pos or 0))
         # server.prefill_gather_ms (with prefill_pack; s): a prompt's first read waits this long at most for the requests
         # the HTTP front is still making prompts for (_hold); _arr: arrive()'s key → its time, cleared by submit
         self.gather = max(0.0, float(gather_ms)) / 1e3 if self.pack else 0.0
@@ -586,6 +591,13 @@ class Scheduler:
         self.marks = prefill_marks  # server.prefill_marks: each prefill chunk waited for, its end time kept
         if self.ck_n:
             self.eng.ckpt_init(self.ck_n)
+        # server.checkpoint_resend (draft rounds, P146 and the engine's optional last_save / last_load): after a prompt's
+        # LAST step its state at the prompt's end is kept (with the step's held last row) in a checkpoint buffer of its
+        # own — the same prompt sent again restores it and draws its first token as that step left it (_place,
+        # _replay): no step for the prompt's last rows. Never a start for another prompt (_ck_at)
+        self.ck_ex = bool(ck_resend) and bool(self.ck_n) and bool(block) and \
+            callable(getattr(self.peek, "last_save", None)) and callable(getattr(self.peek, "last_load", None))
+        self.ex_hits = 0  # requests placed on one (/metrics prefix_resend_hits)
         self.lp_ok = hasattr(self.peek, "prompt_lp")  # the engine's optional prompt_lp (the HTTP front reads it)
         self.lp_next = hasattr(self.peek, "prompt_lp_next")  # *opt*: the next step keeps every row for prompt_lp
         # *opt* fill_more_rows / fill_more: the rows a fill's next prompt step must read for the engine to leave work out
@@ -688,6 +700,10 @@ class Scheduler:
         # what a slot holds is reused only under the request's cache_salt, and not at all for prompt log-probabilities
         # (every row is read); without either field this is the rule above unchanged
         reuse = r.lp is None
+        if self.ck_ex and reuse:  # server.checkpoint_resend: this whole prompt again → its resend checkpoint
+            got = self._place_resend(r, free)
+            if got is not None:
+                return got
         opts, cs = [], {}  # (positions kept, continuation, −used, slot, entry); slot → common prefix
         for s in free:
             if s.hist and reuse and s.salt == r.salt:
@@ -763,6 +779,11 @@ class Scheduler:
                 self._reset(best)
         else:
             self._reset(best)
+        return self._placed(r, best)
+
+    def _placed(self, r, best):
+        """_place's end: r takes slot `best` (its caches as placed) → True"""
+        P = r.prompt
         s = r.slot = best
         s.req, s.salt = r, r.salt
         s.plen = len(P if r.prompt0 is None else r.prompt0)
@@ -779,6 +800,55 @@ class Scheduler:
         self._slot_on(r)
         r.state, r.t_place = "prefill", time.time()
         return True
+
+    def _place_resend(self, r, free):
+        """server.checkpoint_resend: a free slot whose history starts with all of r's prompt and holds the resend
+        checkpoint at its end (the slot used last, if several) → restored there with the LAST step's logit row and held
+        row (the engine's last_load; r.ex: _replay draws its first token next) → _place's answer; None: no such slot
+        (or the engine could not restore it — then the slot starts over and r is placed as any request). Not for a
+        request with logit_bias or the reply's log-probabilities (the slot's draw settings come after the restore)"""
+        P, L = r.prompt, len(r.prompt)
+        if r.prompt0 is not None or getattr(P, "media", None) or r.glp is not None or r.bias is not None:
+            return None
+        best = k = None
+        for s in free:
+            if s.ex and s.salt == r.salt and len(s.hist) >= L and (best is None or s.used > best.used):
+                kk = next((x for x in s.ex if s.ck[x][0] == L), None)
+                if kk is not None and _mlcp(s, P) == L:
+                    best, k = s, kk
+        if best is None:
+            return None
+        if self.kv is not None:
+            ok = self.kv.admit(self, r, best, L, None, k)
+            if not ok:
+                return ok
+        r.cached = 0
+        self._disk_touch(best.i, keep=L)
+        if self.eng.last_load(best.i, k) != L:  # (−1: nothing changed — the slot starts over, r placed as a cold read)
+            ok = self._readmit(r, best)
+            if not ok:
+                return ok
+            self._reset(best)
+            return self._placed(r, best)
+        best.hist = best.hist[:L]
+        best.media = {}
+        for kk in [kk for kk, (p, _) in best.ck.items() if p > L]:  # (the engine emptied them)
+            self._ck_gone(best, kk)
+        self.ck_t[k] = time.time()
+        r.cached, r.reuse, r.ex = L, "resent", True
+        self.ex_hits += 1
+        return self._placed(r, best)
+
+    def _replay(self, r):
+        """server.checkpoint_resend: r was placed on its prompt's resend checkpoint (_place_resend) — its first token and
+        drafts from the restored logit row 0, as after the cold read's LAST step (_prefill_chunk's draft-round end)"""
+        r.ex = False
+        self._flush()
+        self._gm_send([r])
+        t = self._begin(r)
+        L = len(r.prompt)
+        self._first(r, L, L, t)
+        self._prev = self._prevk = None
 
     def _place_disk(self, r, free, q, e):
         """[prefix]: r restored from saved point e at q into the free slot idle longest (emptied; admitted as a cold
@@ -916,13 +986,42 @@ class Scheduler:
         a restore below c drafts what the cold read drafts too (the same seeded text)"""
         q, k = 0, None
         for kk, (p, _) in s.ck.items():
+            if kk in s.ex:  # (server.checkpoint_resend: its own prompt only — _place)
+                continue
             if q < p and (p <= c if at else p < c) and p < L:  # (at: CKPT_AT_LCP, a request's placement)
                 q, k = p, kk
         return q, k
 
+    @staticmethod
+    def _ck_top(s):
+        """the position of slot s's newest checkpoint (server.checkpoint_resend's aside), 0: none"""
+        return max((p for k, (p, _) in s.ck.items() if k not in s.ex), default=0)
+
+    def _ck_resend(self, r):
+        """server.checkpoint_resend: right after r's LAST step (its prompt's end L; before its first token is drawn) the
+        slot's state there and the step's held last row → a buffer (_ck_buf, as a prompt-end checkpoint) marked for
+        resends of this prompt only (s.ex) — not for prompt log-probabilities, media, a preempted reply read again, or a
+        point the slot holds already"""
+        s, L = r.slot, len(r.prompt)
+        if (not self.ck_ex or r.lp is not None or r.prompt0 is not None or getattr(r.prompt, "media", None)
+                or any(p == L for p, _ in s.ck.values())):
+            return
+        k = self._ck_buf(self.peek.ckpt_need(L), s, False, True)
+        if k is None:
+            return
+        if self.eng.last_save(s.i, k):
+            self._ck_new(s, k, L)
+            s.ex.add(k)
+        else:  # (the buffer is empty)
+            self.ck_of.pop(k, None)
+            self.ck_t.pop(k, None)
+            self.ck_free.append(k)
+            self.ck_skipped += 1
+
     def _ck_gone(self, s, k):
         """buffer k of slot s is empty now (the engine's side done): back to the free ones"""
         del s.ck[k]
+        s.ex.discard(k)
         self.ck_of.pop(k, None)
         self.ck_t.pop(k, None)
         self.ck_mid.discard(k)
@@ -936,11 +1035,13 @@ class Scheduler:
     def _ck_lru(self, avoid=()):
         """the least recently used checkpoint (saved, restored or shared longest ago) of any slot but each slot's newest
         and `avoid` → (slot, buffer), or None"""
-        newest = {max(s.ck.items(), key=lambda kv: kv[1][0])[0] for s in self.slots if s.ck}
-        c = [(t, k) for k, t in self.ck_t.items() if k not in newest and k not in avoid]
+        # (server.checkpoint_resend: a slot's newest among its other checkpoints; resend ones go first)
+        newest = {max(((k, v) for k, v in s.ck.items() if k not in s.ex), key=lambda kv: kv[1][0])[0]
+                  for s in self.slots if len(s.ck) > len(s.ex)}
+        c = [(k not in self.ck_of[k].ex, t, k) for k, t in self.ck_t.items() if k not in newest and k not in avoid]
         if not c:
             return None
-        k = min(c)[1]
+        k = min(c)[2]
         return self.ck_of[k], k
 
     def _ck_take(self, s, mid=False, q=None):
@@ -987,7 +1088,7 @@ class Scheduler:
                     self.ck_thinned += 1
                 seen.add(j)
 
-    def _ck_buf(self, need, s, must=True):
+    def _ck_buf(self, need, s, must=True, ex=False):
         """a buffer for slot s's checkpoint of `need` pool chunks → its id, or None (counted skipped). The buffer: a
         free one, else the least recently used one (never a slot's newest: a resent or edited prompt returns to the
         newest checkpoint below its end; server.checkpoints is the count) saved over — taken out of its slot's books,
@@ -998,17 +1099,18 @@ class Scheduler:
         k, v, back = None, None, 0
         if not self.ck_free:
             v = self._ck_lru()
-            if v is None:
+            if v is None or (ex and v[1] not in v[0].ex):  # (ex: saved over another resend checkpoint only)
                 self.ck_skipped += 1
                 return None
             k, back = v[1], v[0].ck[v[1]][1]
-        if self.kv is not None and not self.kv.ckpt_room(self, max(0, need - back), s, must, {k}):
+        if self.kv is not None and not self.kv.ckpt_room(self, max(0, need - back), s, must, {k}, ex):
             self.ck_skipped += 1
             return None
         if k is None or k in self.ck_free:  # (a free one — or the one to save over went with its idle slot's caches)
             return self.ck_free.pop()
         self._disk_touch(k=k)
         del v[0].ck[k]  # (saved over: the engine replaces it)
+        v[0].ex.discard(k)
         self.ck_of.pop(k, None)
         self.ck_t.pop(k, None)
         self.ck_mid.discard(k)
@@ -1064,7 +1166,7 @@ class Scheduler:
         log-probabilities (read step by step) nor media (fed by chunk), and its slot's state is not open (*opt*
         fill_more: the piece after a marked fill is read alone)"""
         return (len(r.prompt) - r.pf <= self.chunk and r.lp is None and not getattr(r.prompt, "media", None)
-                and r.more_to <= r.pf)
+                and r.more_to <= r.pf and (not self.pack_pos or len(r.prompt) <= self.pack_pos))
 
     def _pack(self, pf, r):
         """server.prefill_pack: the prompts read with r (the _next_prefill choice) in one call → (requests, their
@@ -1235,7 +1337,7 @@ class Scheduler:
         P, s = r.prompt, r.slot
         if R <= 0 or r.lp is not None or ins or plan or end1 or c1 >= len(P):
             return 0
-        if self.ck_n and c1 == r.cend and c1 - max((p for p, _ in s.ck.values()), default=0) >= self.ck_every:
+        if self.ck_n and c1 == r.cend and c1 - self._ck_top(s) >= self.ck_every:
             j = (c1 // self.ck_every).bit_length()  # (_ck_thin's doublings)
             if not any(k in self.ck_mid and p < c1 and (p // self.ck_every).bit_length() == j
                        for k, (p, _) in s.ck.items()):
@@ -1285,6 +1387,7 @@ class Scheduler:
                 self.eng.step(iface.LAST, P[c0:c1], list(range(c0, c1)), [s.i], [0, n], False, [])
             if r.ck_after:  # server.checkpoint_last: at len(P) − 1, before the first drafts write past the prompt
                 self._ck_take(s, q=r.ck_after)
+            self._ck_resend(r)  # (server.checkpoint_resend: before the first token is drawn)
             if r.lp is not None:  # (before the first drafts: a drafter may run through the step's buffers)
                 self._lp_rows(r, c0, c1, -1)
             self._gm_send([r])
@@ -1314,8 +1417,7 @@ class Scheduler:
             self._copy_sync(s)
         if plan:
             r.ck_plan.remove(plan)
-        if plan or end1 or (not more and self.ck_n and c1 == r.cend and
-                            c1 - max((p for p, _ in s.ck.values()), default=0) >= self.ck_every):
+        if plan or end1 or (not more and self.ck_n and c1 == r.cend and c1 - self._ck_top(s) >= self.ck_every):
             # P146: a planned point, every checkpoint_every prefill tokens (mid: a chunk-end one), and at len(P) − 1
             self._ck_take(s, mid=not (plan or end1))
 
@@ -1397,6 +1499,8 @@ class Scheduler:
                 self._ck_take(r.slot)  # P146: at len(P) − 1 (the prompt's rest was one row: no fill before it)
         if self.block:
             self.eng.step(iface.LAST, ids, pos, sl, ss, False, [])
+            for r in rs:  # (server.checkpoint_resend: before the first tokens are drawn)
+                self._ck_resend(r)
             self._gm_send(rs)
             if self.gather:  # server.prefill_gather_ms: their first drafts in one pass (each from its kept LAST row)
                 toks = [self._begin(r, b, False) for b, r in enumerate(rs)]
@@ -2166,7 +2270,10 @@ class Scheduler:
                     continue
                 if not got:
                     break
-                self.running.append(self.waiting.pop(0))
+                x = self.waiting.pop(0)
+                self.running.append(x)
+                if x.ex:  # server.checkpoint_resend: its first token now (logit row 0 is the restored one)
+                    self._kv_call(self._replay, x)
             pf = [r for r in self.running if r.state == "prefill"]
             held = bool(pf) and self._hold(pf)  # server.prefill_gather_ms: requests on their way join the first read
             # server.decode_rounds: while replies decode, fewer than K passes since the last prompt call → a round only

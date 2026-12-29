@@ -45,8 +45,8 @@
 // ≥ out and % 4 == 0), 16-byte aligned (fp32) / 8-byte (bf16); streams 16-byte aligned; M ≥ 0.
 #pragma once
 // (the test bindings' guard: switches newer than common-1.6.41 — dk64 … pf8n, dws, a8_xr; 3: fitq_glu_n; 4:
-// fitq_linear_relu2c; 5: FitqModel::dc_min_in; 6: FitqModel::dkw)
-#define PLUS_FITQ_SWITCHES 6
+// fitq_linear_relu2c; 5: FitqModel::dc_min_in; 6: FitqModel::dkw; 7: FitqModel::a8d / a8p, fitq_linear_a8o / a8i)
+#define PLUS_FITQ_SWITCHES 7
 #include <cuda_fp16.h>
 #include <cstddef>
 #include <cstdint>
@@ -79,6 +79,7 @@ struct FitqLin {
   const float* s_row = nullptr;       // [out] fp32
   const half* sin = nullptr;          // [in]  σ_in as fp16 ±1 (sign_in bits, 1.0 §5.5 LSB first: bit 1 → −1)
   const half* sout = nullptr;         // [out] σ_out as fp16 ±1 (out_signs bits); nullptr iff rot_out == 1
+  bool a8d = false;                   // P1440 (FitqModel::a8d): this linear's decode-kind calls A8 (the model's choice)
 };
 
 // The model's switches (read at every launch). a8 / a8_pf change the numbers (lossy, not patches): the model sets them
@@ -167,6 +168,22 @@ struct FitqModel {
   // + dws, a rot_out 1 call wider than dk takes (the head) at ≤ 40 rows by P1421's gemm_wc sequence (its short last
   // 128-column block's missing tiles neither copied nor decoded) — the same chains: same bits
   bool whd = false;
+  // off by default (lossy: numbers change — a model turns it on with its gate and golden): P1440 fitq_a8d — the decode
+  // kinds (verify / draft / decode) of the linears the model marks (FitqLin::a8d; rot_out 128, ≤ 16384 outputs — the
+  // linear, never M: every row of its calls A8 at every M; Flash TP2: gdp.wo, the latent up, the shared w1 / w2) A8
+  // too, and every A8 call of ≤ 64 rows by fitq_impl.cuh gemm8d (fitq_linear_n's marked members as one launch) — one
+  // kernel a call (the operand quantized in the CTAs or by one pre-pass launch, no quant_k; the last CTA of a column
+  // block sums the splits, no fin_k), the A8 form's chains: the decode kernel's A8 bits. The prompt-chunk kind keeps
+  // a8 / a8_pf's form
+  bool a8d = false;
+  // off by default: P1441 fitq_a8p — with a8d, a decode-kind pair w1 → (clamped ReLU²) → w2 of a8d's linears (w1's
+  // outputs w2's inputs: Flash's shared expert) by fitq_linear_a8o / a8i: w1's last CTAs write w2's A8 operand (the bf16
+  // values, relu2c, w2's rotation and quant8) instead of w1's bf16 outputs, and w2 reads it — no relu2c launch, no
+  // quantizing in w2's CTAs; the same bits as w1's bf16 call, the relu2c pass and w2's call
+  bool a8p = false;
+  // P900 tune (the model's patch): gemm8d's configuration from the model's core/tune.h table (kFitqA8) where it has a
+  // row — the same bits
+  bool tune = false;
 };
 FitqModel fitq_model();  // MODEL: kernels/fitq/fitq.cu
 
@@ -245,6 +262,19 @@ size_t fitq_ws_bytes_glu(const FitqLin& w, int M);
 bool fitq_linear_relu2c(const FitqLin& w, int kind, const bf16* x, int M, int ldx, bf16* y, float c, cudaStream_t s,
                         void* ws, int ldy = 0);
 
+// P1441 (FitqModel::a8p with a8d): a decode-kind pair w1 → (P1413's clamped ReLU², c; c 0: none) → w2 as two calls
+// through an A8 operand buffer op (rows of fitq_a8op_row_bytes(w2) at op_ld bytes, op_ld % 16 == 0: [a: w2.in int8]
+// [(s_b, fl(Σa_b)): w2.in / 128 float2]) — fitq_linear_a8o writes it from w1's outputs (no bf16 outputs written),
+// fitq_linear_a8i reads it (y [M, w2.out] bf16, ldy 0 = out): y bitwise the bf16 call of w1, the relu2c pass (glue's
+// operations) and the bf16 call of w2 under a8d. fitq_a8p_takes: both calls take the pair (else: the three calls);
+// either call fails on a pair it does not take. ws: fitq_ws_bytes of the call's linear.
+bool fitq_a8p_takes(const FitqLin& w1, const FitqLin& w2, int kind, int M);
+size_t fitq_a8op_row_bytes(const FitqLin& w2);
+void fitq_linear_a8o(const FitqLin& w1, const FitqLin& w2, int kind, const bf16* x, int M, int ldx, float c, void* op,
+                     int op_ld, cudaStream_t s, void* ws);
+void fitq_linear_a8i(const FitqLin& w2, const FitqLin& w1, int kind, const void* op, int op_ld, int M, bf16* y, int ldy,
+                     cudaStream_t s, void* ws);
+
 // Shared-memory opt-ins of every kernel; call once before any graph capture (calls do it lazily too)
 void fitq_init();
 
@@ -289,5 +319,11 @@ void fitq_test_ws(int ko, int pfa);  // P1411's gemm_wc knockouts (force 32): 1 
                                      // past the ring, 0 the default) — the same bits
 void fitq_test_wcs(int pb);  // P1421's blocks a gemm_wc launch at most (0: the rule, 2 · SMs); force 34: P1421 at any call
                              // of ≤ 40 rows it can cut — the same bits
+// P1440: gemm8d's pieces forced to ct column tiles a CTA (8 / 4 / 2; 0 the rule; > 32 rows 8) — the same bits; force 40:
+// any A8 call of ≤ 64 rows gemm8d takes by it, whatever FitqModel::a8d
+void fitq_test_a8d(int ct);
+int fitq_test_a8d_rule(int in, int out, int M);  // P1440's rule pick at a shape (tools/tune.py): CT + 10 · pre
+void fitq_test_a8d_cfg(int pfa, int pre);  // P1440's L2 prefetch (0 all ahead, > 0 rolling) and operand pre-pass (0 / 1)
+                                           // forced (−1: the rule) — the same bits
 
 }  // namespace PLUS_NS

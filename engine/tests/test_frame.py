@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """test_frame.py — core/program + core/cache on a synthetic model (tests/bind/frame.cpp): one eager == derived
 bitwise check each for a decode step (side streams, L2 prefetch windows, graph parts: first sight, capture, replay), a
-verify step (4 sequences × 4 rows, state pages committed) and a prefill chunk (1024 rows in 4 lanes: tickets, deferred
+verify step (4 sequences × 4 rows, state pages committed), both again with the async pass (dec.async / verify.async:
+every collective with a ticket joined before its reader, cuts in the captures — the plan must hold async calls) and a
+prefill chunk (1024 rows in 4 lanes: tickets, deferred
 lanes; TP2 also sequence parallel + reduce-scatter), the same chunk in the wavefront order (PMode::wave: the plan must
 differ from phase-major) and both orders' wall. Compared: logits, the residual, the cache rows, the pooled rows and
 the live state pages the step wrote. Between runs every slot goes back to its checkpoint (core/cache P146 restore).
@@ -40,13 +42,14 @@ E.init(world, a.rank, a.head_ip, a.port)
 E.setup()
 tag = f"[frame] rank{a.rank} · world {world}"
 if a.plans:
-    for c in ("dec", "verify", "prefill", "prefill.wave"):
+    for c in ("dec", "verify", "dec.async", "verify.async", "prefill", "prefill.wave"):
         print(f"{tag} · {c}: {E.info(c, True)}")
     E.close()
     sys.exit(0)
 
 bad = 0
-for c in ("dec", "verify", "prefill", "prefill.wave"):  # (.wave: the lanes in PMode::wave's wavefront order)
+# (.async: the decode / verify plans with PMode::async; .wave: the lanes in PMode::wave's wavefront order)
+for c in ("dec", "verify", "dec.async", "verify.async", "prefill", "prefill.wave"):
     e = E.run(c, False)
     ds = [E.run(c, True) for _ in range(1 if c.startswith("prefill") else 3)]  # graphs: first sight, capture, replay
     diff = [k for d in ds for k in e if not e[k].equal(d[k])]
@@ -57,6 +60,12 @@ for c in ("dec", "verify", "prefill", "prefill.wave"):  # (.wave: the lanes in P
     what = "BITWISE" if not diff else "DIFFER in " + ",".join(sorted(set(diff)))
     print(f"{tag} · {c}: eager == derived {what} (logits / residual {'finite' if live else 'NOT finite'}, max |logit| {float(lg.abs().max()):.3g}, max |resid| {float(rr.abs().max()):.3g}) · {E.info(c, False)}",
           flush=True)
+# the async plans must really hold async calls (else their bitwise case proves nothing about the pass)
+for c in ("dec.async", "verify.async"):
+    na = int(E.info(c, False).split(" async")[0].rsplit("(", 1)[1])
+    if not na:
+        print(f"{tag} · {c}: no async collective in the plan — NOT exercised", flush=True)
+        bad += 1
 # the wavefront plan must really move calls (else the bitwise case above proves nothing about it)
 pa, pb = (E.info(c, True).split("\n")[1:] for c in ("prefill", "prefill.wave"))
 moved = sum(1 for x, y in zip(pa, pb) if x != y)

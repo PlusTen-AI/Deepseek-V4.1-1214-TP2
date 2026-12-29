@@ -814,6 +814,40 @@ class FakeEngine:
         self.ck[k] = {"slot": slot, "q": q, "chunks": [self._alloc() for _ in range(need)], "dr": list(s.dr[:q])}
         return True
 
+    def last_save(self, slot, k):
+        """*opt* server.checkpoint_resend: right after a LAST step that ended slot's prompt (its drafter row held: no
+        spec_begin since), its state at the prompt's end into buffer k as ckpt_save, marked for last_load → False: no
+        pool chunks (buffer k empty)"""
+        run = ("fill", "fill_ckpt", "step", "run", "spec_begin", "spec_round", "spec_copy", "spec_round_copy", "spec_draft",
+               "spec_last")
+        last = next((x for x in reversed(self.log) if x[0] in run), None)
+        self._rec("last_save", (slot, k))
+        self._id(k, "last_save")
+        s = self.slots[slot]
+        if (last is None or last[0] != "step" or last[1][0] != iface.LAST or slot not in last[1][3] or not s.dr
+                or s.dr[-1] is not None):
+            self._bad(f"last_save: slot {slot} (history {len(s.toks)}) after {last and last[0]}")
+        ok = self.ckpt_save(slot, k)
+        if ok:
+            self.ck[k]["last"] = True
+        return ok
+
+    def last_load(self, slot, k):
+        """*opt* server.checkpoint_resend: buffer k (last_save's) restored into slot as ckpt_restore, logit row 0 its
+        prompt's last row again (spec_begin reads it) → its position, or −1"""
+        self._rec("last_load", (slot, k))
+        self._id(k, "last_load")
+        e = self.ck[k]
+        if not e or not e.get("last") or e["slot"] != slot:
+            self._bad(f"last_load: buffer {k} is not a last_save of slot {slot} ({e and e['slot']})")
+        q = self.ckpt_restore(slot, k)
+        if q < 0:
+            return q
+        if self.slots[slot].dr[-1:] != [None]:
+            self._bad(f"last_load: slot {slot}'s drafter row {q - 1} not held")
+        self.last_rows = [(slot, q - 1)]
+        return q
+
     def ckpt_restore(self, slot, k):
         self._rec("ckpt_restore", (slot, k))
         self._id(k, "ckpt_restore")

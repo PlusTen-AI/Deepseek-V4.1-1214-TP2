@@ -216,6 +216,14 @@ checkpoint_inside = false
 # last row alone: one step fewer a prompt read alone (its first token sooner), the same tokens and checkpoint point.
 # false (or an engine without the call): the last row runs as a step of its own. The model turns it on.
 checkpoint_last = false
+# The same prompt sent again (a retry, a regenerated reply, a client's warm-up): after a prompt's last step its state
+# at the prompt's end and the step's last row are kept in a checkpoint of their own (the engine's optional last_save /
+# last_load; with draft rounds) — a request whose whole prompt a free slot's history starts with restores it and draws
+# its first token from that row as the cold read does (the same logits, drafts and tokens), no step for the prompt's
+# last rows. Never a start for another prompt; one a prompt, taking pool room and buffers that are free or another such
+# checkpoint's. false (or an engine without the calls): a resent prompt reads its rows past its prompt-end checkpoint.
+# The model turns it on.
+checkpoint_resend = false
 # Measurement: wait for every prefill chunk and log one [prefill] line a request — the time to first token a cold
 # prompt of 8K / 32K / 128K / 256K / 512K / its own length would take (one long read gives the whole curve).
 # Costs a sync a chunk; off for serving.

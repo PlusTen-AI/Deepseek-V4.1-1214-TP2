@@ -15,9 +15,15 @@ dec (12-bit copy for M ≤ 64, the bf16 one above: P770), only (kPack12Only), bo
 lin nvfp4 (W4A16, one weight, kind dec): family kLinMid at 8 … 256 rows — P2924's launch shapes or none (the decode
 kernel, also with its half-size chunks ≤ 64 rows / P004); w12 = the weight's decode form f0 | f1 | f2 (lin_nvfp4_muse: forms 1 / 2 run the same kNvMu kernels,
 one key), + "w" when the step reads it from L2 (e.g. P350 prefetches it before its call: timed warm, one copy).
+lib fitq (FITQ 2.0, kernels/fitq, kind dec): family kFitqA8 — gemm8d's A8 decode configuration (P1440 fitq_a8d: the
+model's small linears) at ≤ 32 rows, picks CT + 10 · pre (column tiles a piece 8 · 4 · 2, the operand pre-pass) · fmt
+the code name (fq5 …), parts the outputs (Σ of a fitq_linear_n set), k the inputs, epi bf16, w12 none (weights cold:
+copies ≥ 1 GB rotated) | w (one copy, L2-resident).
+--lib <name>: only that library's calls measured; the table keeps the other families' rows.
 PLUS_TUNE_GEMM(mx_bc, relu2_c) (optional, once) — the model's gemm_model() arithmetic the gemm calls run with: mxfp8_a8
 activations by ActMxBc (1) or ActMx (0), kEpiRelu2's clamp c (0: none) — Mistral 5's kernels/gemm/gemm.cu."""
 import argparse
+import math
 import os
 import re
 import sys
@@ -30,7 +36,7 @@ import ext  # noqa: E402
 
 TABLE = os.path.join(ROOT, "engine", "src", "model", "tune_table.h")
 MARK = "// rows — tools/tune.py"
-LIN_DEC, LIN_PF, GEMM_DEC, GEMM_PF, GEMM_E8, LIN_MID = range(6)
+LIN_DEC, LIN_PF, GEMM_DEC, GEMM_PF, GEMM_E8, LIN_MID, FITQ_A8 = range(7)
 NV_MU = 5  # linear.cu kNvMu: the key of NVFP4 forms 1 / 2
 EPI = {"bf16": 0, "f32": 1, "gluq": 4, "relu2": 9}
 GFMT = {"fp8b": 2, "a8": 3, "e8": 4}
@@ -46,6 +52,7 @@ MARGIN, ROUNDS, CONFIRM, COLD = 0.97, 3, 5, 256 << 20
 
 ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
 ap.add_argument("--log", default="/tmp/tune.log")
+ap.add_argument("--lib", default="", help="only this library's calls (lin | gemm | fitq); the others' rows kept")
 a = ap.parse_args()
 logf = open(a.log, "w")
 
@@ -61,6 +68,8 @@ for m in re.finditer(r"^PLUS_TUNE_CALL\((.*)\)\s*$", src, re.M):
     f = [x.strip().strip('"') for x in m.group(1).split(",")]
     calls.append(dict(name=f[0], lib=f[1], fmt=f[2], parts=[int(p) for p in f[3].split("+")], k=int(f[4]), epi=f[5],
                       kinds=f[6].split(), w12=f[7], split=int(f[8])))
+if a.lib:
+    calls = [c for c in calls if c["lib"] == a.lib]
 defs = open(os.path.join(ROOT, "engine", "src", "model", "patches.def")).read()
 on = {n: d == "true" for n, d in re.findall(r"^\w+_PATCH\(\d+,\s*(\w+),\s*(true|false)", defs, re.M)}
 torch.manual_seed(0)
@@ -83,6 +92,10 @@ def e4m3(n, k):
 
 
 # ---- the libraries: make the weights, run a call, time it (fam's pick forced: -2 the rule, else the candidate) ----
+FQ = None
+if any(c["lib"] == "fitq" for c in calls):
+    FQ = ext.load("fitqd", ["tests/bind/fitqd_k.cu"], log="/tmp/build-fitqd.log")
+    FQ.init()
 LM = ext.load("tune", ["src/kernels/linear/linear.cu", "src/core/weights.cc", "src/model/patches.cc"],
               log="/tmp/build-tune.log")
 GM = None
@@ -201,7 +214,39 @@ class Gemm:
         return GM.bench(1 if fam == GEMM_PF else 0, s.hs, s.epis, xin(s.c["k"]), M, it, M <= 128 and fam != GEMM_PF)
 
 
+class FitqA8:  # one FITQ linear's A8 decode calls (kernels/fitq gemm8d, P1440): picks CT + 10 · pre
+    def __init__(s, c):
+        import test_fitqd as TF
+        s.c, k, n = c, c["k"], c["parts"][0]
+        s.cv, W, _, s.unit, _ = TF.CODES[c["fmt"]]
+        if len(c["parts"]) != 1 or c["kinds"] != ["dec"]:
+            sys.exit(f"[tune] {c['name']}: lib fitq takes one weight, kind dec")
+        # cold (≥ 1 GB of copies), or w12 "w": one copy, L2-resident (a model whose decode steps prefetch the weights)
+        g = 1 if c["w12"] == "w" else max(3, math.ceil(1.0e9 / (k * n * W * 4 / 256)))
+        s.L = [TF.rand_lin(c["fmt"], k, n) for _ in range(g)]
+        s.args = ([v[0] for v in s.L], [v[1] for v in s.L], [v[2] for v in s.L], [v[3] for v in s.L], 1, s.cv, s.unit, 128)
+        FQ.set_model(True, False), FQ.set_dk(True), FQ.set_a8d(True), FQ.set_tune(True)
+        FQ.set_a8_xr(bool(on.get("fitq_a8d")))  # (the model's A8 operand form: Flash's P1440 sets a8_xr)
+
+    def cands(s, M):
+        return [8, 4, 2, 18, 14, 12] if M <= 32 else []
+
+    def rule(s, fam, M):
+        return FQ.a8d_rule(s.c["k"], s.c["parts"][0], M)
+
+    def run(s, fam, v, M):
+        FQ.tune_force(fam, v)
+        w = s.L[0]
+        return [FQ.linear(w[0], w[1], w[2], w[3], s.cv, s.unit, 128, xin(s.c["k"])[:M], 1, None, 0, True, 0)]
+
+    def ms(s, fam, v, M, it):
+        FQ.tune_force(fam, v)
+        return FQ.bench_n(*s.args, xin(s.c["k"])[:M], False, 0, it)
+
+
 def tops(fam, pf):
+    if fam == FITQ_A8:  # (Flash's verify widths: c 1 1 … 7 rows, c 4 to 28)
+        return 1, [1, 2, 4, 8, 16, 32]
     if fam == LIN_MID:  # (P2924's row groups: 8-row steps to 64, then 16 / 32)
         return 1, list(range(8, 65, 8)) + [80, 96, 112, 128, 160, 192, 224, 256]
     if fam == LIN_DEC:
@@ -218,7 +263,14 @@ rows, dropped, keys = [], [], {}
 for c in calls:
     for kind in c["kinds"]:
         pf = kind == "pf"
-        if c["lib"] == "lin" and c["fmt"] == "nvfp4":
+        if c["lib"] == "fitq":
+            if pf:
+                say(f"{c['name']:16s} {kind}: lib fitq is the decode kind only — skipped")
+                continue
+            L = FitqA8(c)
+            fam, fmt, epi, n = FITQ_A8, L.cv, 0, c["parts"][0]
+            cands = L.cands(32)
+        elif c["lib"] == "lin" and c["fmt"] == "nvfp4":
             if pf or not on.get("lin_mid"):
                 say(f"{c['name']:16s} {kind}: no {'prefill (P004 keeps its rule)' if pf else 'P2924'} choice — skipped")
                 continue
@@ -254,7 +306,8 @@ for c in calls:
         for M in ts:
             ref = L.run(fam, -2, M)
             good = []
-            for v in (e8_cands(M, L.split) if fam == GEMM_E8 else L.cands(M)[0] if fam == LIN_MID else cands):
+            for v in (e8_cands(M, L.split) if fam == GEMM_E8 else L.cands(M)[0] if fam == LIN_MID else
+                      L.cands(M) if fam == FITQ_A8 else cands):
                 if same(L.run(fam, v, M), ref):
                     good.append(v)
                 else:
@@ -294,9 +347,15 @@ if hasattr(LM, "mid_cands"):
     LM.force(LIN_MID, -1)
 if GM:
     GM.tune_force(GEMM_DEC, -1), GM.tune_force(GEMM_PF, -1), GM.tune_force(GEMM_E8, -1)
+if FQ:
+    FQ.tune_force(FITQ_A8, -1), FQ.set_a8d(False), FQ.set_tune(False)
 
 # ---- write ----------------------------------------------------------------------------------------------------------
 head = src.split(MARK)[0].rstrip("\n")
+if a.lib:  # (the other families' rows as they were)
+    fams = {r[0] for r in rows} | {FITQ_A8} if a.lib == "fitq" else {r[0] for r in rows}
+    keep = [list(map(int, m.group(1).split(","))) for m in re.finditer(r"^PLUS_TUNE\((.*)\)\s*$", src, re.M)]
+    rows = [r for r in keep if r[0] not in fams] + rows
 body = "\n".join(f"PLUS_TUNE({', '.join(str(v) for v in r)})" for r in rows)
 with open(TABLE, "w") as f:
     f.write(f"{head}\n{MARK} on {torch.cuda.get_device_name()} (family, fmt, n, k, epi, M lo, M hi, pick)\n" +

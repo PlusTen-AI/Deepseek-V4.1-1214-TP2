@@ -26,6 +26,12 @@ void fitqd_set_gluw(bool on);
 void fitqd_set_wt64(bool on, bool wcq);
 void fitqd_set_whd(bool on);
 #endif
+#if defined(PLUS_FITQ_SWITCHES) && PLUS_FITQ_SWITCHES >= 7
+void fitqd_set_a8d(bool on);
+void fitqd_set_a8p(bool on);
+void fitqd_set_tune(bool on);
+void fitqd_tune_force(int fam, int v);
+#endif
 #if defined(PLUS_FITQ_SWITCHES) && PLUS_FITQ_SWITCHES >= 3
 void fitqd_swiglu(const float* g, const float* u, size_t n, bf16* out, cudaStream_t s);
 #endif
@@ -41,12 +47,16 @@ namespace P = PLUS_NS;
 using P::bf16;
 
 cudaStream_t cur() { return c10::cuda::getCurrentCUDAStream().stream(); }
+bool g_lin_a8d = true;  // (P1440: the test linears' FitqLin::a8d — every one marked)
 P::FitqLin lin(const torch::Tensor& st, const torch::Tensor& sr, const torch::Tensor& si, const torch::Tensor& so,
                int code, double unit, int rot_out) {
   TORCH_CHECK(st.is_cuda() && st.is_contiguous() && st.scalar_type() == torch::kInt32 && st.dim() == 3, "streams");
   TORCH_CHECK(sr.scalar_type() == torch::kFloat && si.scalar_type() == torch::kHalf, "s_row fp32, sin fp16");
   P::FitqLin w;
   w.in = int(st.size(0)) * 16, w.out = int(st.size(1)) * 16, w.code = code, w.rot_out = rot_out, w.unit = float(unit);
+#if defined(PLUS_FITQ_SWITCHES) && PLUS_FITQ_SWITCHES >= 7
+  w.a8d = g_lin_a8d;
+#endif
   TORCH_CHECK(int(st.size(2)) == P::fitq_words(code), "words a tile");
   TORCH_CHECK(sr.numel() == w.out && si.numel() == w.in, "s_row / sin sizes");
   w.streams = reinterpret_cast<const uint32_t*>(st.data_ptr());
@@ -404,6 +414,65 @@ std::vector<torch::Tensor> quant8(torch::Tensor st, torch::Tensor sr, torch::Ten
 }
 }  // namespace
 
+#if defined(PLUS_FITQ_SWITCHES) && PLUS_FITQ_SWITCHES >= 7
+// P1441: y [M, N2] bf16 of the pair w1 → relu2c(c) → w2 by fitq_linear_a8o / a8i (one code / unit); empty: not taken
+torch::Tensor a8pair(torch::Tensor st1, torch::Tensor sr1, torch::Tensor si1, torch::Tensor so1, torch::Tensor st2,
+                     torch::Tensor sr2, torch::Tensor si2, torch::Tensor so2, int code, double unit, torch::Tensor x,
+                     double c) {
+  auto w1 = lin(st1, sr1, si1, so1, code, unit, 128), w2 = lin(st2, sr2, si2, so2, code, unit, 128);
+  const int M = int(x.size(0));
+  if (!P::fitq_a8p_takes(w1, w2, 0, M)) return torch::Tensor();
+  const int ld = int((P::fitq_a8op_row_bytes(w2) + 15) / 16 * 16);
+  auto op = torch::empty({M, ld}, x.options().dtype(torch::kUInt8));
+  auto y = torch::zeros({M, w2.out}, x.options().dtype(torch::kBFloat16));
+  auto ws1 = torch::empty({int64_t(P::fitq_ws_bytes(w1, M)) + 256}, x.options().dtype(torch::kUInt8));
+  auto ws2 = torch::empty({int64_t(P::fitq_ws_bytes(w2, M)) + 256}, x.options().dtype(torch::kUInt8));
+  P::fitq_linear_a8o(w1, w2, 0, reinterpret_cast<const bf16*>(x.data_ptr()), M, int(x.stride(0)), float(c),
+                     op.data_ptr(), ld, cur(), ws1.data_ptr());
+  P::fitq_linear_a8i(w2, w1, 0, op.data_ptr(), ld, M, reinterpret_cast<bf16*>(y.data_ptr()), 0, cur(), ws2.data_ptr());
+  return y;
+}
+// ms an iteration over G pairs (lists of w1 / w2 tensors), pair i % G: the fused pair (fused) or w1's bf16 call, the
+// relu2c pass and w2's call (the engine's three launches)
+double bench_a8pair(std::vector<torch::Tensor> st1, std::vector<torch::Tensor> sr1, std::vector<torch::Tensor> si1,
+                    std::vector<torch::Tensor> so1, std::vector<torch::Tensor> st2, std::vector<torch::Tensor> sr2,
+                    std::vector<torch::Tensor> si2, std::vector<torch::Tensor> so2, int code, double unit,
+                    torch::Tensor x, double c, bool fused, int iters) {
+  const int G = int(st1.size()), M = int(x.size(0));
+  std::vector<P::FitqLin> w1(G), w2(G);
+  for (int i = 0; i < G; ++i)
+    w1[i] = lin(st1[i], sr1[i], si1[i], so1[i], code, unit, 128), w2[i] = lin(st2[i], sr2[i], si2[i], so2[i], code, unit, 128);
+  const int H = w1[0].out, ld = int((P::fitq_a8op_row_bytes(w2[0]) + 15) / 16 * 16);
+  auto h = torch::empty({M, std::max(H * 2, ld)}, x.options().dtype(torch::kUInt8));
+  auto y = torch::zeros({M, w2[0].out}, x.options().dtype(torch::kBFloat16));
+  auto ws1 = torch::empty({int64_t(P::fitq_ws_bytes(w1[0], M)) + 256}, x.options().dtype(torch::kUInt8));
+  auto ws2 = torch::empty({int64_t(P::fitq_ws_bytes(w2[0], M)) + 256}, x.options().dtype(torch::kUInt8));
+  auto s = cur();
+  auto xp = reinterpret_cast<const bf16*>(x.data_ptr());
+  auto hp = reinterpret_cast<bf16*>(h.data_ptr());
+  auto one = [&](int g) {
+    if (fused) {
+      P::fitq_linear_a8o(w1[g], w2[g], 0, xp, M, int(x.stride(0)), float(c), h.data_ptr(), ld, s, ws1.data_ptr());
+      P::fitq_linear_a8i(w2[g], w1[g], 0, h.data_ptr(), ld, M, reinterpret_cast<bf16*>(y.data_ptr()), 0, s, ws2.data_ptr());
+    } else {
+      P::fitq_linear(w1[g], 0, xp, M, int(x.stride(0)), hp, s, ws1.data_ptr(), H);
+      P::fitqd_relu2c(hp, M, H, hp, float(c), s);
+      P::fitq_linear(w2[g], 0, hp, M, H, reinterpret_cast<bf16*>(y.data_ptr()), s, ws2.data_ptr(), 0);
+    }
+  };
+  for (int i = 0; i < 2 * G; ++i) one(i % G);
+  cudaEvent_t a, b;
+  cudaEventCreate(&a), cudaEventCreate(&b);
+  cudaEventRecord(a, s);
+  for (int i = 0; i < iters; ++i) one(i % G);
+  cudaEventRecord(b, s);
+  cudaEventSynchronize(b);
+  float ms = 0.f;
+  cudaEventElapsedTime(&ms, a, b);
+  cudaEventDestroy(a), cudaEventDestroy(b);
+  return double(ms) / iters;
+}
+#endif
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("linear", &linear);
   m.def("bench", &bench);
@@ -434,6 +503,18 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("set_whd", [](bool on) { PLUS_NS::fitqd_set_whd(on); });  // (P1430)
   m.def("glu_dec", &glu_dec);
   m.def("test_wcs", [](int pb) { PLUS_NS::fitq_test_wcs(pb); });
+#endif
+#if defined(PLUS_FITQ_SWITCHES) && PLUS_FITQ_SWITCHES >= 7
+  m.def("set_a8p", [](bool on) { PLUS_NS::fitqd_set_a8p(on); });  // (P1441)
+  m.def("set_lin_a8d", [](bool on) { g_lin_a8d = on; });  // (the linears made after it: FitqLin::a8d)
+  m.def("a8pair", &a8pair);
+  m.def("bench_a8pair", &bench_a8pair);
+  m.def("set_a8d", [](bool on) { PLUS_NS::fitqd_set_a8d(on); });  // (P1440)
+  m.def("test_a8d", [](int ct) { PLUS_NS::fitq_test_a8d(ct); });
+  m.def("test_a8d_cfg", [](int pfa, int pre) { PLUS_NS::fitq_test_a8d_cfg(pfa, pre); });
+  m.def("a8d_rule", [](int in, int out, int M) { return PLUS_NS::fitq_test_a8d_rule(in, out, M); });
+  m.def("set_tune", [](bool on) { PLUS_NS::fitqd_set_tune(on); });
+  m.def("tune_force", [](int fam, int v) { PLUS_NS::fitqd_tune_force(fam, v); });
 #endif
   m.def("test_ws", [](int ko, int pfa) { PLUS_NS::fitq_test_ws(ko, pfa); });
   m.def("probe_seq", [](std::vector<torch::Tensor> st, int iters) {

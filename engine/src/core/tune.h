@@ -16,12 +16,15 @@
 //               stage in 32 KB), 10 · m + q = P2924's launch shape of ⌈M / 64⌉ · m row groups (m 1 · 2 · 4) and q CTAs
 //               an SM (1 · 2) — absent at that M: the rule · key fmt 2 (form 0) or 5 (forms 1 / 2: their kNvMu
 //               kernels), n, k, epi 0 bf16 · 1 fp32 out
+//   kFitqA8  6  FITQ A8 decode GEMM (kernels/fitq gemm8d, P1440): CT + 10 · pre — the pieces' column tiles CT 8 · 4 · 2
+//               and the operand pre-pass (pre 1) or the CTAs' own quantization (0); ≤ 32 rows · key fmt the FitqCode,
+//               n out, k in, epi 0
 // No row matches a shape the model does not declare; rows are found by a scan at the call (graphs keep the result).
 #pragma once
 
 namespace PLUS_NS::tune {
 
-enum Fam : int { kLinDec = 0, kLinPf = 1, kGemmDec = 2, kGemmPf = 3, kGemmE8 = 4, kLinMid = 5 };
+enum Fam : int { kLinDec = 0, kLinPf = 1, kGemmDec = 2, kGemmPf = 3, kGemmE8 = 4, kLinMid = 5, kFitqA8 = 6 };
 struct Row {
   int fam, fmt, n, k, epi, lo, hi, pick;  // rows lo … hi
 };
@@ -38,7 +41,7 @@ inline constexpr Row kRows[] = {
 #undef PLUS_TUNE_CALL
 #undef PLUS_TUNE_GEMM
 
-inline int g_force[6] = {-1, -1, -1, -1, -1, -1};  // tools/tune.py: ≥ 0 that pick for every call of the family, −2 the rule
+inline int g_force[7] = {-1, -1, -1, -1, -1, -1, -1};  // tools/tune.py: ≥ 0 that pick for every call of the family, −2 the rule
 
 // the pick for a call, −1 = the rule's; on = the caller's P900 switch
 inline int pick(int fam, int fmt, int n, int k, int epi, int M, bool on) {
