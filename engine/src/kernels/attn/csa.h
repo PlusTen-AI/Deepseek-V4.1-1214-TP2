@@ -114,6 +114,9 @@ struct CsaAttn {
   const float2* cs = nullptr;   // [M][32] the inverse RoPE of the output (win: layers 0, 1; cmp: 2 … 39)
   bf16* o = nullptr;            // [M] rows of 32 heads × 512 at row stride ldo
   long ldo = 32 * 512;
+  // P4907 dec_qrope (the decode kind only): q as wq_b wrote it — the kernel rotates dims 448 … of every head at its load
+  // with csa_q_rope's arithmetic and table (cs), the caller skips csa_q_rope
+  bool q_raw = false;
   // P4760 attn_xh (prefill kind under P4619 / P4620 only): instead of o, the operands of the 4 wo_a group slices —
   // group j (heads 8j … 8j + 7 of the rank) as rows [M][4096] at xh + j·xh_gs (row stride 4096): the common EXL3
   // library's rot128 of o's bf16 values (fp16(H128(o · suh[j]) · kHad), its fp32 steps in its order), the xh an

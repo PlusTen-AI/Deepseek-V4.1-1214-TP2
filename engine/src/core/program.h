@@ -152,6 +152,10 @@ struct PColl {
   // written again, by an SP op: rank r's part of each lane gets the all-reduce's bytes (the same fp32 adds), the others
   // are not read (P905 sp_rs32)
   int rs32 = 0;
+  // decode / eager plans only (build_dec): a lanes plan plans the op as one without the collective (as `off` there) —
+  // e.g. a kCustom call whose work a lanes plan does with the table's other ops (a fused all-reduce + boundary in decode
+  // steps: the lanes keep the op's own all-reduce and the boundary op). Default false: every plan as before
+  bool dec_only = false;
 };
 struct POp {
   std::string name;
@@ -161,6 +165,10 @@ struct POp {
   bool causal = false;
   PColl coll;
   std::function<void(int layer, std::vector<L2Range>&)> weights;  // the weight ranges it reads (prefetch, floor table)
+  // l2pf (decode / verify): ≥ 0 — also an L2 prefetch point right before this op's call, as before a collective (the
+  // weights of the ops after it up to the second collective or point after it, budget PColl::window pf_at), e.g. a
+  // world-1 step's attention core (no collectives: no prefetch otherwise) — −1 (default): none
+  int pf_at = -1;
   // decode / verify side streams
   bool side = false;    // may run off the main chain
   int side_rows = 0;    // … only up to this many rows (0: any)

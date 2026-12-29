@@ -88,7 +88,16 @@ struct Args {
   // P1413 (fitq_linear_relu2c; gemm8r_k's bf16 store only): c, fl(1/c) of the clamped squared ReLU on the bf16 output
   // (0: none — every other call)
   float act_c, act_ci;
+  // P1422 (omode kGluU: a decode-kind up projection's epilogue): the gate's fp32 outputs [M][ldy], y = bf16 SwiGLU
+  const float* g2;
 };
+// P1412: the SwiGLU of a gate ‖ up pair's fp32 values, fl(fl(g / fl(1 + e^−g)) · u) (bf16 by the store's RN) — expf
+// (libdevice; the engines build every .cu with one set of nvcc flags, no fast math) and IEEE division: Muse Glimmer's
+// glue swiglu_f32 (muse's gate ‖ up epilogue) operation for operation
+__device__ __forceinline__ float glu_f32(float g, float u) {
+  return __fmul_rn(__fdiv_rn(g, __fadd_rn(1.0f, expf(-g))), u);
+}
+constexpr int kGluU = 3;  // (P1422) an epilogue mode past fmt_fitq.cuh's kF32 / kBF16 / kAcc
 __device__ __forceinline__ const uint8_t* a8_row(const Args& a, int r) {
   return reinterpret_cast<const uint8_t*>(a.a8) + size_t(r) * (a.rb8 ? a.rb8 : a.in);
 }
@@ -109,6 +118,20 @@ __device__ __forceinline__ void epi(const Args& a, float (&v)[4], int lane, int 
     for (int j = 0; j < 4; ++j) v[j] = __fmaf_rn(-a.c8, S, v[j]);
   }
   const size_t at = size_t(row) * a.ldy + col;
+  if (a.omode == kGluU) {  // (P1422, rot_out 128: finish_store<kF32>'s operations, then the SwiGLU with the gate's g)
+    const float4 s = *reinterpret_cast<const float4*>(a.s_row + col);
+    v[0] = __fmul_rn(v[0], __fmul_rn(s.x, a.unit)), v[1] = __fmul_rn(v[1], __fmul_rn(s.y, a.unit));
+    v[2] = __fmul_rn(v[2], __fmul_rn(s.z, a.unit)), v[3] = __fmul_rn(v[3], __fmul_rn(s.w, a.unit));
+    fwht128(v, lane);
+    float so[4];
+    load4(a.sout + col, so);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) v[j] = __fmul_rn(__fmul_rn(v[j], kHad), so[j]);
+    const float4 g = *reinterpret_cast<const float4*>(a.g2 + at);
+    float o[4] = {glu_f32(g.x, v[0]), glu_f32(g.y, v[1]), glu_f32(g.z, v[2]), glu_f32(g.w, v[3])};
+    store4<kBF16>(o, a.y, at);
+    return;
+  }
   if (a.omode == kF32) a.rot ? finish_store<kF32, true>(v, lane, a.s_row, a.unit, a.sout, col, a.y, at)
                              : finish_store<kF32, false>(v, lane, a.s_row, a.unit, a.sout, col, a.y, at);
   else if (a.omode == kBF16) a.rot ? finish_store<kBF16, true>(v, lane, a.s_row, a.unit, a.sout, col, a.y, at)
@@ -971,7 +994,10 @@ int max_rows() {
   const FitqModel m = fitq_model();
   return m.dk64 && (m.dkf || m.dcs) && m.dk128 ? kMaxRows128 : m.dk64 ? kMaxRows64 : kMaxRows;
 }
-bool takes(const FitqLin& w, int M) { return M >= 1 && M <= max_rows() && w.out <= 16384 && w.out % 128 == 0; }
+// P1420 fitq_dkw: rot_out 128 calls to 32768 outputs (the head's > 16384 stays the decode kernel's: rot_out 1)
+constexpr int kOut = 16384, kOutW = 32768;
+int max_out(const FitqLin& w) { return fitq_model().dkw && w.rot_out > 1 ? kOutW : kOut; }
+bool takes(const FitqLin& w, int M) { return M >= 1 && M <= max_rows() && w.out <= max_out(w) && w.out % 128 == 0; }
 int sms() {
   static const int n = [] {
     int d = 0, v = 0;
@@ -1007,6 +1033,7 @@ struct Mem {
   int ldx;
   void* y;
   int ldy, omode;
+  const float* g = nullptr;  // omode kGluU (P1422): the gate's fp32 outputs at ldy
 };
 template <class XT>
 void run_n(const Mem* c, int n, int M, cudaStream_t st, void* ws) {
@@ -1091,7 +1118,7 @@ void run_fk(const Mem* c, int n, int M, cudaStream_t st, void* ws) {
 // indexer's wq_b: 48) — test_fitqd.py --dk-time r2u1 / r2u2 (results/runs/2026-12-24-fitq/fitqd)
 bool fused(const FitqLin& w, int M) {
   const int sc = split_ctas(w);
-  return !big(sc) && (M <= 4 || (sc < 64 && M <= kRows));
+  return !big(sc) && w.out <= kOut && (M <= 4 || (sc < 64 && M <= kRows));  // (fk_k: 128 counters a member)
 }
 
 // ---- P1406 fitq_dkf: the three-kernel form's finish in the GEMM ----------------------------------------------------
@@ -1575,6 +1602,7 @@ struct Mb {
   const uint4* xf;    // rot_n's fragments [in/16][mt][32]
   Args e;             // the epilogue's (s_row, unit, sout, rot, omode, y, ldy), out, M
   int nc;             // CTAs of the member
+  int bo, nb;         // its 128-column blocks [bo, bo + nb) (P1420's pieces; else 0, out / 128) — k rows out / 16 tiles
 };
 struct ArgsW {
   Mb m[kMaxN];
@@ -1596,8 +1624,10 @@ __global__ void __launch_bounds__(32 * (dws::kMaxW + 1), 1) gemm_wc(dws::ArgsW a
   for (int j = 1; j < kMaxN; ++j)
     if (j < an.n && bx >= an.c0[j]) a = an.m[j], base = an.c0[j];
   pdl_launch();  // (as gemm_n)
-  const int NBm = a.e.out / 128, jc = bx - base;
-  const int b0 = int(long(jc) * NBm / a.nc), b1 = int(long(jc + 1) * NBm / a.nc), nw = 8 * (b1 - b0);
+  const int NBm = a.nb, jc = bx - base;  // (the member's blocks a.bo … : a P1420 piece, else all)
+  const int b0 = a.bo + int(long(jc) * NBm / a.nc), b1 = a.bo + int(long(jc + 1) * NBm / a.nc);
+  // (P1430: a rot_out 1 linear's last block may hold fewer than 8 tiles — its missing tiles neither copied nor decoded)
+  const int nw = min(8 * b1, a.e.out / 16) - 8 * b0;
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t4 = lane & 3;
   const int KT = an.KT, ns = KT / KP, nst = an.nst, wbs = an.wbs, SB = KP * (wbs + AB);
   // the barriers past both the ring and the totals' area (run_wc's layout; bmax = the widest CTA's blocks)
@@ -1715,18 +1745,21 @@ __global__ void __launch_bounds__(32 * (dws::kMaxW + 1), 1) gemm_wc(dws::ArgsW a
 int g_wcko = 0, g_wcpfa = 0;  // tests: gemm_wc's knockouts (FITQ_TEST_KO builds); its L2 prefetch depth (k rows past the
                               // ring, 0: none — the stream alone at M 8, u4: gate fq4p5 pfa 0 / 16 / 48 164.7 / 168.2 /
                               // 172.2 µs, down 162.2 / 163.5 / 172.2)
+// piece (P1420, n 1): blocks [bo, bo + nbp) of the member (nbp 0: all of them); rot false: rot_n's fragments in ws already
+// (an earlier piece of the same call)
 template <class XT>
-void run_wc(const Mem* c, int n, int M, cudaStream_t st, void* ws) {
+void run_wc(const Mem* c, int n, int M, cudaStream_t st, void* ws, int bo = 0, int nbp = 0, bool rot = true) {
   RArgsN r{};
   dws::ArgsW g{};
   const int mt = cdiv(M, kRows), nj = cdiv(M, 8), C = sms();
   char* p = static_cast<char*>(ws);
   int units = 0, code = c[0].w->code, NB = 0;
-  for (int i = 0; i < n; ++i) NB += c[i].w->out / 128;
+  auto nbm = [&](int i) { return n == 1 && nbp ? nbp : cdiv(c[i].w->out, 128); };  // (P1430: a short last block)
+  for (int i = 0; i < n; ++i) NB += nbm(i);
   // CTAs a member: its share of the SMs (≥ 1, ≤ its blocks), the members' sum ≤ C; then ≤ 2 blocks a CTA (wc_can)
   int ctas = 0, left = C, bmax = 1;
   for (int i = 0; i < n; ++i) {
-    const int nb = c[i].w->out / 128, rest = n - 1 - i;
+    const int nb = nbm(i), rest = n - 1 - i;
     int nc = std::max(1, std::min(nb, int(long(C) * nb / NB)));
     nc = std::max(1, std::min(nc, left - rest));
     g.m[i].nc = nc, left -= nc;
@@ -1739,15 +1772,15 @@ void run_wc(const Mem* c, int n, int M, cudaStream_t st, void* ws) {
     r.r[i] = RArgs{c[i].x, w.sin, xf, c[i].ldx, w.in, M, mt};
     r.u0[i] = units, units += kRows * mt * (w.in / 128);
     dws::Mb& a = g.m[i];
-    a.t = w.streams, a.xf = reinterpret_cast<const uint4*>(xf);
+    a.t = w.streams, a.xf = reinterpret_cast<const uint4*>(xf), a.bo = n == 1 ? bo : 0, a.nb = nbm(i);
     a.e = Args{};
     a.e.t = w.streams, a.e.s_row = w.s_row, a.e.sin = w.sin, a.e.sout = w.sout, a.e.unit = w.unit;
     a.e.in = w.in, a.e.out = w.out, a.e.M = M, a.e.ldx = c[i].ldx, a.e.ldy = c[i].ldy ? c[i].ldy : w.out;
-    a.e.S = nsplit(w.in), a.e.omode = c[i].omode, a.e.rot = w.rot_out > 1, a.e.y = c[i].y;
+    a.e.S = nsplit(w.in), a.e.omode = c[i].omode, a.e.rot = w.rot_out > 1, a.e.y = c[i].y, a.e.g2 = c[i].g;
     g.c0[i] = ctas, ctas += a.nc;
   }
   r.u0[n] = units, r.n = n, r.units = units;
-  launch(rot_n<XT>, dim3(cdiv(units, RW * RU)), dim3(32 * RW), 0, st, r);
+  if (rot) launch(rot_n<XT>, dim3(cdiv(units, RW * RU)), dim3(32 * RW), 0, st, r);
   g.c0[n] = ctas, g.n = n, g.KT = c[0].w->in / 16, g.pfa = g_wcpfa;
   by_code(code, [&](auto cc) {
     constexpr int Cd = decltype(cc)::value, TB = Code<Cd>::W * 4;
@@ -1794,7 +1827,86 @@ bool wc_take(const Mem* c, int n, int M) {
   if (g_force != 0 || !fitq_model().dws) return false;
   int nb = 0;
   for (int i = 0; i < n; ++i) nb += c[i].w->out / 128;
-  return nb >= 64 && nsplit(c[0].w->in) >= 4;  // (P1411's rule: below)
+  if (nsplit(c[0].w->in) < 4) return false;
+  // P1426 fitq_wcq: fitq_linear_n groups past 32 rows too (q ‖ k ‖ v ‖ gate's 34 blocks: the three-kernel / P1406 forms
+  // step up there)
+  return nb >= 64 || (fitq_model().wcq && n > 1 && M > 32);  // (P1411's rule: below)
+}
+// P1420 fitq_dkw (with P1411; force 32: any call of > 2 · SMs blocks it can cut): a single call too wide for gemm_wc's
+// one launch (Glimmer TP1's gate / up 6656 → 19968: 156 blocks over 48 SMs) in P = ⌈blocks / (2 · SMs)⌉ even pieces of
+// whole 128-column blocks — rot_n once, then a gemm_wc launch a piece (78 blocks: the TP2 rank's shape) on the same
+// fragments; each piece P1411's rule (≥ 64 blocks on ≥ 4 K1024 splits, ≤ 40 rows). Every column's chain and sums are
+// gemm_wc's: same bits
+int wcp_pieces(const FitqLin& w) { return cdiv(w.out / 128, dws::kMaxB * sms()); }
+bool wcp_take(const Mem* c, int M) {
+  const FitqLin& w = *c->w;
+  if ((g_force != 0 && g_force != 32) || M < 1 || M > 40 || w.out <= kOut || w.out % 128) return false;
+  const int P = wcp_pieces(w);
+  if (P < 2 || P > 4) return false;
+  if (g_force == 32) return true;
+  const FitqModel m = fitq_model();
+  return m.dkw && m.dws && (w.out / 128) / P >= 64 && nsplit(w.in) >= 4;
+}
+template <class XT>
+void run_wcp(const Mem* c, int M, cudaStream_t st, void* ws) {
+  const int NB = c->w->out / 128, P = wcp_pieces(*c->w);
+  for (int q = 0; q < P; ++q) {
+    const int b0 = int(long(q) * NB / P), b1 = int(long(q + 1) * NB / P);
+    run_wc<XT>(c, 1, M, st, ws, b0, b1 - b0, q == 0);
+  }
+}
+// ---- P1421 fitq_wseq: gemm_wc launches back to back ----------------------------------------------------------------
+// A gemm_wc launch holds every SM (one CTA an SM, ~99 KB shared memory) and its CTAs end unevenly (gate's 78 blocks on
+// 48 SMs: 30 CTAs of 2, 18 of 1) — an SM whose CTA ended idles until the call ends, and the next call's rot_n stands
+// between (P1420's pieces on TP1's 19968-wide gate, no rot_n between them, ran 1.05–1.13× the floor where the same
+// bytes as two 9984-wide calls had run 1.2–1.3×: test_fitqd_dec.py --wide, results/runs/2026-12-29-mg15-spd u1). Here:
+// the members' rot_n once (one launch for all: each member's fragments at its own workspace offset, run_wc's layout),
+// then each member in even pieces of ≤ pb 128-column blocks, a gemm_wc launch a piece one after another — a piece's
+// CTAs take the SMs the previous one's leave (programmatic dependents: its producer streams its first stages before
+// griddepcontrol.wait). fitq_linear_n's decode-kind members (fp32 yf members too) and single calls. Each column's
+// chain and sums are gemm_wc's: same bits.
+int g_wcs_pb = 0;  // tests: the blocks a launch at most (0: the rule)
+int wcs_pb() { return g_wcs_pb ? g_wcs_pb : dws::kMaxB * sms(); }
+bool wcs_take(const Mem* c, int n, int M) {
+  if ((g_force != 0 && g_force != 34) || M < 1 || M > 40) return false;
+  const FitqModel m = fitq_model();
+  if (g_force == 0 && !(m.wseq && m.dws)) return false;
+  const int pb = wcs_pb();
+  int nl = 0;
+  for (int i = 0; i < n; ++i) {
+    const FitqLin& w = *c[i].w;
+    // P1430 fitq_whd: a rot_out 1 linear (the head: 101024 / 202048 outputs, a short last block) too
+    const bool hd = w.rot_out == 1 && w.out % 16 == 0 && (g_force == 34 || m.whd);
+    if (!hd && (w.out % 128 || w.out > kOutW || w.rot_out == 1)) return false;
+    const int nb = cdiv(w.out, 128), P = cdiv(nb, pb);
+    if (g_force == 0 && (nb / P < 24 || nsplit(w.in) < 4)) return false;  // (the long calls: P1411's rule a piece)
+    nl += P;
+  }
+  return nl >= 2;  // (one launch: gemm_wc's own call)
+}
+template <class XT>
+void run_wcs(const Mem* c, int n, int M, cudaStream_t st, void* ws) {
+  RArgsN r{};
+  const int mt = cdiv(M, kRows), pb = wcs_pb();
+  char* p = static_cast<char*>(ws);
+  char* wsm[kMaxN];
+  int units = 0;
+  for (int i = 0; i < n; ++i) {
+    const FitqLin& w = *c[i].w;
+    wsm[i] = p;
+    r.r[i] = RArgs{c[i].x, w.sin, reinterpret_cast<uint32_t*>(p), c[i].ldx, w.in, M, mt};
+    r.u0[i] = units, units += kRows * mt * (w.in / 128);
+    p += (ws_bytes(w, M) + 255) / 256 * 256;
+  }
+  r.u0[n] = units, r.n = n, r.units = units;
+  launch(rot_n<XT>, dim3(cdiv(units, RW * RU)), dim3(32 * RW), 0, st, r);
+  for (int i = 0; i < n; ++i) {
+    const int NB = cdiv(c[i].w->out, 128), P = cdiv(NB, pb);
+    for (int q = 0; q < P; ++q) {
+      const int b0 = int(long(q) * NB / P), b1 = int(long(q + 1) * NB / P);
+      run_wc<XT>(c + i, 1, M, st, wsm[i], b0, b1 - b0, false);
+    }
+  }
 }
 // ---- P1411's tile form (gemm_wt): runs of ⌈tiles / SMs⌉ column tiles, the totals exchanged through the L2 ----------
 // gemm_wc's roles, ring, turned MMA and sums on an even split of the member's column tiles over one CTA an SM (down /
@@ -1820,10 +1932,14 @@ struct ArgsW {
   int n, KT, nst, wbs, pfa;  // members, k tiles, ring stages, smem bytes of a stage's k row (the widest CTA's), L2 pf
 };
 }  // namespace dwt
+// VS (P1425 fitq_wt64, NJ 8: 57 … 64 rows): the totals v in shared memory (each lane its own slots, [j·4 + e][warp]
+// [lane] — no bank conflicts), updated once a K1024 split — c and T stay in registers (64 accumulators, unspilled at
+// 16 warps' 128 registers, where c + T + v's 96 spilled); the same adds in the same order: same bits
 template <int CODE, int NJ>
 __global__ void __launch_bounds__(32 * (dwt::kMaxW + 1), 1) gemm_wt(dwt::ArgsW an) {
   using FT = FTile<CODE>;
   constexpr int W = Code<CODE>::W, MT = (NJ + 1) / 2, TB = W * 4, AB = MT * 512, KP = dwt::kKps;
+  constexpr bool VS = NJ > 7;
   extern __shared__ __align__(128) uint8_t smw[];
   __shared__ int fin[2];
   const int bx = int(blockIdx.x);
@@ -1848,7 +1964,9 @@ __global__ void __launch_bounds__(32 * (dwt::kMaxW + 1), 1) gemm_wt(dwt::ArgsW a
   // line: 8 · TB is a multiple of 128)
   const uint32_t kbr = uint32_t(NTm * TB), aoff = uint32_t(t0 * TB) & ~127u;
   const uint32_t aend = min((uint32_t(t1 * TB) + 127u) & ~127u, kbr);
-  float v[NJ][4] = {};
+  float v[VS ? 1 : NJ][4] = {};
+  float* vsm = reinterpret_cast<float*>(smw + size_t(nst) * SB + size_t(nst) * 16);  // (VS: [NJ · 4][nw][32])
+  auto vslot = [&](int j, int e) -> float& { return vsm[(j * 4 + e) * (nw * 32) + warp * 32 + lane]; };
   if (warp == nw) {  // the producer
     if (lane == 0) {
       const size_t kb = kbr;  // bytes between k rows
@@ -1882,6 +2000,11 @@ __global__ void __launch_bounds__(32 * (dwt::kMaxW + 1), 1) gemm_wt(dwt::ArgsW a
   } else if (warp < nw) {  // a consumer: column tile t0 + warp of the member
     const FLane<CODE> L(a16_step(lane));
     float c[NJ][4], T[NJ][4] = {};
+    if constexpr (VS)
+#pragma unroll
+      for (int j = 0; j < NJ; ++j)
+#pragma unroll
+        for (int e = 0; e < 4; ++e) vslot(j, e) = 0.f;
 #pragma unroll 1
     for (int i = 0; i < ns; ++i) {
       const int st = i % nst;
@@ -1913,7 +2036,11 @@ __global__ void __launch_bounds__(32 * (dwt::kMaxW + 1), 1) gemm_wt(dwt::ArgsW a
 #pragma unroll
           for (int e = 0; e < 4; ++e) {
             T[j][e] = __fadd_rn(T[j][e], c[j][e]);
-            if (se) v[j][e] = __fadd_rn(v[j][e], T[j][e]), T[j][e] = 0.f;
+            if (se) {
+              if constexpr (VS) vslot(j, e) = __fadd_rn(vslot(j, e), T[j][e]);
+              else v[j][e] = __fadd_rn(v[j][e], T[j][e]);
+              T[j][e] = 0.f;
+            }
           }
       }
     }
@@ -1925,8 +2052,14 @@ __global__ void __launch_bounds__(32 * (dwt::kMaxW + 1), 1) gemm_wt(dwt::ArgsW a
 #pragma unroll
     for (int j = 0; j < NJ; ++j) {
       const int m = 8 * j + 2 * t4;
-      if (m < M) Z[size_t(m) * out] = v[j][0], Z[size_t(m) * out + 8] = v[j][2];
-      if (m + 1 < M) Z[size_t(m + 1) * out] = v[j][1], Z[size_t(m + 1) * out + 8] = v[j][3];
+      float x[4];
+#pragma unroll
+      for (int e = 0; e < 4; ++e) {
+        if constexpr (VS) x[e] = vslot(j, e);
+        else x[e] = v[j][e];
+      }
+      if (m < M) Z[size_t(m) * out] = x[0], Z[size_t(m) * out + 8] = x[2];
+      if (m + 1 < M) Z[size_t(m + 1) * out] = x[1], Z[size_t(m + 1) * out + 8] = x[3];
     }
   }
   __threadfence();
@@ -2012,8 +2145,10 @@ void run_wt(const Mem* c, int n, int M, cudaStream_t st, void* ws) {
     auto go = [&](auto jj) {
       constexpr int NJ = decltype(jj)::value, AB = (NJ + 1) / 2 * 512;
       const int SB = dwt::kKps * (g.wbs + AB);
-      g.nst = std::min(16, (dwt::kSmem - 16 * 16) / SB);
-      const size_t smem = size_t(g.nst) * SB + size_t(g.nst) * 16;
+      const int vsl = NJ > 7 ? tpc * 32 * NJ * 4 * 4 : 0;  // (P1425: the totals' slots)
+      g.nst = std::min(16, (dwt::kSmem - 16 * 16 - vsl) / SB);
+      if (g.nst < 2) qlog::fail("fitq", "P1425: %d stages", g.nst);
+      const size_t smem = size_t(g.nst) * SB + size_t(g.nst) * 16 + vsl;
       launch(gemm_wt<Cd, NJ>, dim3(ctas), dim3(32 * (tpc + 1)), smem, st, g);
     };
     switch (nj) {
@@ -2023,13 +2158,14 @@ void run_wt(const Mem* c, int n, int M, cudaStream_t st, void* ws) {
       case 4: go(std::integral_constant<int, 4>{}); break;
       case 5: go(std::integral_constant<int, 5>{}); break;
       case 6: go(std::integral_constant<int, 6>{}); break;
-      default: go(std::integral_constant<int, 7>{}); break;  // (wt_can: ≤ 56 rows)
+      case 7: go(std::integral_constant<int, 7>{}); break;  // (wt_can: ≤ 56 rows)
+      default: go(std::integral_constant<int, 8>{}); break;  // (P1425: 57 … 64 rows)
     }
   });
 }
 // gemm_wt's calls: ≤ 56 rows, members of one k, ≤ 14 tiles a CTA at one CTA an SM
 bool wt_can(const Mem* c, int n, int M) {
-  if (M < 1 || M > 56) return false;
+  if (M < 1 || M > (fitq_model().wt64 || g_force == 33 ? 64 : 56)) return false;  // (P1425: to 64 rows)
   int NT = 0;
   for (int i = 0; i < n; ++i) {
     if (c[i].w->in != c[0].w->in) return false;
@@ -2464,12 +2600,7 @@ __device__ __forceinline__ float relu2c_f(float h, float c, float ci) {
   const float r = cl != cl ? cl : fmaxf(cl, 0.f);
   return __fmul_rn(r, r);
 }
-// P1412: the SwiGLU of a gate ‖ up pair's fp32 values, fl(fl(g / fl(1 + e^−g)) · u) (bf16 by the store's RN) — expf
-// (libdevice; the engines build every .cu with one set of nvcc flags, no fast math) and IEEE division: Muse Glimmer's
-// glue swiglu_f32 (muse's gate ‖ up epilogue) operation for operation
-__device__ __forceinline__ float glu_f32(float g, float u) {
-  return __fmul_rn(__fdiv_rn(g, __fadd_rn(1.0f, expf(-g))), u);
-}
+// (glu_f32: above, beside Args)
 __device__ __forceinline__ void tile8(const Args8N& an, int t, int nrb, int per, int& mi, int& nb, int& m0) {
   const int grp = t / per, rb0 = grp * kGemmGroup, gs = min(kGemmGroup, nrb - rb0);
   const int wi = t % per, cbg = wi / gs;
@@ -2822,7 +2953,7 @@ void init_once() {
       };
       wt(std::integral_constant<int, 1>{}), wt(std::integral_constant<int, 2>{}), wt(std::integral_constant<int, 3>{});
       wt(std::integral_constant<int, 4>{}), wt(std::integral_constant<int, 5>{}), wt(std::integral_constant<int, 6>{});
-      wt(std::integral_constant<int, 7>{});
+      wt(std::integral_constant<int, 7>{}), wt(std::integral_constant<int, 8>{});  // (8: P1425)
     };
     codes(std::integral_constant<int, 0x87>{}), codes(std::integral_constant<int, 0x8A>{});
     codes(std::integral_constant<int, 0x8C>{});
@@ -2853,7 +2984,10 @@ DCache g_dc;
 int g_cache_rows = kCacheRows;  // (tests: force 11 → every GEMM call)
 // the cache's K floor: 3072 (gemm8c_k: shorter K measured slower, below), 2048 under P1410 (gemm8r_k: o_proj's 2048 →
 // 6656 at M 2048 0.745 → 0.579 ms warm, 0.661 cold — mg15-a8c glim3)
-int dcache_min_in() { return fitq_model().pf8n ? 2048 : 3072; }
+int dcache_min_in() {  // (FitqModel::dc_min_in > 0: the model's floor)
+  const FitqModel m = fitq_model();
+  return m.dc_min_in > 0 ? m.dc_min_in : m.pf8n ? 2048 : 3072;
+}
 // the linear's decoded fragments in the cache (decoded now when not there), or nullptr: no cache for this call
 template <int C>
 const uint4* dcache_get(const uint32_t* t, int in, int out, int M, cudaStream_t s) {
@@ -2987,15 +3121,27 @@ void run(const FitqLin& w, int kind, const XT* x, int M, int ldx, void* y, int l
   const bool a8 = a8_for(kind);
   if (a8 && !ws) qlog::fail("fitq", "A8 needs a workspace");
   Args a = args_of(w, M, ldx, y, ldy, omode, x);
+  // P1430 fitq_whd: the head (rot_out 1, wider than dk takes) at ≤ 40 rows by P1421's gemm_wc sequence
+  if (!a8 && ws && w.rot_out == 1 && w.out > fdk::kOut && (g_force == 0 || g_force == 34) && fitq_model().dk) {
+    const fdk::Mem c{&w, x, ldx, y, ldy, omode};
+    if (fdk::wcs_take(&c, 1, M)) {
+      fdk::run_wcs<XT>(&c, 1, M, s, ws);
+      return;
+    }
+  }
   // P1401 fitq_dk: the three-kernel or the fused form by fdk::fused (forced: 6 the three-kernel, 15 the fused form)
   if (!a8 && ws && fdk::takes(w, M) && (M <= fdk::kMaxRows1 || g_force != 0) &&
       (g_force == 6 || g_force == 15 || g_force == 17 || g_force == 25 || g_force == 32 || g_force == 33 ||
+       g_force == 34 ||
        (g_force == 0 && fitq_model().dk))) {
     const fdk::Mem c{&w, x, ldx, y, ldy, omode};
-    if (fdk::wc_take(&c, 1, M)) fdk::run_wc<XT>(&c, 1, M, s, ws);  // (P1411)
+    if (fdk::wcs_take(&c, 1, M)) fdk::run_wcs<XT>(&c, 1, M, s, ws);  // (P1421: pieces back to back)
+    else if (fdk::wc_take(&c, 1, M)) fdk::run_wc<XT>(&c, 1, M, s, ws);  // (P1411)
+    else if (fdk::wcp_take(&c, M)) fdk::run_wcp<XT>(&c, M, s, ws);  // (P1420: gemm_wc in column pieces)
     else if (fdk::wt_take(&c, 1, M)) fdk::run_wt<XT>(&c, 1, M, s, ws);
     else if (fdk::cs_take(&c, 1, M)) fdk::run_cs<XT>(&c, 1, M, s, ws);  // (P1408)
-    else if (M <= fdk::kRows && (g_force == 15 || (g_force == 0 && fdk::fused(w, M)))) fdk::run_fk<XT>(&c, 1, M, s, ws);
+    else if (M <= fdk::kRows && ((g_force == 15 && w.out <= fdk::kOut) || (g_force == 0 && fdk::fused(w, M))))
+      fdk::run_fk<XT>(&c, 1, M, s, ws);
     else if (fdk::nf_take(&c, 1, M) || M > fdk::kMaxRows64) fdk::run_nf<XT>(&c, 1, M, s, ws);  // (P1406 / P1407)
     else fdk::run_n<XT>(&c, 1, M, s, ws);
     return;
@@ -3202,14 +3348,23 @@ bool fitq_linear_n(const FitqCall* c, int n, int kind, int M, cudaStream_t s, vo
   const FitqModel m = fitq_model();
   if (!m.dk || m.a8 || !ws || n < 1 || n > fdk::kMaxN || kind < 0 || kind > 4 || M <= 0) return false;
   fdk::Mem mc[fdk::kMaxN];
+  bool f32 = false;
   for (int i = 0; i < n; ++i) {
     check(*c[i].w);
-    if (c[i].yf) return false;  // (fp32 members: prompt chunks only)
-    if (c[i].w->code != c[0].w->code || !fdk::takes(*c[i].w, M)) return false;
+    f32 = f32 || c[i].yf;
+    if (!fdk::takes(*c[i].w, M)) return false;
     const int ldy = c[i].ldy ? c[i].ldy : c[i].w->out;
     if (ldy < c[i].w->out || ldy % 4) qlog::fail("fitq", "ldy %d for %d outputs", ldy, c[i].w->out);
-    mc[i] = fdk::Mem{c[i].w, c[i].x, c[i].ldx, c[i].y, ldy, kBF16};
+    mc[i] = c[i].yf ? fdk::Mem{c[i].w, c[i].x, c[i].ldx, c[i].yf, ldy, kF32} : fdk::Mem{c[i].w, c[i].x, c[i].ldx, c[i].y, ldy, kBF16};
   }
+  // P1421: the members' gemm_wc launches back to back (any codes and widths; fp32 members too)
+  if (fdk::wcs_take(mc, n, M)) {
+    init_once();
+    fdk::run_wcs<bf16>(mc, n, M, s, ws);
+    return true;
+  }
+  for (int i = 0; i < n; ++i)  // (the one-launch forms: one code, ≤ 16384 outputs, bf16 out — fp32 members: prompt chunks)
+    if (c[i].yf || c[i].w->code != c[0].w->code || c[i].w->out > fdk::kOut) return false;
   init_once();
   // ≤ 16 rows the fused form (engine 12-24 r3base: the three-kernel form +0.3 ms a 1-row verify, +0.6 at B4 — r2f's
   // form kept), above 16 rows (or force 6) the three-kernel one
@@ -3226,8 +3381,31 @@ size_t fitq_ws_bytes_n(const FitqLin* const* w, int n, int M) {
   for (int i = 0; i < n; ++i) b = std::max(b, fitq_ws_bytes(*w[i], M));
   return M > 0 && n <= fdk::kMaxN ? std::max(b, fdk::ws_bytes_n(w, n, M)) : b;
 }
+// P1422 fitq_gluw (decode kinds): the pair through P1421's sequence — the gate's pieces (fp32 into c[0].yf), then the
+// up's with the SwiGLU in their epilogue (kGluU: the gate's g read there — its launches ended before the up's first
+// one passed griddepcontrol.wait) → y bf16; no fp32 up values, no SwiGLU launch. Every condition before any launch.
+bool glu_dec(const FitqCall* c, int M, bf16* y, int ldy, cudaStream_t s, void* ws) {
+  const FitqModel fm = fitq_model();
+  if (!fm.gluw || !fm.dk || fm.a8 || !ws || !y || !c[0].yf || M <= 0) return false;
+  if (!ldy) ldy = c[0].w->out;
+  for (int i = 0; i < 2; ++i) {
+    if (!c[i].w || !c[i].x) return false;
+    check(*c[i].w);
+    if (c[i].w->in != c[0].w->in || c[i].w->out != c[0].w->out || c[i].w->rot_out == 1 || !fdk::takes(*c[i].w, M))
+      return false;
+  }
+  if ((c[0].ldy ? c[0].ldy : c[0].w->out) != ldy || ldy < c[0].w->out || ldy % 4) return false;
+  const fdk::Mem mc[2] = {fdk::Mem{c[0].w, c[0].x, c[0].ldx, c[0].yf, ldy, kF32},
+                          fdk::Mem{c[1].w, c[1].x, c[1].ldx, y, ldy, kGluU, c[0].yf}};
+  if (!fdk::wcs_take(mc, 2, M)) return false;
+  init_once();
+  fdk::run_wcs<bf16>(mc, 2, M, s, ws);
+  return true;
+}
 bool fitq_glu_n(const FitqCall* c, int kind, int M, bf16* y, int ldy, cudaStream_t s, void* ws, const FitqOp8* op) {
-  return kind == 1 && c && glu_n(c, M, y, ldy, s, ws, op);
+  if (!c || kind < 0 || kind > 4) return false;
+  if (kind != 1) return !op && glu_dec(c, M, y, ldy, s, ws);  // (P1422)
+  return glu_n(c, M, y, ldy, s, ws, op);
 }
 size_t fitq_ws_bytes_glu(const FitqLin& w, int M) { return M > 0 ? op8_bytes(w, M) + glu_ws_bytes() : 0; }
 bool fitq_linear_relu2c(const FitqLin& w, int kind, const bf16* x, int M, int ldx, bf16* y, float c, cudaStream_t s,
@@ -3292,5 +3470,6 @@ void fitq_test_dk(int pf, int pfa) { fdk::g_pf = pf, fdk::g_pfa = pfa < 0 ? 4 : 
 void fitq_test_ring(int slots) { fdk::g_ring = slots; }
 void fitq_test_cfg(int mtb, int mb, int lv) { fdk::g_mtb = mtb, fdk::g_mb = mb, fdk::g_lv = lv; }
 void fitq_test_ws(int ko, int pfa) { fdk::g_wcko = ko, fdk::g_wcpfa = pfa; }
+void fitq_test_wcs(int pb) { fdk::g_wcs_pb = pb; }
 
 }  // namespace PLUS_NS

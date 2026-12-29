@@ -45,8 +45,8 @@
 // ≥ out and % 4 == 0), 16-byte aligned (fp32) / 8-byte (bf16); streams 16-byte aligned; M ≥ 0.
 #pragma once
 // (the test bindings' guard: switches newer than common-1.6.41 — dk64 … pf8n, dws, a8_xr; 3: fitq_glu_n; 4:
-// fitq_linear_relu2c)
-#define PLUS_FITQ_SWITCHES 4
+// fitq_linear_relu2c; 5: FitqModel::dc_min_in; 6: FitqModel::dkw)
+#define PLUS_FITQ_SWITCHES 6
 #include <cuda_fp16.h>
 #include <cstddef>
 #include <cstdint>
@@ -135,6 +135,38 @@ struct FitqModel {
   // chunk's lanes run under it (the RDMA all-reduce's add / placement blocks) find SMs while it runs instead of waiting
   // for its end — the same tiles, chains and epilogues: same bits
   int pf_res = 0;
+  // 0 by default (the rule: the A8 prompt decode cache takes K ≥ 2048 under pf8n, else ≥ 3072): a model's patch — the
+  // cache's K floor (> 0), e.g. 512 for a K-512 down projection (gemm8r_k through the cache instead of
+  // gemm8w_k's in-CTA decode) — the same fragments and chains (cached == decoded, force 11): same bits; also read by
+  // fitq_dcache_bytes (the model's cache size)
+  int dc_min_in = 0;
+  // off by default (dk takes ≤ 16384 outputs, wider calls the decode kernel or — past 16 rows — the prompt GEMM): P1420
+  // fitq_dkw — with dk, A16 calls of 16385 … 32768 outputs at rot_out 128 (Muse Glimmer's TP1 gate / up, 19968) by the
+  // dk family too: with dws, the single calls of ≤ 40 rows by P1411's gemm_wc in column pieces (one rot_n, then a
+  // gemm_wc launch a piece of ≤ 2 · SMs 128-column blocks — the pieces even, each as wide as a call P1411 takes alone),
+  // else dk's forms that take any width (P1406 / P1408 / the three-kernel form; fitq_linear_n keeps ≤ 16384) — the same
+  // chains: same bits
+  bool dkw = false;
+  // off by default (each call its own rot_n and gemm_wc launch): P1421 fitq_wseq — with dws, A16 decode-kind calls of
+  // ≤ 40 rows on ≥ 4 K1024 splits (the long ones): a fitq_linear_n set's members (any codes and widths to 32768, fp32
+  // yf members too — e.g. gate and up) and single calls as one rot_n for all, then each member in even pieces of whole
+  // 128-column blocks (≥ 24 a piece), a gemm_wc launch a piece back to back (a piece's CTAs take the SMs the previous
+  // one's leave) — the same chains: same bits
+  bool wseq = false;
+  // off by default (fitq_glu_n: prompt chunks only): P1422 fitq_gluw — with wseq, fitq_glu_n on decode-kind calls too:
+  // the gate's pieces (fp32 into c[0].yf), then the up's with the SwiGLU in their epilogue (P1412's operations) → y
+  // bf16 — no fp32 up values, no SwiGLU launch; the same bits as the two fp32 calls then the SwiGLU
+  bool gluw = false;
+  // off by default (gemm_wt to 56 rows): P1425 fitq_wt64 — with dws, gemm_wt's calls of 57 … 64 rows too (NJ 8, the
+  // totals in shared memory so c and T stay unspilled) instead of P1408 / P1406 — the same adds: same bits
+  bool wt64 = false;
+  // off by default: P1426 fitq_wcq — with dws, fitq_linear_n groups of 33 … 40 rows by gemm_wc whatever their block
+  // count (q ‖ k ‖ v ‖ gate: 34 blocks) — same bits
+  bool wcq = false;
+  // off by default (the head: the decode kernel to 16 rows, the prompt GEMM past them): P1430 fitq_whd — with dk + wseq
+  // + dws, a rot_out 1 call wider than dk takes (the head) at ≤ 40 rows by P1421's gemm_wc sequence (its short last
+  // 128-column block's missing tiles neither copied nor decoded) — the same chains: same bits
+  bool whd = false;
 };
 FitqModel fitq_model();  // MODEL: kernels/fitq/fitq.cu
 
@@ -199,6 +231,8 @@ size_t fitq_ws_bytes_n(const FitqLin* const* w, int n, int M);
 // Glimmer's glue swiglu_f32 (muse's fused gate ‖ up epilogue): the same bits as fitq_linear_n with yf members then that
 // SwiGLU. op: as fitq_linear_n's. ws ≥ fitq_ws_bytes_glu(gate, the largest M). false = not taken (nothing launched:
 // another kind, the A16 form, pf8n off, M ≤ 64, a member the cache does not take, members not a pair as above).
+// P1422 (FitqModel::gluw): decode kinds too (op unused: nullptr) — c[0].yf the gate's fp32 outputs (written: [M][ldy],
+// ldy the same as y's), M ≤ 40, ws as fitq_ws_bytes_n of the pair; false = not taken (nothing launched)
 bool fitq_glu_n(const FitqCall* c, int kind, int M, bf16* y, int ldy, cudaStream_t s, void* ws,
                 const FitqOp8* op = nullptr);
 size_t fitq_ws_bytes_glu(const FitqLin& w, int M);
@@ -253,5 +287,7 @@ void fitq_test_ring(int slots);  // P1406's ring of split slots forced to `slots
 void fitq_test_ws(int ko, int pfa);  // P1411's gemm_wc knockouts (force 32): 1 no MMA, 2 the stream alone, 5 no consumers
                                      // and no A copies — timing only, wrong values; P1411's L2 prefetch depth (k rows
                                      // past the ring, 0 the default) — the same bits
+void fitq_test_wcs(int pb);  // P1421's blocks a gemm_wc launch at most (0: the rule, 2 · SMs); force 34: P1421 at any call
+                             // of ≤ 40 rows it can cut — the same bits
 
 }  // namespace PLUS_NS

@@ -17,6 +17,7 @@ Decode content (--seqs; root CLAUDE.md §4: decode on prose and on code, thinkin
 prose,code by default when the model has engine/tests/prose_prompt.json — conc_prof.py's contents in turn in one run,
 each line labelled prose/… or code/… ('prose' = that file: a long-essay request + its own prose filler; 'code' =
 conc_prof's code request on doc_long); without that file conc_prof's default (code). 'name=FILE' as conc_prof.py.
+Each content's rounds read the answer — the prose, the code — not the thinking before it (conc_prof.py's after think).
 --base-rows N  the engine's step buffers for N rows at most (init max_rows ≤ N) — a longer prefill chunk (e.g. the group
 profile's --pf-rows 8192) then runs as the server's would: as sub-steps of N, or as one step when the model has a
 patch for it (MODEL: e.g. a step from the KV pool's arena, switched on through XX_PATCHES).

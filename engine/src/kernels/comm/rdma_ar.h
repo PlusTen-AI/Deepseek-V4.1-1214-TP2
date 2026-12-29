@@ -123,6 +123,12 @@ class RdmaAR final : public Transport {  // "pair": world 2 (core/transport.h)
   bool put_ready() const override;  // a region exists and the stream-memop path is usable (no stream ever captured)
   bool put_ok(const ZcPut* p, int np) const override;
   void put(const ZcPut* p, int np, cudaStream_t s) override;
+  // core/transport.h rows_call: a call of the fused path (wire bytes M·wl·2 above the LL limit, ≤ the fused path's 1 MiB —
+  // 2 MiB with P133; one staging, ld / wl % 8 == 0, buf 16-byte aligned), CTA m = row m, rows grouped into chunks of
+  // ~rows_kb KiB (XX_RDMA_ROWS_KB, 16; ≤ 64 chunks) — the call counted, flagged and sequenced as any fused call
+  bool rows_call(bf16* buf, int M, int ld, int wl, cudaStream_t s,
+                 const std::function<void(const ArRowsDesc&, cudaStream_t)>& launch) override;
+  void tune_rows(int kb);  // tests: rows_call's chunk KiB (> 0)
   int rails() const override;
   size_t max_elems() const override;
   // the stall watch: calls issued (host), the call the proxy follows, the last doorbell this GPU rang and the last flag

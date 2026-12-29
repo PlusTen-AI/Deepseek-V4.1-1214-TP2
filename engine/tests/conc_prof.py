@@ -27,13 +27,19 @@ decides the acceptance (thinking + code, the common decode kind). Rank 0 prints.
                 "filler" (text, or a list of paragraphs joined by blank lines; tokenized here by the server's tokenizer;
                 none: doc_long), "thinking" (false: the request without thinking, as a client's enable_thinking
                 false; none: CHAT_THINKING) and "sampling" ({temperature, top_k, top_p} over the serving sampling, e.g.
-                {"temperature": 0} for a greedy copy of a content beside it; "min_p" too). "after_think" (N, or true = 4096: before
-                the content's rounds every slot decodes, uncounted, until its reply closed its thinking block — the chat's
-                think_end token — or N tokens: the rounds then read the answer, e.g. the code itself of a thinking code
-                request; Flash's own code replies think ~900 tokens, more than a run's rounds reach). Each content: the
-                slots reset and prefilled again, then its rounds and parts; the width steps on the first content only.
-                After a content's rounds a [think] line: where each slot's reply closed its thinking block (or that it is
-                still open) — the rounds before that read the thinking, not the answer.
+                {"temperature": 0} for a greedy copy of a content beside it; "min_p" too). After think (default on for
+                every content whose request thinks — the built-in code one too —, when the chat has a think_end token;
+                root CLAUDE.md §4 "thinking + prose / thinking + code" = thinking on, the rows read the prose / the
+                code): before the content's rounds every slot decodes, uncounted, until its reply closed its thinking
+                block (the chat's think_end token), so the timed rounds read the answer, not the thinking (replies of
+                the default effort think 300 … 5,000+ tokens: more than a run's rounds reach). A FILE's "after_think":
+                N = at most N tokens (true: AFTER_THINK), false / 0 = off (the rounds from the reply's first token).
+                The slots get AFTER_THINK more positions for it (the rounds keep --chunk's room after the answer's
+                start); a slot whose thinking is still open at the cap stops the run (its rounds would read
+                thinking). Each content: the slots reset and prefilled again, then its rounds and parts; the width
+                steps on the first content only. After a content's rounds a [think] line: where each slot's reply
+                closed its thinking block (or that it is still open) and where it ended (an end token, generation_config
+                eos — rounds past it read text after the reply).
 --variants      'name[@scope]=toggles;…', each on top of the defaults: toggles '+patch,-patch', 'th=a,b,…' (the stopping
                 thresholds of drafts 2, 3, … — the binding's spec_rule th, the built ones restored after) and 'fixed=N' (the
                 binding's spec_rule: core/spec.h SpecRule.fixed, the drafts a sequence in rounds of more than rule.solo
@@ -127,6 +133,9 @@ CODES = (CODE,
 DRAFT_PREFIXES = tuple(getattr(M, "DRAFT_PREFIXES", ("draft.",)))
 # MODEL: server/model.py CHAT_THINKING — the request's thinking decision (the template's top level when on)
 CHAT_THINKING = getattr(M, "CHAT_THINKING", True)
+# after think (the docstring): the most tokens a slot decodes, uncounted, to close its thinking block before a content's
+# rounds — and the positions the slots get for it (12-28 logs: default-effort replies closed at 300 … 5,000+ tokens)
+AFTER_THINK = 16384
 
 
 def floor_block():
@@ -145,9 +154,31 @@ def request(model_dir, text=None, ch=None, thinking=None):
     (thinking False: without thinking)"""
     if ch is None:
         ch = ext.chat(model_dir)
-    th = CHAT_THINKING if thinking is None else bool(thinking) and CHAT_THINKING
+    th = thinks(thinking)
     ids = ch.encode_chat(ch.render([{"role": "user", "content": text or CODE}], thinking=th))
     return ids, ch.defaults
+
+
+def thinks(thinking=None):
+    """a request's thinking switch: a content FILE's "thinking" (none: CHAT_THINKING)"""
+    return CHAT_THINKING if thinking is None else bool(thinking) and CHAT_THINKING
+
+
+def after_think(name, j=None):
+    """AFTER[name]: the content's after-think cap (the docstring) — on by default when its request thinks and the chat
+    has a think_end token; a FILE's "after_think" (j): N, true (AFTER_THINK) or false / 0 (off)"""
+    v = (j or {}).get("after_think")
+    if v is None:
+        if THINK["end"] is not None and thinks((j or {}).get("thinking")):
+            AFTER[name] = AFTER_THINK
+        return
+    if v is False or v == 0:
+        return
+    if THINK["end"] is None:
+        raise SystemExit(f"--content {name}: after_think, but the chat has no think_end token")
+    if not thinks(j.get("thinking")):
+        raise SystemExit(f"--content {name}: after_think, but its request does not think")
+    AFTER[name] = AFTER_THINK if v is True else int(v)
 
 
 def contents(spec, model_dir, doc_long, distinct=False):
@@ -156,10 +187,12 @@ def contents(spec, model_dir, doc_long, distinct=False):
     (the code ones: CODES; a FILE: its "distinct" list) — the content's request ids are the first's"""
     ch = ext.chat(model_dir)
     THINK["end"] = getattr(ch, "think_end", None)  # (the [think] lines / after_think: the token closing a thinking block)
+    THINK["eos"] = set(getattr(ch, "eos", ()) or ())  # (the [think] lines: where a reply ended)
 
     def code_content(name):
         if distinct:
             SLOTS[name] = [request(model_dir, t, ch)[0] for t in CODES]
+        after_think(name)  # (the rounds read the code, not the thinking about it)
         return (name, request(model_dir, ch=ch)[0], doc_long)
     if not spec:
         return [code_content("")], ch.defaults
@@ -188,17 +221,14 @@ def contents(spec, model_dir, doc_long, distinct=False):
             SLOTS[name] = [request(model_dir, t, ch, j.get("thinking"))[0] for t in ds]
         if j.get("sampling"):  # (rounds: this content's sampling over the serving one — e.g. T 0 beside it)
             SAMPLING[name] = j["sampling"]
-        if j.get("after_think"):  # (rounds: read after each slot's thinking block — the docstring)
-            if THINK["end"] is None:
-                raise SystemExit(f"--content {name}: after_think, but the chat has no think_end token")
-            AFTER[name] = 4096 if j["after_think"] is True else int(j["after_think"])
+        after_think(name, j)  # (rounds: read after each slot's thinking block — the docstring)
     return out, ch.defaults
 
 
 SLOTS = {}  # contents() with --distinct: a content's requests (ids) by content name — slot b takes the (b mod n)-th
 SAMPLING = {}  # contents(): a content FILE's "sampling" ({temperature, top_k, top_p, min_p}) by content name
-AFTER = {}  # contents(): a content FILE's "after_think" (tokens at most) by content name
-THINK = {"end": None}  # contents(): the chat's think_end token id
+AFTER = {}  # contents(): a content's after-think cap (tokens at most) by content name — after_think()
+THINK = {"end": None, "eos": set()}  # contents(): the chat's think_end token id and its end tokens
 
 
 def reply_sets(spec, model_dir, cont, dflt):
@@ -306,19 +336,22 @@ def main(a, say):
     NR = 1 + M.DRAFTS  # rows a sequence verifies a round at most
     CH = a.chunk
     LR = max(NR * S, 64)  # server/main.py: max(slots × (drafts + 1), …)
-    E = ext.load("engine", ext.engine_sources(), log=f"/tmp/build{a.rank}.log", ldflags=ext.ENGINE_LDFLAGS)
-    E.init(ext.init_cfg(M, a.model, a.table, a.rank, a.head_ip, a.port, S, a.ctx + CH, CH, LR,
-                        world=getattr(a, "world", 2), links=getattr(a, "links", "")))
-    m0 = E.mem_free()
-    ext.after_init(E, M)  # MODEL: server/model.py INIT_CALLS, then draft_init(DRAFTER, draft_args)
-    m1 = E.mem_free()
-    say(f"[mem] {S} slots, ctx {a.ctx + CH}, logit_rows {LR} · MemFree GiB by rank after load "
-        f"{'/'.join(f'{x:.1f}' for x in m0)} · after the init calls and draft_init {'/'.join(f'{x:.1f}' for x in m1)}")
     d, = ext.prompts(a.prompts, ("doc_long",))
     distinct = bool(getattr(a, "distinct", False))
     if distinct and getattr(a, "replies", 0):
         raise SystemExit("--distinct: the continued rounds' (not with --replies — its \"requests\" already differ)")
     cont, dflt = contents(a.content, a.model, d, distinct)  # [(name, request ids, filler ids)]
+    # after think: the slots' positions for the thinking decoded before the rounds (the rounds keep --chunk's room)
+    TR = 0 if getattr(a, "replies", 0) else max([AFTER[x[0]] for x in cont if x[0] in AFTER], default=0)
+    E = ext.load("engine", ext.engine_sources(), log=f"/tmp/build{a.rank}.log", ldflags=ext.ENGINE_LDFLAGS)
+    E.init(ext.init_cfg(M, a.model, a.table, a.rank, a.head_ip, a.port, S, a.ctx + CH + TR, CH, LR,
+                        world=getattr(a, "world", 2), links=getattr(a, "links", "")))
+    m0 = E.mem_free()
+    ext.after_init(E, M)  # MODEL: server/model.py INIT_CALLS, then draft_init(DRAFTER, draft_args)
+    m1 = E.mem_free()
+    say(f"[mem] {S} slots, ctx {a.ctx + CH + TR}{f' ({TR} for after think)' if TR else ''}, logit_rows {LR} · MemFree "
+        f"GiB by rank after load {'/'.join(f'{x:.1f}' for x in m0)} · after the init calls and draft_init "
+        f"{'/'.join(f'{x:.1f}' for x in m1)}")
     T = float(dflt.get("temperature", 1.0))
     tk = int(dflt.get("top_k", -1) or 0)
     tk = tk if tk > 0 else 0
@@ -420,14 +453,17 @@ def main(a, say):
         say(f"[mem] after {S} × {a.ctx}-token prefills ({time.perf_counter() - t0:.0f} s; {rq_s}) "
             f"{'/'.join(f'{x:.1f}' for x in m3)} GiB · sampling T {T} top_k {tk} top_p {tp} min_p {mp}" +
             (f" · content {lab} (filler {len(d)} tokens)" if lab else ""))
-        if lab in AFTER:  # after_think: every slot decodes (uncounted) until its thinking block closed or N tokens
-            t1, nmax = time.perf_counter(), min(AFTER[lab], a.ctx + CH - len(ids) - 2048)
+        if lab in AFTER:  # after think: every slot decodes (uncounted) until its thinking block closed or N tokens
+            t1, nmax = time.perf_counter(), min(AFTER[lab], a.ctx + CH + TR - len(ids) - 2048)
             while True:
                 left = [b for b in range(S) if THINK["end"] not in gen_toks[b] and len(gen_toks[b]) < nmax]
                 if not left:
                     break
                 rounds(left, 1)
             say(f"[think] {lab}: after_think ({time.perf_counter() - t1:.0f} s) — " + think_line())
+            if any(THINK["end"] not in gen_toks[b] for b in range(S)):  # (its rounds would read thinking)
+                raise SystemExit(f"--content {lab}: a slot's thinking still open after {nmax} tokens — a larger "
+                                 f"\"after_think\" (content FILE), or a request that thinks less")
 
     defaults = {}
     for var in variants:
@@ -630,8 +666,11 @@ def main(a, say):
         te, out = THINK["end"], []
         for b in range(S):
             g = gen_toks[b]
-            out.append(f"slot {b} closed at token {g.index(te) + 1} of {len(g)}" if te is not None and te in g else
-                       f"slot {b} open after {len(g)} tokens")
+            x = (f"slot {b} closed at token {g.index(te) + 1} of {len(g)}" if te is not None and te in g else
+                 f"slot {b} open after {len(g)} tokens")
+            k0 = g.index(te) + 1 if te is not None and te in g else 0
+            e = next((i + 1 for i in range(k0, len(g)) if g[i] in THINK["eos"]), 0)
+            out.append(x + (f", ended at token {e}" if e else ""))
         return " · ".join(out)
 
     def copies(sl, cpr):

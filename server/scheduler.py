@@ -255,6 +255,9 @@ PUSH_DELAY_S = 0.0002  # the pusher starts this long after a wake-up: the engine
 MIN_PIECE = 512        # server.decode_chunk: a prompt piece has at least this many rows (well above the decode-path
                        # rows, ≤ 128, so a piece runs the prefill kernels as the whole chunk does)
 PLACE_RETRY_S = 0.05   # a request waiting to be placed while nothing runs is tried again this soon
+FRONT_NOTE_S = 1.0     # the [req] line names the HTTP front's part (handler start → queued: the body read, then parse +
+                       # render + tokenize) when it took this long — a client's slow upload or a stuck prompt build shows
+                       # in the log, not only in results/serve/timing.log (its first token counts from the queue)
 GATHER_POLL_S = 0.002  # server.prefill_gather_ms: a held read (nothing ran) looks again this soon (a submit wakes it)
 CKPT_TAIL = 1024       # P146: a checkpoint this many tokens before a prompt's end (the same text, another question)
 CKPT_GAP = 512         # P146: planned checkpoints closer than this to the reuse start, the prompt's last row or another
@@ -280,6 +283,17 @@ def loop_room(tail):
             k += 1
         best = max(best, k)
     return max(1, LOOP_SPAN - best)
+
+
+def _front_note(r):
+    """the [req] line's note on the time before the queue (Req.t0): the HTTP front's marks Req.th (app.py: handler start,
+    body read, parsed, rendered, encoded) — '' below FRONT_NOTE_S or without marks (/v1/completions, a direct submit)"""
+    th = getattr(r, "th", None)
+    if not th or r.t0 - th[0] < FRONT_NOTE_S:
+        return ""
+    body = th[1] - th[0] if len(th) > 1 else None
+    return (f" · queued {r.t0 - th[0]:.2f} s after it came in"
+            + (f" (body read {body:.2f} s, prompt made {r.t0 - th[1]:.2f} s)" if body is not None else ""))
 
 
 class Req:
@@ -2076,6 +2090,7 @@ class Scheduler:
                 f"first token {ttft:.2f} s · output {r.n_out:,} · {tps:.1f} tok/s · {why}"
                 + (f" · placed after {r.t_place - r.t0:.2f} s" if r.t_place and r.t_place - r.t0 >= PLACE_RETRY_S
                    else "")
+                + _front_note(r)
                 + (f" · thinking closed ({r.forced})" if r.forced else "")
                 + (f" · preempted {r.preempts}× (pool full)" if r.preempts else "")
                 + (f" · copy {r.cpn[0]} rounds ({r.cpn[1]} whole, {r.cpn[3]:,} tokens of {r.cpn[2]:,} rows)"

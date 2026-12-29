@@ -16,7 +16,8 @@
 //        (NIB 2 / 3 / 4 = 2.0's Q2 / Q3 / Q4)
 //   r  = SC·c + DL·f (f = the step's fine field of each value, F bits; F 0: none; bytes stay < 256), q = byte v of r
 //   value = (q − centre) · unit · s_row[output]
-// Codes (L, kS = kS_c, F, NIB, SC, DL, centre, W) — FORMAT.md v2.0 §2's table: fq2p5 (32, 10, 0, 3, 1, 0, 22.5, 20),
+// Codes (L, kS = kS_c, F, NIB, SC, DL, centre, W) — FORMAT.md v2.0 §2's table: fq2 (32, 8, 0, 3, 1, 0, 22.5, 16),
+// fq2p5 (32, 10, 0, 3, 1, 0, 22.5, 20),
 // fq3 (32, 8, 1, 2, 1, 8, 19.0, 24), fq3p5 (24, 6, 2, 2, 1, 4, 21.0, 28), fq4 (32, 8, 2, 3, 1, 4, 28.5, 32),
 // fq4p5 (32, 10, 2, 3, 1, 4, 28.5, 36), fq5 (32, 8, 3, 3, 4, 7, 114.5, 40), fq5p5 (24, 6, 4, 3, 3, 4, 97.5, 44),
 // fq6 (32, 8, 4, 4, 3, 4, 120.0, 48). Code value = 0x80 | 2·bits (kernels/fitq/fitq_dense.h FitqCode).
@@ -44,6 +45,12 @@ namespace fitq {
 
 template <int CODE>
 struct Code;
+template <>
+struct Code<0x84> {  // fq2 (Q3, no fine bits; fq4's coarse ring alone)
+  static constexpr int L = 32, kS = 8, F = 0, NIB = 3, SC = 1, DL = 0, W = 16, WC = 16;
+  static constexpr float C = 22.5f;
+  static constexpr bool kWide = false;  // A8: q ≤ 45
+};
 template <>
 struct Code<0x85> {  // fq2p5 (Q3, no fine bits)
   static constexpr int L = 32, kS = 10, F = 0, NIB = 3, SC = 1, DL = 0, W = 20, WC = 20;
@@ -94,7 +101,7 @@ struct Code<0x8C> {  // fq6 (Q4 form)
 };
 template <int CODE>
 constexpr bool code_ok() {
-  return CODE == 0x85 || CODE == 0x86 || CODE == 0x87 || CODE == 0x88 || CODE == 0x89 || CODE == 0x8A || CODE == 0x8B ||
+  return CODE == 0x84 || CODE == 0x85 || CODE == 0x86 || CODE == 0x87 || CODE == 0x88 || CODE == 0x89 || CODE == 0x8A || CODE == 0x8B ||
          CODE == 0x8C;
 }
 template <int CODE>

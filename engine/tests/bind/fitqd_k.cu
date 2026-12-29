@@ -20,6 +20,16 @@ void fitqd_set_dcs(bool on) { g_fitqd_model.dcs = on; }
 void fitqd_set_dsw(bool on) { g_fitqd_model.dsw = on; }
 void fitqd_set_a8_xr(bool on) { g_fitqd_model.a8_xr = on; }  // (the A8 operand from FORMAT.md §4's fp32 x_rot)
 void fitqd_set_dws(bool on) { g_fitqd_model.dws = on; }
+#if PLUS_FITQ_SWITCHES >= 5
+void fitqd_set_dc_min_in(int k) { g_fitqd_model.dc_min_in = k; } 
+#endif
+#if PLUS_FITQ_SWITCHES >= 6
+void fitqd_set_dkw(bool on) { g_fitqd_model.dkw = on; }  // (P1420)
+void fitqd_set_wseq(bool on) { g_fitqd_model.wseq = on; }  // (P1421)
+void fitqd_set_gluw(bool on) { g_fitqd_model.gluw = on; }  // (P1422)
+void fitqd_set_wt64(bool on, bool wcq) { g_fitqd_model.wt64 = on, g_fitqd_model.wcq = wcq; }  // (P1425 / P1426)
+void fitqd_set_whd(bool on) { g_fitqd_model.whd = on; }  // (P1430)
+#endif
 
 // test_fitqd_dec.py --ws: the bytes of a call read as plain sequential streams (a warp a contiguous 16 KB run, 8 16-byte
 // loads a lane in flight, L1 bypassed) — the stream ceiling of a linear's bytes without FITQ's tile order

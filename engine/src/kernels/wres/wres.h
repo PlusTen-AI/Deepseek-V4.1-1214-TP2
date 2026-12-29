@@ -25,6 +25,8 @@
 
 namespace PLUS_NS {
 
+struct ArRowsDesc;  // core/transport.h (kernels/comm/rdma_ar_dev.cuh)
+
 struct WresWrite {
   const float* omega = nullptr;  // write logits fp32 [NS] (device; the checkpoint's bf16 widened)
   const float* kappa = nullptr;  // retention logits fp32 [NS]
@@ -53,6 +55,16 @@ void wres_step(bf16* S, int lds, int T, const bf16* init, int ldx, const WresWri
 // tests: the factors a kernel uses for logits l [NS] (device fp32): out fp32 [4][NS] = w_s, ret_s (with max_forget),
 // σ_r(l_s), f_s = bf16(σ_r(l_s))
 void wres_factors(const float* l, float max_forget, float* out, cudaStream_t s);
+// The step whose update is an all-reduce's result, in the transport's kernel (core/comm.h Comm::ar_rows → d: the
+// pair's fused path, one CTA a row): the update rows (d's buffer, ld elements a row, H ≤ ld ≤ 2H) all-reduced in place
+// (all_reduce_bf16's sums) and the step of wres_step(S, lds, T, nullptr, 0, wr, r, nr) with wr's update = the summed
+// rows' first H columns (two 1: + their next H, the second output — wr->u / u2 are not read) — the same bits as the
+// all-reduce followed by wres_step; two 2: ld 2H, the call's wire rows [the first H | this rank's half of the second
+// (H / 2 at H + rank · H / 2)] (Comm::ar_rows wl = 1.5 H) — the first H summed, the second gathered by halves: the bytes
+// the all-reduce of rows whose second part holds −0.0 in the peer's half gives (and that row's step). Launched as a
+// programmatic dependent when d says so (P077)
+void wres_ar_step(const ArRowsDesc& d, int two, bf16* S, int lds, const WresWrite* wr, const WresRead* r, int nr,
+                  cudaStream_t s);
 int wres_hidden();
 int wres_streams();
 

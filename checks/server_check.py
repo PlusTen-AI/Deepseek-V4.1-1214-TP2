@@ -968,7 +968,7 @@ def reuse():
 def needle():
     """One request per --needle length: three short facts at 10% / 50% / 90% of a filler text, all asked at once (a
     length past the server's context is cut to it; the prompt is counted by /tokenize and its filler fitted to the
-    length — long fillers' line numbers take more tokens than the short probe's)."""
+    length — long fillers' line numbers take more tokens than the short probe's). A random line first: read cold."""
     tpl = tokens_per_line()
     q = "\n\nWhat are the access codes for the red, green and blue vaults? Reply with the three codes only, in that order."
     for n in [int(x) for x in a.needle.split(",") if x]:
@@ -976,13 +976,15 @@ def needle():
             n = CTX - 1024
         rng = random.Random(n)
         facts = [(v, d, f"{rng.randint(1000, 9999)}-QX") for v, d in (("red", 0.1), ("green", 0.5), ("blue", 0.9))]
+        head = f"[check {os.urandom(8).hex()}]\n"  # a new prompt each run: a prefix a server kept from an earlier run
+        # or start (a [prefix] file on disk) never stands in for this read — its time is a cold read's
 
         def build(k):
             lines = filler(k, 23).split("\n")
             for v, d, code in reversed(facts):  # deepest first, so the earlier insertions keep their places
                 at = int(len(lines) * d)
                 lines[at:at] = [f"Important: the access code for the {v} vault is {code}."]
-            return [{"role": "user", "content": "\n".join(lines) + q}]
+            return [{"role": "user", "content": head + "\n".join(lines) + q}]
 
         k = int((n - 300) / tpl)
         for _ in range(4):  # fit the filler: scale its lines by the counted length until it is within the target

@@ -16,6 +16,16 @@ void fitqd_set_dcs(bool on);
 void fitqd_set_dsw(bool on);
 void fitqd_set_a8_xr(bool on);
 void fitqd_set_dws(bool on);
+#if defined(PLUS_FITQ_SWITCHES) && PLUS_FITQ_SWITCHES >= 5
+void fitqd_set_dc_min_in(int k);
+#endif
+#if defined(PLUS_FITQ_SWITCHES) && PLUS_FITQ_SWITCHES >= 6
+void fitqd_set_dkw(bool on);
+void fitqd_set_wseq(bool on);
+void fitqd_set_gluw(bool on);
+void fitqd_set_wt64(bool on, bool wcq);
+void fitqd_set_whd(bool on);
+#endif
 #if defined(PLUS_FITQ_SWITCHES) && PLUS_FITQ_SWITCHES >= 3
 void fitqd_swiglu(const float* g, const float* u, size_t n, bf16* out, cudaStream_t s);
 #endif
@@ -200,6 +210,29 @@ std::vector<torch::Tensor> glu(std::vector<torch::Tensor> st, std::vector<torch:
   cudaEventDestroy(a), cudaEventDestroy(b);
   return {y, torch::full({1}, double(ms) / iters, x.options().dtype(torch::kFloat64))};
 }
+#if defined(PLUS_FITQ_SWITCHES) && PLUS_FITQ_SWITCHES >= 6
+// P1422 (test_fitqd_dec.py --wseq): fitq_glu_n on decode kinds — a gate ‖ up pair, x bf16 [M, K] → {y bf16 [M, out],
+// g fp32 [M, out]} (empty: not taken)
+std::vector<torch::Tensor> glu_dec(std::vector<torch::Tensor> st, std::vector<torch::Tensor> sr,
+                                   std::vector<torch::Tensor> si, std::vector<torch::Tensor> so, int code, double unit,
+                                   int rot_out, torch::Tensor x) {
+  TORCH_CHECK(st.size() == 2, "a gate ‖ up pair");
+  const int M = int(x.size(0));
+  P::FitqLin w[2];
+  P::FitqCall c[2];
+  for (int i = 0; i < 2; ++i) {
+    w[i] = lin(st[i], sr[i], si[i], so[i], code, unit, rot_out);
+    c[i] = P::FitqCall{&w[i], reinterpret_cast<const bf16*>(x.data_ptr()), int(x.stride(0)), nullptr, 0};
+  }
+  auto y = torch::zeros({M, w[0].out}, x.options().dtype(torch::kBFloat16));
+  auto g = torch::zeros({M, w[0].out}, x.options().dtype(torch::kFloat32));
+  c[0].yf = reinterpret_cast<float*>(g.data_ptr());
+  const P::FitqLin* wp[2] = {&w[0], &w[1]};
+  auto ws = torch::empty({int64_t(P::fitq_ws_bytes_n(wp, 2, M)) + 256}, x.options().dtype(torch::kUInt8));
+  if (!P::fitq_glu_n(c, 0, M, reinterpret_cast<bf16*>(y.data_ptr()), 0, cur(), ws.data_ptr())) return {};
+  return {y, g};
+}
+#endif
 // the reference SwiGLU (fitqd_k.cu: Glimmer's glue swiglu_f32 as it is) on fp32 g, u → bf16; iters > 0: ms a call too
 std::vector<torch::Tensor> swiglu_ref(torch::Tensor g, torch::Tensor u, int iters) {
   TORCH_CHECK(g.scalar_type() == torch::kFloat && u.scalar_type() == torch::kFloat && g.is_contiguous() &&
@@ -390,6 +423,18 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("set_dsw", [](bool on) { PLUS_NS::fitqd_set_dsw(on); });
   m.def("set_a8_xr", [](bool on) { PLUS_NS::fitqd_set_a8_xr(on); });
   m.def("set_dws", [](bool on) { PLUS_NS::fitqd_set_dws(on); });
+#if defined(PLUS_FITQ_SWITCHES) && PLUS_FITQ_SWITCHES >= 5
+  m.def("set_dc_min_in", [](int k) { PLUS_NS::fitqd_set_dc_min_in(k); });
+#endif
+#if defined(PLUS_FITQ_SWITCHES) && PLUS_FITQ_SWITCHES >= 6
+  m.def("set_dkw", [](bool on) { PLUS_NS::fitqd_set_dkw(on); });  // (P1420)
+  m.def("set_wseq", [](bool on) { PLUS_NS::fitqd_set_wseq(on); });  // (P1421)
+  m.def("set_gluw", [](bool on) { PLUS_NS::fitqd_set_gluw(on); });  // (P1422)
+  m.def("set_wt64", [](bool on, bool wcq) { PLUS_NS::fitqd_set_wt64(on, wcq); });  // (P1425 / P1426)
+  m.def("set_whd", [](bool on) { PLUS_NS::fitqd_set_whd(on); });  // (P1430)
+  m.def("glu_dec", &glu_dec);
+  m.def("test_wcs", [](int pb) { PLUS_NS::fitq_test_wcs(pb); });
+#endif
   m.def("test_ws", [](int ko, int pfa) { PLUS_NS::fitq_test_ws(ko, pfa); });
   m.def("probe_seq", [](std::vector<torch::Tensor> st, int iters) {
     std::vector<const void*> p;

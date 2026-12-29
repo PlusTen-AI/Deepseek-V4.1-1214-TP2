@@ -148,6 +148,12 @@ sequences — e.g. lanes or row splits that a step's total rows switch on must k
 
 ## 2. Model hooks (`models/<m>/`, read by the common files)
 
+The HTTP APIs beside the chat endpoint — `/v1/responses` (OpenAI's Responses API, `server/responses.py`) and
+`/v1/messages` + `/v1/messages/count_tokens` (Anthropic's Messages API, `server/messages.py`) — turn a request into the
+chat endpoint's body and run it on the chat path (`app.py` chat_begin / chat_run): they take no hook of their own; the
+template, efforts, parser, LiveCalls and media hooks below serve them as they serve the chat endpoint, and a request
+and the chat request it converts to make the same engine calls (test_sched.py resp, msgs).
+
 | file | what |
 |---|---|
 | `plus.toml` | names: short (C++ namespace, metric prefix), env prefix, project label, served name, checkpoint folder, image, container; *opt* stem (the public name stem: owned_by `<stem>-engine`, `.<stem>-download`, helper / dev containers, locks; default short); *opt* build_skip (common sources the build leaves out: ext.engine_sources); tree only: common pin, overrides, omit |

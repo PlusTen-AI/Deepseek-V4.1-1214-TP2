@@ -61,7 +61,7 @@ void mhc_boundary(const MhcW& m, const bf16* out, bf16* R, int r0, int M, float*
   if (M <= 0) return;
   const auto a = lib::make_args<P>(m.fnq, m.sb, m.nw, out, R, r0, M, post, comb, inp, pre, pre);
   if (dec) lib::chunk_rows<P, 3>(a, lib::kDecRB, true, s, cpa());
-  else lib::pf2<P, 3>(a, 4, false, s, cpa());
+  else lib::pf2<P, 3>(a, 4, patch::on(patch::mhc_pf_disc), s, cpa());  // (P4919: the library's discard form)
 }
 
 void mhc_boundary32(const MhcW& m, const float* out, bf16* R, int r0, int M, float* post, float* comb, float* pre,
@@ -69,7 +69,7 @@ void mhc_boundary32(const MhcW& m, const float* out, bf16* R, int r0, int M, flo
   if (M <= 0) return;
   const auto a = lib::make_args<MhcPolicy32>(m.fnq, m.sb, m.nw, reinterpret_cast<const bf16*>(out), R, r0, M, post, comb,
                                              inp, pre, pre);
-  lib::pf2<MhcPolicy32, 3>(a, 4, false, s, cpa());
+  lib::pf2<MhcPolicy32, 3>(a, 4, patch::on(patch::mhc_pf_disc), s, cpa());  // (P4919)
 }
 
 void mhc_stored(const MhcW& m, bf16* R, int r0, int M, float* post, float* comb, float* pre, bf16* inp, bool dec,

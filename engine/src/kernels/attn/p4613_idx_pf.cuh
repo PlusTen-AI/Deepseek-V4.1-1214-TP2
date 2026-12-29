@@ -59,11 +59,44 @@ __device__ __forceinline__ uint32_t relu_mul_bf16x2(uint32_t x, uint32_t w) {  /
 __device__ __forceinline__ float lo_of(uint32_t x) { return __uint_as_float(x << 16); }
 __device__ __forceinline__ float hi_of(uint32_t x) { return __uint_as_float(x & 0xFFFF0000u); }
 
+// P4915 idx_pf_sel (the sampled bound, after HY4.1 P2114 / P2110): the pass's arguments beyond ScoreP — st the sample's
+// page stride (idxsel sample_stride), Lk [rows][ldk] the sample's okeys (MODE 1), T0 [rows] the rows' bounds (k_t0s),
+// cnt [rows] and ck / cg [rows][ld] the candidates (MODE 3: appended; cnt holds the sample's appends on entry)
+struct SelP {
+  int st = 0;
+  uint32_t* Lk = nullptr;
+  int ldk = 0;
+  const uint64_t* T0 = nullptr;
+  int* cnt = nullptr;
+  uint32_t* ck = nullptr;
+  int* cg = nullptr;
+  long ld = 0;
+};
+// a row's index space (U its entries) and index j's entry: MODE 0 every entry (j itself), 1 the sample's (entries of
+// pages ≡ 0 mod st: idxsel sample_lg), 3 the rest (idxsel ns_lg) — both monotone in j, so j < n ⇔ entry < U
+template <int MODE>
+__device__ __forceinline__ int idx_n(int U, int st) {
+  if constexpr (MODE == 0) return U;
+  else if constexpr (MODE == 1) return idxsel::sample_count(U, st);
+  else return idxsel::ns_count(U, st);
+}
+template <int MODE>
+__device__ __forceinline__ int idx_ent(int j, int st) {
+  if constexpr (MODE == 0) return j;
+  else if constexpr (MODE == 1) return idxsel::sample_lg(j, st);
+  else return idxsel::ns_lg(j, st);
+}
+
 // grid (entry blocks of 256, row splits of rows_per_cta), 256 threads. Lane (g, t) of warp w, tile j: entries
 // i0 + g (MMA row g) and i0 + 8 + g (row g + 8), i0 = base + 16(2w + j); its K bytes 4t + 16i of a row (dims 8t + 32i
 // … +7: MMA k = 8t … of step i / 2, half i % 2 — scale group i), the same bytes of q as B (column g = head 8nt + g).
-template <bool POOL>
-__global__ void __launch_bounds__(kT) k_score_pf(ScoreP p, int rows_per_cta) {
+// MODE (P4915): 0 the fp32 scores at the entry (L, and Lb with POOL), 1 the sample's okeys at the sample index (Lk),
+// 3 the entries outside the sample whose key64 (okey, entry) ≥ the row's T0 appended to its candidates (one ballot and
+// one atomic a warp and row over its 32 entries) — the same scores in every mode.
+template <bool POOL, int MODE = 0>
+__global__ void __launch_bounds__(kT) k_score_pf(ScoreP p, int rows_per_cta, SelP q) {
+  static_assert(MODE == 0 || MODE == 1 || MODE == 3, "modes 0, 1, 3");
+  static_assert(!POOL || MODE == 0, "block maxima: mode 0");
   __shared__ __align__(16) Sm S;
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
   const int base = blockIdx.x * kSPos;
@@ -84,7 +117,7 @@ __global__ void __launch_bounds__(kT) k_score_pf(ScoreP p, int rows_per_cta) {
         if (rw.slot >= 0) {
           const int U = (rw.pos + 1) / p.ratio;
           sl = rw.slot;
-          n = U > kIdxTop ? U : 0;
+          n = U > kIdxTop ? idx_n<MODE>(U, q.st) : 0;
         }
       }
       S.n[st][tid] = n, S.slot[st][tid] = sl;
@@ -110,7 +143,7 @@ __global__ void __launch_bounds__(kT) k_score_pf(ScoreP p, int rows_per_cta) {
         __syncthreads();
         for (int i = rc + rr + 1 + tid; i < rb; i += kT) {
           const CsaRow rw = p.rows[p.r0 + i];
-          if (rw.slot == sl) atomicMax(&S.lim, (rw.pos + 1) / p.ratio);
+          if (rw.slot == sl) atomicMax(&S.lim, idx_n<MODE>((rw.pos + 1) / p.ratio, q.st));
         }
         __syncthreads();
         const int lim = S.lim;
@@ -123,13 +156,13 @@ __global__ void __launch_bounds__(kT) k_score_pf(ScoreP p, int rows_per_cta) {
 #pragma unroll
           for (int i = 0; i < 4; ++i) ka[j][i] = kb[j][i] = 0u;
           if (e0 < lim) {
-            const uint8_t* r = kbase + (size_t)e0 * kIdxRowBytes;
+            const uint8_t* r = kbase + (size_t)idx_ent<MODE>(e0, q.st) * kIdxRowBytes;
 #pragma unroll
             for (int i = 0; i < 4; ++i) ka[j][i] = __ldg(reinterpret_cast<const uint32_t*>(r + 4 * t + 16 * i));
             s0 = __ldg(reinterpret_cast<const uint32_t*>(r + 64));
           }
           if (e1 < lim) {
-            const uint8_t* r = kbase + (size_t)e1 * kIdxRowBytes;
+            const uint8_t* r = kbase + (size_t)idx_ent<MODE>(e1, q.st) * kIdxRowBytes;
 #pragma unroll
             for (int i = 0; i < 4; ++i) kb[j][i] = __ldg(reinterpret_cast<const uint32_t*>(r + 4 * t + 16 * i));
             s1 = __ldg(reinterpret_cast<const uint32_t*>(r + 64));
@@ -161,42 +194,96 @@ __global__ void __launch_bounds__(kT) k_score_pf(ScoreP p, int rows_per_cta) {
         wpk[nt] = (__float_as_uint(ww.y) & 0xFFFF0000u) | (__float_as_uint(ww.x) >> 16);
       }
       const int pr = rc + rr;
+      if constexpr (MODE == 0) {
 #pragma unroll
-      for (int j = 0; j < kTiles; ++j) {
-        const int i0 = base + (warp * kTiles + j) * 16;
-        float sc[2];
+        for (int j = 0; j < kTiles; ++j) {
+          const int i0 = base + (warp * kTiles + j) * 16;
+          float sc[2];
 #pragma unroll
-        for (int hf = 0; hf < 2; ++hf) {  // hf 0: entry i0 + g (D rows g), 1: entry i0 + 8 + g
-          uint32_t x[4];
+          for (int hf = 0; hf < 2; ++hf) {  // hf 0: entry i0 + g (D rows g), 1: entry i0 + 8 + g
+            uint32_t x[4];
 #pragma unroll
-          for (int nt = 0; nt < 4; ++nt) x[nt] = relu_mul_bf16x2(bf16x2_rn(d[j][nt][2 * hf], d[j][nt][2 * hf + 1]), wpk[nt]);
-          float hsum[2];
+            for (int nt = 0; nt < 4; ++nt) x[nt] = relu_mul_bf16x2(bf16x2_rn(d[j][nt][2 * hf], d[j][nt][2 * hf + 1]), wpk[nt]);
+            float hsum[2];
 #pragma unroll
-          for (int hv = 0; hv < 2; ++hv) {  // half hv: heads 16hv … (nt 2hv, 2hv + 1); s_x = p_x + p_{x+8}
-            const float sA = __fadd_rn(lo_of(x[2 * hv]), lo_of(x[2 * hv + 1]));  // s_{2t}
-            const float sB = __fadd_rn(hi_of(x[2 * hv]), hi_of(x[2 * hv + 1]));  // s_{2t+1}
-            float u = __fadd_rn(sA, sB);
-            u = __fadd_rn(u, __shfl_xor_sync(0xffffffffu, u, 1));
-            u = __fadd_rn(u, __shfl_xor_sync(0xffffffffu, u, 2));
-            hsum[hv] = u;
+            for (int hv = 0; hv < 2; ++hv) {  // half hv: heads 16hv … (nt 2hv, 2hv + 1); s_x = p_x + p_{x+8}
+              const float sA = __fadd_rn(lo_of(x[2 * hv]), lo_of(x[2 * hv + 1]));  // s_{2t}
+              const float sB = __fadd_rn(hi_of(x[2 * hv]), hi_of(x[2 * hv + 1]));  // s_{2t+1}
+              float u = __fadd_rn(sA, sB);
+              u = __fadd_rn(u, __shfl_xor_sync(0xffffffffu, u, 1));
+              u = __fadd_rn(u, __shfl_xor_sync(0xffffffffu, u, 2));
+              hsum[hv] = u;
+            }
+            sc[hf] = latent::rbf(__fadd_rn(hsum[0], hsum[1]));
           }
-          sc[hf] = latent::rbf(__fadd_rn(hsum[0], hsum[1]));
+          const int e0 = i0 + g, e1 = i0 + 8 + g;
+          {
+            float* Lr = p.L + (size_t)pr * p.ldl;
+            if (t == 0 && e0 < n) Lr[e0] = sc[0];
+            if (t == 1 && e1 < n) Lr[e1] = sc[1];
+          }
+          if constexpr (POOL) {  // block maxima: blocks i0 / 8 (entries i0 + g) and i0 / 8 + 1 (i0 + 8 + g)
+            float m0 = e0 < n ? sc[0] : -INFINITY, m1 = e1 < n ? sc[1] : -INFINITY;
+#pragma unroll
+            for (int o = 4; o < 32; o <<= 1) {
+              m0 = fmaxf(m0, __shfl_xor_sync(0xffffffffu, m0, o));
+              m1 = fmaxf(m1, __shfl_xor_sync(0xffffffffu, m1, o));
+            }
+            if (lane == 0) {
+              float* Lbr = p.Lb + (size_t)pr * p.ldb;
+              if (i0 < n) Lbr[i0 / 8] = m0;
+              if (i0 + 8 < n) Lbr[i0 / 8 + 1] = m1;
+            }
+          }
         }
-        const int e0 = i0 + g, e1 = i0 + 8 + g;
-        float* Lr = p.L + (size_t)pr * p.ldl;
-        if (t == 0 && e0 < n) Lr[e0] = sc[0];
-        if (t == 1 && e1 < n) Lr[e1] = sc[1];
-        if constexpr (POOL) {  // block maxima: blocks i0 / 8 (entries i0 + g) and i0 / 8 + 1 (i0 + 8 + g)
-          float m0 = e0 < n ? sc[0] : -INFINITY, m1 = e1 < n ? sc[1] : -INFINITY;
+      } else {  // MODE 1 / 3: the same terms and tree, the quad's sums transposed — lane t ends with the entry of tile
+        // t >> 1, half t & 1 (each sum (a + b) on one lane is (b + a) on its partner: fp32 adds commute, the same bits)
+        uint32_t x[kTiles][2][4];
+        float u[kTiles][2][2];  // [tile][entry half][head half]: this lane's s_{2t} + s_{2t+1}
 #pragma unroll
-          for (int o = 4; o < 32; o <<= 1) {
-            m0 = fmaxf(m0, __shfl_xor_sync(0xffffffffu, m0, o));
-            m1 = fmaxf(m1, __shfl_xor_sync(0xffffffffu, m1, o));
+        for (int j = 0; j < kTiles; ++j)
+#pragma unroll
+          for (int hf = 0; hf < 2; ++hf) {
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt)
+              x[j][hf][nt] = relu_mul_bf16x2(bf16x2_rn(d[j][nt][2 * hf], d[j][nt][2 * hf + 1]), wpk[nt]);
+#pragma unroll
+            for (int hv = 0; hv < 2; ++hv) {
+              const float sA = __fadd_rn(lo_of(x[j][hf][2 * hv]), lo_of(x[j][hf][2 * hv + 1]));
+              const float sB = __fadd_rn(hi_of(x[j][hf][2 * hv]), hi_of(x[j][hf][2 * hv + 1]));
+              u[j][hf][hv] = __fadd_rn(sA, sB);
+            }
           }
-          if (lane == 0) {
-            float* Lbr = p.Lb + (size_t)pr * p.ldb;
-            if (i0 < n) Lbr[i0 / 8] = m0;
-            if (i0 + 8 < n) Lbr[i0 / 8 + 1] = m1;
+        const bool o1 = t & 1, o2 = t & 2;
+        float w[kTiles][2];  // xor 1: this lane keeps entry half t & 1 — (u_t + u_{t^1})
+#pragma unroll
+        for (int j = 0; j < kTiles; ++j)
+#pragma unroll
+          for (int hv = 0; hv < 2; ++hv) {
+            const float mine = o1 ? u[j][1][hv] : u[j][0][hv], send = o1 ? u[j][0][hv] : u[j][1][hv];
+            w[j][hv] = __fadd_rn(mine, __shfl_xor_sync(0xffffffffu, send, 1));
+          }
+        float z[2];  // xor 2: this lane keeps tile t >> 1 — ((u_0 + u_1) + (u_2 + u_3))
+#pragma unroll
+        for (int hv = 0; hv < 2; ++hv) {
+          const float mine = o2 ? w[1][hv] : w[0][hv], send = o2 ? w[0][hv] : w[1][hv];
+          z[hv] = __fadd_rn(mine, __shfl_xor_sync(0xffffffffu, send, 2));
+        }
+        const float v = latent::rbf(__fadd_rn(z[0], z[1]));  // half 0 + half 1, rounded to bf16
+        const int ji = base + (warp * kTiles + (t >> 1)) * 16 + 8 * (t & 1) + g;  // this lane's entry index
+        const uint32_t k = idxsel::okey(v);
+        if constexpr (MODE == 1) {
+          if (ji < n) q.Lk[(size_t)pr * q.ldk + ji] = k;
+        } else {  // the warp's 32 entries once each: one ballot, one atomic a warp and row
+          const int ent = idx_ent<MODE>(ji, q.st);
+          const bool keep = ji < n && idxsel::key64(k, ent) >= __ldg(q.T0 + pr);
+          const unsigned bal = __ballot_sync(0xffffffffu, keep);
+          int at = 0;
+          if (lane == 0 && bal) at = atomicAdd(q.cnt + pr, __popc(bal));
+          at = __shfl_sync(0xffffffffu, at, 0);
+          if (keep) {
+            const long o = (size_t)pr * q.ld + at + __popc(bal & ((1u << lane) - 1));
+            q.ck[o] = k, q.cg[o] = ent;
           }
         }
       }
@@ -207,7 +294,8 @@ __global__ void __launch_bounds__(kT) k_score_pf(ScoreP p, int rows_per_cta) {
 }  // namespace pf4613
 
 // the pass's plain-mode scores (and Lb when given) by k_score_pf: U = the highest row's entries
-inline void launch_score_pf(const ScoreP& p, int U, cudaStream_t s) {
+template <int MODE = 0>
+inline void launch_score_pf(const ScoreP& p, int U, cudaStream_t s, const pf4613::SelP& q = pf4613::SelP{}) {
   using namespace pf4613;
   static const int nsm = [] {
     int d, v;
@@ -216,12 +304,15 @@ inline void launch_score_pf(const ScoreP& p, int U, cudaStream_t s) {
     return v;
   }();
   if (p.rows_n <= 0 || U <= 0) return;
-  const int nblk = cdiv(U, kSPos);
+  const int nidx = MODE == 0 ? U : MODE == 1 ? idxsel::sample_count(U, q.st) : idxsel::ns_count(U, q.st);
+  if (nidx <= 0) return;
+  const int nblk = cdiv(nidx, kSPos);
   const int rch = cdiv(p.rows_n, kSR);  // ~8 CTAs an SM: split the rows when the entry blocks alone give too few
   const int ys = std::min(rch, std::max(1, cdiv(8 * nsm, nblk)));
   const int rpc = cdiv(rch, ys) * kSR;
   const dim3 grid(nblk, cdiv(p.rows_n, rpc));
-  if (p.Lb) k_score_pf<true><<<grid, kT, 0, s>>>(p, rpc);
-  else k_score_pf<false><<<grid, kT, 0, s>>>(p, rpc);
+  if constexpr (MODE != 0) k_score_pf<false, MODE><<<grid, kT, 0, s>>>(p, rpc, q);
+  else if (p.Lb) k_score_pf<true><<<grid, kT, 0, s>>>(p, rpc, q);
+  else k_score_pf<false><<<grid, kT, 0, s>>>(p, rpc, q);
   CUDA_CHECK(cudaGetLastError());
 }

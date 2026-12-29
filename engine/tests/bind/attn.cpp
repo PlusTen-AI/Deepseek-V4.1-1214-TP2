@@ -65,14 +65,16 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("attn_ws_bytes", [](int M) { return (int64_t)csa_attn_ws_bytes(M); });
   m.def("attn", [](torch::Tensor q, torch::Tensor staged, torch::Tensor ring, torch::Tensor comp, torch::Tensor idx,
                    torch::Tensor cnt, torch::Tensor sink, torch::Tensor cs, torch::Tensor o, torch::Tensor rows,
-                   bool prefill, torch::Tensor ws) {
+                   bool prefill, torch::Tensor ws, bool q_raw) {
     CsaAttn a;
+    a.q_raw = q_raw;  // P4907
     a.q = P<bf16>(q), a.ldq = q.stride(0), a.staged = P<uint8_t>(staged), a.ring = ring_of(ring);
     a.comp = P<uint8_t>(comp), a.comp_stride = comp.numel() ? comp.stride(0) : 0;
     a.idx = P<int>(idx), a.cnt = P<int>(cnt), a.ldi = idx.numel() ? int(idx.stride(0)) : kCsaListLd;
     a.sink = P<float>(sink), a.cs = P<float2>(cs), a.o = P<bf16>(o), a.ldo = o.stride(0);
     csa_attn(a, R(rows), int(rows.size(0)), prefill, P<float>(ws), size_t(ws.numel()) * 4, st());
-  });
+  }, pybind11::arg("q"), pybind11::arg("staged"), pybind11::arg("ring"), pybind11::arg("comp"), pybind11::arg("idx"), pybind11::arg("cnt"), pybind11::arg("sink"),
+     pybind11::arg("cs"), pybind11::arg("o"), pybind11::arg("rows"), pybind11::arg("prefill"), pybind11::arg("ws"), pybind11::arg("q_raw") = false);
   // P4760: the prefill kind with the wo_a operands instead of o — xh [4, rows, 4096] fp16, suh [4, 4096] fp16
   m.def("attn_xh", [](torch::Tensor q, torch::Tensor staged, torch::Tensor ring, torch::Tensor comp, torch::Tensor idx,
                       torch::Tensor cnt, torch::Tensor sink, torch::Tensor cs, torch::Tensor xh, torch::Tensor suh,

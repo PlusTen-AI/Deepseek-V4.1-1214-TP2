@@ -34,11 +34,15 @@ ap.add_argument("--no-time", action="store_true")
 ap.add_argument("--log", default="/tmp/build-dspark.log")
 ap.add_argument("--mk", action="store_true", help="P3311 / P3312: the timing pass only the Markov chain (5 steps after a "
                 "cold read), B 1 / 4: base · P3311 · P3312 · both · markov alone")
+ap.add_argument("--h2-chain", action="store_true", help="with --h2: the timing pass the 5-step chain only")
+ap.add_argument("--h2", action="store_true", help="P3350 dsp_head2 / P3351 dsp_mk8: their checks (section 7) and the "
+                "timing pass only the draft head M 5 / 20 and the 5-step chain B 1 / 4: base vs P3351 vs P3350 vs both")
 ap.add_argument("--blk", action="store_true", help="P3115 dsp_attn_blk: the timing pass only attention M 5 / 20, base vs "
                 "the patch (the checks as always, + the patch's output == the base's bitwise)")
 a = ap.parse_args()
-m = ext.load("dspark", ["src/kernels/dspark/dspark.cu", "src/model/patches.cc", "src/kernels/sample/sample.cu",
-                        "src/kernels/sample/penalty.cu", "src/kernels/sample/p809_greedy_conf.cu"], log=a.log)
+m = ext.load("dspark", ["src/kernels/dspark/dspark.cu", "src/kernels/dspark/dsp_head2.cu", "src/kernels/exl3/exl3.cu",
+                        "src/model/patches.cc", "src/kernels/sample/sample.cu", "src/kernels/sample/penalty.cu",
+                        "src/kernels/sample/p809_greedy_conf.cu"], log=a.log)
 if a.build:
     print("[dspark] built")
     sys.exit(0)
@@ -326,10 +330,15 @@ for i in range(Mb):  # a row alone: its block rows still the call's kb rows (b0 
     alone.append(oi)
 ok(torch.equal(o, o1) and torch.equal(o, torch.cat(alone)), "attention: repeated == alone == in a 40-row call (bitwise)")
 m.patch("dsp_attn_blk", True)  # P3115: a CTA a (block, head) — the 40-row call (8 blocks) vs the base's, bitwise
+m.patch("dsp_attn_stage", False)
 o2 = torch.empty_like(o)
 m.attn(qa, kb, rows_t(rows), rg, sink, INV, o2)
+m.patch("dsp_attn_stage", True)  # P3354: each 64-key block staged first
+o3 = torch.empty_like(o)
+m.attn(qa, kb, rows_t(rows), rg, sink, INV, o3)
 m.patch("dsp_attn_blk", False)
 ok(torch.equal(o, o2), "P3115 dsp_attn_blk: the 40-row call (8 blocks, anchors incl. n < 128) == the base kernel (bitwise)")
+ok(torch.equal(o, o3), "P3354 dsp_attn_stage: the 40-row call == the base kernel (bitwise)")
 
 # ---- 4. Markov / confidence / swiglu / put ------------------------------------------------------------------------
 E = rnd(129280, MR, sc=0.5)
@@ -394,8 +403,245 @@ for Vp in (VR, 1000):
                    f"P3312 Vp {Vp} B {Bq} off {off} rev {rev}: z and the part rec == markov + gumbel_part_rows (bitwise; "
                    f"draws {rd[:, 1].tolist()[:4]} argmax {rd[:, 3].tolist()[:4]})")
 
+# ---- 7. P3351 dsp_mk8 / P3350 dsp_head2 ------------------------------------------------------------------------------
+# P3351: the int8 rows == the rule bitwise (s = fl(max|W| / 127), q = rn(fl(W / s))); markov_draw8's z and rec ==
+# gumbel_part_rows on that z (bitwise); its bias vs float64 of the int8 rows (rel 1e-5) and vs the bf16 rows (size only).
+# P3350 on a synthetic 6-bit EXL3 head slice (5120 × 64,640, svh ±0.03: logits ~ N(0, 2²)): the turned basis
+# reproduces exl3_linear (xh @ T, rel 1e-4); the copy decoded in torch (2-bit and 2 + 4-bit error vs T: sizes); the scan
+# == a torch form of its integer dots and fp32 steps bitwise at M 5 / 13 / 20 / 30 / 40 (KS 1 / 1 / 2 / 2 / 4 — a row's
+# value the same at every M: batch invariant); the chain (step + refine, 8 sequences × 5 steps × 4 seeds, greedy and
+# sampled rows, int8 and bf16 Markov rows): z' − scan vs float64 Markov (rel 1e-5), draws vs the full head's draw
+# (exl3_linear + bf16 Markov + gumbel_part_rows: agreement counted, ≥ 0.9 asked as a sanity bound), repeated == bitwise.
+if a.h2:
+    # P3352: markov_draw with the lane's E values in registers == the shared-memory base (z and rec bitwise)
+    for Bq in (1, 3, 4, 8, 16):
+        prev = torch.randint(0, 129280, (Bq * 5,), generator=g, device=dev, dtype=torch.int32)
+        temp = torch.tensor([(0.0, 1.0, 0.6, 1.3)[b % 4] for b in range(Bq)], dtype=F32, device=dev)
+        seed = u64([(0x9E3779B97F4A7C15 * (b + 5)) % (1 << 64) for b in range(Bq)])
+        ctr = u64([3000 + 5 * b for b in range(Bq)])
+        z0 = torch.randn(Bq, 5 * VR, generator=g, device=dev) * 3
+        rr, zz = [], []
+        for on in (False, True):
+            m.patch("dsp_mk_reg", on)
+            zd = z0.clone()
+            rd = torch.zeros(Bq, 4, dtype=torch.int32, device=dev)
+            m.markov_draw(zd, 5 * VR, Bq, prev[2:], 5, E, W, bool(Bq & 1), VR, temp, seed, ctr, rd, m.mk_ws(Bq, VR))
+            rr.append(rd), zz.append(zd)
+        m.patch("dsp_mk_reg", False)
+        ok(torch.equal(zz[0], zz[1]) and torch.equal(rr[0], rr[1]),
+           f"P3352 dsp_mk_reg B {Bq}: z and the part rec == the base (bitwise)")
+    W8, w8s = m.mk8_build(W)
+    wf = W.float()
+    # the rule with IEEE divisions (tensor / tensor: torch's tensor / python-float divides by a reciprocal — u2 / u3's
+    # 2398 values apart came from that reference, not the kernel)
+    s_ref = wf.abs().amax(1) / torch.full((VR,), 127.0, device=dev)
+    s_ref = torch.maximum(s_ref, torch.tensor(1.17549435e-38, device=dev))
+    q_ref = torch.round(wf / s_ref[:, None].expand_as(wf)).clamp(-127, 127).to(torch.int8)
+    nq = int((W8 != q_ref).sum())
+    ok(torch.equal(w8s, s_ref) and nq == 0,
+       f"P3351 mk8_build: scales and int8 rows == the rule (bitwise; {nq} of {W8.numel()} values apart)")
+    W8d = W8.double() * w8s.double()[:, None]
+    for Bq in (1, 4, 8):
+        prev = torch.randint(0, 129280, (Bq * 5,), generator=g, device=dev, dtype=torch.int32)
+        temps = [(0.0, 1.0, 0.6, 1.3)[b % 4] for b in range(Bq)]
+        temp = torch.tensor(temps, dtype=F32, device=dev)
+        seed = u64([(0x9E3779B97F4A7C15 * (b + 3)) % (1 << 64) for b in range(Bq)])
+        ctr = u64([2000 + 7 * b for b in range(Bq)])
+        z0 = torch.randn(Bq, 5 * VR, generator=g, device=dev) * 3
+        mws = m.mk_ws(Bq, VR)
+        for off in (0, VR):
+            zd = z0.clone()
+            rd = torch.zeros(Bq, 4, dtype=torch.int32, device=dev)
+            m.markov_draw8(zd, 5 * VR, Bq, prev[1:], 5, E, W8, w8s, off, temp, seed, ctr, rd, mws, off == 0)
+            ra = torch.zeros(Bq, 4, dtype=torch.int32, device=dev)
+            m.gpart(zd, 5 * VR, Bq, VR, off, temp, seed, ctr, ra, m.gp_ws(Bq))
+            mk64 = E[prev[1::5].long()].double() @ W8d.t()
+            mkbf = E[prev[1::5].long()].double() @ W.double().t()
+            got = zd[:, :VR].double() - z0[:, :VR].double()
+            rel = ((got - mk64).abs().max() / mk64.abs().max()).item()
+            relbf = ((mk64 - mkbf).norm() / mkbf.norm()).item()
+            ok(torch.equal(rd, ra) and rel < 1e-5 and torch.equal(zd[:, VR:], z0[:, VR:]),
+               f"P3351 markov_draw8 B {Bq} off {off}: rec == gumbel_part_rows on its z (bitwise), bias rel {rel:.1e} vs "
+               f"float64 of the int8 rows (int8 vs bf16 rows: rel rms {relbf:.1e})")
+
+    VT, BITS = VR, 6
+    tr = torch.randint(-32768, 32768, (320, VT // 16, 16 * BITS), generator=g, device=dev, dtype=torch.int32).to(torch.int16)
+    suh = (torch.randint(0, 2, (5120,), generator=g, device=dev) * 2 - 1).to(torch.float16)
+    svh = ((torch.randint(0, 2, (VT,), generator=g, device=dev) * 2 - 1) * 0.03).to(torch.float16)
+    H2 = m.h2_build(tr, suh, svh)
+    code, rest, fine, t8, s8 = H2
+    torch.cuda.synchronize()
+    wp = torch.empty(5120, VT, dtype=torch.float16, device=dev)
+    m.reconstruct(tr, suh, svh, wp)
+    Hm = torch.ones(1, 1, device=dev)
+    while Hm.shape[0] < 128:
+        Hm = torch.cat([torch.cat([Hm, Hm], 1), torch.cat([Hm, -Hm], 1)], 0)
+    torch.backends.cuda.matmul.allow_tf32 = False
+    Tref = ((wp.float().view(5120, VT // 128, 128) @ Hm).view(5120, VT) * 0.088388347648 * svh.float()).t().contiguous()
+    del wp
+    XM = 40
+    xr = rnd(XM, 5120)
+    yb = torch.empty(XM, VT, device=dev)
+    m.head_lin(tr, suh, svh, xr, yb, m.exl3_ws(tr, suh, svh, XM))
+    xh = torch.empty(XM, 5120, dtype=torch.float16, device=dev)
+    m.rotate(tr, suh, svh, xr, xh)
+    yT = xh.float() @ Tref.t()
+    relT = ((yT - yb).abs().max() / yb.abs().max()).item()
+    # the copy in torch: codes C [V][5120] (k = 256 ch + 64 j + 16 q + 4 l4 + b), sc [V][80], rest R, sf
+    cb_ = code.view(VT // 16, 20, 1152)
+    cw = cb_[:, :, :1024].contiguous().view(torch.int32).long() & 0xFFFFFFFF          # [T][20][16 w · 4 l4 · 4 j]
+    cw = cw.view(VT // 16, 20, 16, 4, 4).permute(0, 2, 1, 4, 3).reshape(VT, 20, 4, 1, 4, 1)  # [v][ch][j][q][l4][b]
+    sh_ = torch.arange(4, device=dev)
+    Cq = (cw >> (8 * sh_.view(1, 1, 1, 1, 1, 4) + 2 * sh_.view(1, 1, 1, 4, 1, 1))) & 3
+    Cq = Cq.reshape(VT, 5120).float()
+    sc_ = cb_[:, :, 1024:].contiguous().view(torch.float16).view(VT // 16, 20, 16, 4).permute(0, 2, 1, 3).reshape(VT, 80)
+    rw = rest.view(VT, 20, 4, 4).permute(0, 1, 3, 2).reshape(VT, 20, 4, 1, 4, 1)       # [v][ch][j][q][l4][b]
+    Rq = (rw >> (4 * (4 * sh_.view(1, 1, 1, 4, 1, 1) + sh_.view(1, 1, 1, 1, 1, 4)))) & 15
+    Rq = Rq.reshape(VT, 5120).float()
+    D2 = ((Cq - 1.5).view(VT, 80, 64) * sc_.float()[:, :, None]).view(VT, 5120)
+    D6 = D2 + ((Rq - 7.5).view(VT, 80, 64) * fine.float()[:, :, None]).view(VT, 5120)
+    D8 = (t8.float().view(VT, 80, 64) * s8.float()[:, :, None]).view(VT, 5120)
+    e2 = ((D2 - Tref).norm() / Tref.norm()).item()
+    e6 = ((D6 - Tref).norm() / Tref.norm()).item()
+    e8 = ((D8 - Tref).norm() / Tref.norm()).item()
+    y2 = xh.float() @ D2.t()
+    y6 = xh.float() @ D6.t()
+    y8 = xh.float() @ D8.t()
+    ly2 = ((y2 - yb).norm() / yb.norm()).item()
+    ly6 = ((y6 - yb).norm() / yb.norm()).item()
+    ly8 = ((y8 - yb).norm() / yb.norm()).item()
+    ok(relT < 1e-4 and e6 < 0.05 and e8 < 0.01, f"P3350 copy: xh @ T == exl3_linear (rel {relT:.1e}); weights rel rms "
+       f"2-bit {e2:.3f} · 2 + 4-bit {e6:.4f} · int8 (P3353) {e8:.4f}; logits rel rms 2-bit {ly2:.3f} · 2 + 4-bit "
+       f"{ly6:.4f} · int8 {ly8:.4f} (logit std {yb.std().item():.2f})")
+    del Tref, D2, y2, yT, D8, y8
+    # the scan's torch form (40 rows; a row's chain is M's whatever M is)
+    xf = xh.float().view(XM, 80, 64)
+    st = xf.abs().amax(-1).clamp_min(1e-12) * torch.tensor(1.0 / 127.0, dtype=F32, device=dev)
+    inv = torch.tensor(1.0, device=dev) / st
+    zq = torch.round(xf * inv[:, :, None]).clamp(-127, 127)
+    soff = (zq.sum(-1) * -1.5) * st
+    Cg = Cq.view(VT, 80, 64)  # (integer dots of ≤ 64 terms ≤ 381: exact in fp32 without TF32)
+    sch = sc_.float()
+    acc = torch.zeros(XM, VT, device=dev)
+    qv = []
+    for gi in range(80):
+        dot = zq[:, gi, :] @ Cg[:, gi, :].t()
+        t_ = dot * st[:, gi:gi + 1]
+        t_ = t_ + soff[:, gi:gi + 1]
+        acc = acc + sch[None, :, gi] * t_
+        if gi % 20 == 19:
+            qv.append(acc)
+            acc = torch.zeros(XM, VT, device=dev)
+    want = (qv[0] + qv[1]) + (qv[2] + qv[3])
+    del Cg
+    scans = {}
+    for Mq in (5, 13, 20, 30, 40):
+        xq, xs = m.h2_quant(xh[:Mq].contiguous(), Mq)
+        KS = m.h2_parts(Mq)
+        out = torch.zeros(KS, Mq, VT, device=dev)
+        m.h2_scan(H2, xq, xs, Mq, out)
+        cmb = out[0] if KS == 1 else (out[0] + out[1] if KS == 2 else (out[0] + out[1]) + (out[2] + out[3]))
+        nd = int((cmb != want[:Mq]).sum())
+        scans[Mq] = out
+        ok(nd == 0, f"P3350 scan M {Mq} (KS {KS}): == the torch form bitwise ({nd} of {cmb.numel()} differ; vs exl3 "
+           f"logits rel rms {((cmb - yb[:Mq]).norm() / yb[:Mq].norm()).item():.3f})")
+    # the chain: 8 sequences (rows 5 b + i), step + refine vs the full head's draw
+    Bq = 8
+    parts = scans[40]
+    agree = {(q8, r8): [0, 0, 0, 0] for q8 in (True, False) for r8 in (True, False)}  # sampled / n / greedy / n
+    hws = m.h2_ws(Bq, VT)
+    det = True
+    for sd_ in range(4):
+        prev = torch.randint(0, 129280, (Bq * 5,), generator=g, device=dev, dtype=torch.int32)
+        temps = [(0.0, 1.0, 1.0, 0.6)[(b + sd_) % 4] for b in range(Bq)]
+        temp = torch.tensor(temps, dtype=F32, device=dev)
+        seed = u64([(0x9E3779B97F4A7C15 * (b + 11 + 31 * sd_)) % (1 << 64) for b in range(Bq)])
+        ctr = u64([5000 + 100 * sd_ + j for j in range(5 * Bq)])
+        for q8, r8 in ((True, False), (False, False), (True, True), (False, True)):
+            Wq, Ws = (W8, w8s) if q8 else (torch.empty(0, dtype=torch.int8, device=dev), torch.empty(0, device=dev))
+            Wd = W8d if q8 else W.double()
+            z = torch.zeros(XM, VT, device=dev)
+            for i in range(5):
+                ci = ctr[i * Bq:(i + 1) * Bq].contiguous()
+                rec = torch.zeros(Bq, 4, dtype=torch.int32, device=dev)
+                m.h2_step(parts, i, z, Bq, prev, E, W, Wq, Ws, bool(i & 1), 0, temp, seed, ci, hws, i < 4)
+                m.h2_refine(H2, xh, i, Bq, prev, E, W, Wq, Ws, 0, temp, seed, ci, hws, rec, r8, i < 4)
+                rows_i = torch.arange(Bq, device=dev) * 5 + i
+                cmb = parts[0] if parts.shape[0] == 1 else (parts[0] + parts[1]) + (parts[2] + parts[3])
+                mk64 = E[prev[rows_i].long()].double() @ Wd.t()
+                got = z[rows_i].double() - cmb[rows_i].double()
+                rel = ((got - mk64).abs().max() / mk64.abs().max()).item()
+                if rel > 1e-5:
+                    ok(False, f"P3350 step z' − scan vs float64 Markov rel {rel:.1e} (q8 {q8}, step {i})")
+                # the full head's draw: exl3 logits + bf16 Markov, gumbel_part_rows
+                zf_ = yb.clone()
+                m.markov(zf_[i:], 5 * VT, Bq, prev[i:], 5, E, W)
+                rf = torch.zeros(Bq, 4, dtype=torch.int32, device=dev)
+                m.gpart(zf_[i:], 5 * VT, Bq, VT, 0, temp, seed, ci, rf, m.gp_ws(Bq))
+                rec2 = torch.zeros(Bq, 4, dtype=torch.int32, device=dev)
+                m.h2_refine(H2, xh, i, Bq, prev, E, W, Wq, Ws, 0, temp, seed, ci, hws, rec2, r8, i < 4)
+                det = det and torch.equal(rec, rec2)
+                for b in range(Bq):
+                    A = agree[(q8, r8)]
+                    if temps[b] > 0:
+                        A[0] += int(rec[b, 1] == rf[b, 1]); A[1] += 1
+                    else:
+                        A[2] += int(rec[b, 3] == rf[b, 3]); A[3] += 1
+    for (q8, r8), A in agree.items():
+        ok(A[0] >= 0.9 * A[1] and A[2] >= 0.9 * A[3],
+           f"P3350 chain ({'int8' if q8 else 'bf16'} Markov rows, refined from {'int8 rows (P3353)' if r8 else '2 + 4 bits'}"
+           f"): draws == the full head's sampled {A[0]}/{A[1]} · greedy {A[2]}/{A[3]}")
+    ok(det, "P3350 refine: repeated == bitwise")
+
 # ---- 5. µs --------------------------------------------------------------------------------------------------------
-if not a.no_time and a.mk:
+if not a.no_time and a.h2:
+    W2 = rnd(131072, MR, sc=0.1)  # 64 MiB: the cold read before (the drafter's FFN / the head)
+    zf = torch.zeros(131072, device=dev)
+    pv = torch.randint(0, 129280, (40,), generator=g, device=dev, dtype=torch.int32)
+    res = []
+    for Mq in (() if a.h2_chain else (5, 20)):
+        xq, xs = m.h2_quant(xh[:Mq].contiguous(), Mq)
+        KS = m.h2_parts(Mq)
+        out = torch.zeros(KS, Mq, VT, device=dev)
+        yy = torch.empty(Mq, VT, device=dev)
+        wsx = m.exl3_ws(tr, suh, svh, Mq)
+        xhm = torch.empty(Mq, 5120, dtype=torch.float16, device=dev)
+        t = [m.t_head(md, tr, suh, svh, xr[:Mq].contiguous(), yy, wsx, H2, xhm, xq, xs, out, zf, W2, pv, E)
+             for md in (-1, 0, 1)]
+        res.append(f"head M {Mq}: base {t[1] - t[0]:.1f} → P3350 {t[2] - t[0]:.1f}")
+    for Bq in (1, 4):
+        Mq = 5 * Bq
+        xq, xs = m.h2_quant(xh[:Mq].contiguous(), Mq)
+        KS = m.h2_parts(Mq)
+        out = torch.zeros(KS, Mq, VT, device=dev)
+        m.h2_scan(H2, xq, xs, Mq, out)
+        z = torch.randn(Mq, VT, generator=g, device=dev)
+        prev = torch.randint(0, 129280, (Mq,), generator=g, device=dev, dtype=torch.int32)
+        temp = torch.ones(Bq, dtype=F32, device=dev)
+        seed = u64([12345 + b for b in range(Bq)])
+        ctr = u64(list(range(5 * Bq)))
+        rec = torch.zeros(Bq, 4, dtype=torch.int32, device=dev)
+        t = {md: m.t_chain2(md, out, z, Bq, prev, E, W, W8, w8s, temp, seed, ctr, rec, m.mk_ws(Bq, VR), m.h2_ws(Bq, VT),
+                            H2, xh[:Mq].contiguous(), zf, W2) for md in (-1, 0, 4, 1, 2, 3, 5)}
+        f = t[-1]
+        res.append(f"chain B {Bq}: base {t[0] - f:.1f} · P3352 {t[4] - f:.1f} · P3351 {t[1] - f:.1f} · P3350 (bf16 rows) "
+                   f"{t[2] - f:.1f} · P3350 + P3351 {t[3] - f:.1f} · + P3353 {t[5] - f:.1f}")
+    for Mt in (() if a.h2_chain else (5, 20)):  # the stage attention at 8K (window 128): P3115 → P3354
+        rr = [[(i // BLK) % B, 1000 + i % BLK, 1000, (i // BLK) * BLK] for i in range(Mt)]
+        for b in range(B):
+            pp = torch.arange(1000 - WIN, 1000, dtype=torch.int32, device=dev)
+            m.kv_ring(rnd(WIN, HD), pp, torch.full((WIN,), b, dtype=torch.int32, device=dev), INV, rg)
+        us = []
+        m.patch("dsp_attn_blk", True)
+        for on in (False, True):
+            m.patch("dsp_attn_stage", on)
+            us.append(m.t_attn(qa[:Mt].contiguous(), kb, rows_t(rr), rg, sink, INV, o[:Mt].contiguous()))
+        m.patch("dsp_attn_blk", False)
+        res.append(f"attn M {Mt}: P3115 {us[0]:.1f} → P3354 {us[1]:.1f}")
+    print("[dspark] µs (after a cold 64 MiB read, the flush taken off): " + " | ".join(res) +
+          f" (head floors at 237 GB/s: 6-bit {5120 * VT * 6 / 8 / 237e9 * 1e6:.0f} · scan "
+          f"{(VT // 16) * 23040 / 237e9 * 1e6:.0f})")
+elif not a.no_time and a.mk:
     W2 = rnd(131072, MR, sc=0.1)  # 64 MiB: the cold read before the chain
     zf = torch.zeros(131072, device=dev)
     res = []

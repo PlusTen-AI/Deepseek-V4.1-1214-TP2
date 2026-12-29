@@ -133,6 +133,14 @@ class Comm {
   // ring's one kernel; world 2: the all-reduce on a copy, then add_rmsnorm (no posted form)
   void all_reduce_add_norm(const ArNorm& a, cudaStream_t s);
   bool post_dst(PostDst* d) const;  // posted partials possible now (the ring) → *d
+  // The all-reduce of buf's M rows of ld bf16 elements (contiguous, in place) inside the caller's kernel
+  // (core/transport.h Transport::rows_call; world 2 over RDMA: the pair's fused path — e.g. kernels/wres wres_ar_step,
+  // the boundary's work behind the sum). Stream-ordered on s; false — nothing issued (another transport or world,
+  // P001 off, a ticket outstanding, a size off that path): the caller runs all_reduce_bf16 and its own kernel. No patch
+  // is read here: the caller's patch picks it
+  // (wl: elements a row on the link — ld for the all-reduce; Transport::rows_call)
+  bool ar_rows(bf16* buf, int M, int ld, int wl, cudaStream_t s,
+               const std::function<void(const ArRowsDesc&, cudaStream_t)>& launch);
   void barrier(cudaStream_t s);
 
   // P075 (above)

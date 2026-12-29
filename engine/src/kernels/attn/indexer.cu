@@ -32,6 +32,7 @@ struct BlkRule {
 constexpr int kBlk = kCandBlock;                 // 8 entries a block
 constexpr int kCandEnt = kBlk * kCandBlocks;     // 16,384 candidate entries a row at most
 constexpr int kQRow = kIdxHeads * kIdxRowBytes;  // 2,176 B of queries a row
+constexpr int kSelMinU = 16384;  // P4915 idx_pf_sel: the least entries (highest row) of a pass that takes the sampled bound
 static_assert(kIdxHeads == 32 && kIdxDim == 128 && kIdxRowBytes == 68, "32 index heads × 128, Fp4x32 rows");
 
 // ---- queries: grid (M, 32 heads), one warp a head (lane: values 4l … 4l + 3) ------------------------------------------
@@ -261,7 +262,12 @@ Plan plan(int ratio, bool blocks, bool cand, int M, int max_pos) {
 template <int RATIO>
 void run(const IdxRun& a, int M, uint8_t* ws, size_t ws_bytes, cudaStream_t s) {
   using R = EntRule<RATIO>;
-  const bool cand = a.cand != nullptr, blocks = a.blocks != nullptr;
+  // P4916 idx_cand_all: a prefill-kind candidate pass (layers 24 … 36) whose highest row has ≤ 16,384 entries — every
+  // row's ≤ 2048 blocks are all layer 20's candidates, so its compact entries are its entries in order: the plain pass
+  // (P4613's scores, the dense selection by the same unique key64, the global entry as g) gives the same lists
+  const bool cand = a.cand != nullptr &&
+                    !(a.prefill && (a.max_pos + 1) / RATIO <= kCandEnt && patch::on(patch::idx_cand_all));
+  const bool blocks = a.blocks != nullptr;
   if (RATIO == 2 && (cand || blocks)) qlog::fail("indexer", "candidate blocks: ratio-1 layers only");
   const Plan pl = plan(RATIO, blocks, cand, M, a.max_pos);
   if (pl.U <= kIdxTop) {  // every row dense: every entry (no scores; layers 24 … read no blocks then either)
@@ -290,6 +296,41 @@ void run(const IdxRun& a, int M, uint8_t* ws, size_t ws_bytes, cudaStream_t s) {
   // k_score_d, the selection by k_dsel straight into the final lists (no k_sel0 / k_selc, merge tree or merge_final)
   const int ce = cand ? std::min(pl.U, kCandEnt) : pl.U;
   const bool dec = !a.prefill && M <= 64 && ce <= kDselMax && patch::on(patch::idx_dec);
+  // P4915 idx_pf_sel: a prefill-kind plain pass (no blocks) of ≥ kSelMinU entries — the sampled bound (HY4.1 P2114 /
+  // P2110 / P2113 through idxsel k_t0s / k_csels): the sample's okeys (every st-th 64-entry page), T0 = its 512th key
+  // level's lower edge (≤ the row's 512th key64 over all entries), the other entries scored keeping only key64 ≥ T0,
+  // the exact top 512 of those sorted by entry — the dense path's list (the top 512 by a unique key is one set). Room
+  // for every entry a row (no count can overflow); passes of what the workspace holds
+  if (!cand && !blocks && !dec && a.prefill && pl.U >= kSelMinU && patch::on(patch::idx_pf) && patch::on(patch::idx_pf_sel)) {
+    const int st = idxsel::sample_stride(pl.U);
+    const int ldk = (idxsel::sample_count(pl.U, st) + 3) & ~3, ld = (pl.U + 3) & ~3;  // (16-byte rows: k_csels' loads)
+    const size_t per_row = size_t(ldk) * 4 + size_t(ld) * 8 + 16;
+    if (ws_bytes >= pl.fixed + 4096 + per_row) {
+      const int P2 = int(std::min<size_t>(M, (ws_bytes - pl.fixed - 4096) / per_row));
+      Cand* cl2 = reinterpret_cast<Cand*>(ws);
+      uint8_t* w2 = ws + pl.fixed;
+      uint32_t* Lk = reinterpret_cast<uint32_t*>(w2);
+      uint32_t* ck = reinterpret_cast<uint32_t*>(w2 + al(size_t(P2) * ldk * 4));
+      int* cg = reinterpret_cast<int*>(reinterpret_cast<uint8_t*>(ck) + al(size_t(P2) * ld * 4));
+      uint64_t* T0 = reinterpret_cast<uint64_t*>(reinterpret_cast<uint8_t*>(cg) + al(size_t(P2) * ld * 4));
+      int* cn = reinterpret_cast<int*>(reinterpret_cast<uint8_t*>(T0) + al(size_t(P2) * 8));
+      for (int r0 = 0; r0 < M; r0 += P2) {
+        const int rows = std::min(P2, M - r0);
+        ScoreP sp{a.q.q, a.q.w, a.keys, a.key_stride, a.rows, RATIO, nullptr, 0, nullptr, 0, nullptr, 0, nullptr, r0, rows};
+        pf4613::SelP q;
+        q.st = st, q.Lk = Lk, q.ldk = ldk, q.T0 = T0, q.cnt = cn, q.ck = ck, q.cg = cg, q.ld = ld;
+        launch_score_pf<1>(sp, pl.U, s, q);
+        idxsel::k_t0s<R><<<rows, idxsel::kLvThreads, 0, s>>>(Lk, ldk, a.seqs, a.B, r0, 0, 1, st, T0, cn, ck, cg, ld, 1);
+        CUDA_CHECK(cudaGetLastError());
+        launch_score_pf<3>(sp, pl.U, s, q);
+        idxsel::k_csels<R><<<rows, idxsel::kLvThreads, 0, s>>>(ck, cg, ld, cn, a.seqs, a.B, r0, 0, 1,
+                                                                cl2 + (size_t)r0 * kCsaListLd);
+        CUDA_CHECK(cudaGetLastError());
+      }
+      idxsel::merge_final<R>(cl2, 1, a.seqs, a.B, M, a.idx, a.cnt, false, s);
+      return;
+    }
+  }
   for (int r0 = 0; r0 < M; r0 += P) {
     const int rows = std::min(P, M - r0);
     ScoreP sp{a.q.q, a.q.w, a.keys, a.key_stride, a.rows, RATIO, a.cand, a.ldc, L, pl.ldl, Lb, pl.ldb, nc, r0, rows};

@@ -78,6 +78,20 @@ __device__ __forceinline__ void wait_all(F ok, int ns) {
   __threadfence();
 }
 
+// P4904: a transposed chain's sums (column c0 + 16 n + g | + 8 of rows 2t, 2t + 1 of the item) into the sums by member
+__device__ __forceinline__ void t8_store(float* S, int ld, int4 it, int c0, int g, int t, const float (&acc)[2][4]) {
+#pragma unroll
+  for (int n = 0; n < 2; ++n)
+#pragma unroll
+    for (int q = 0; q < 2; ++q) {
+      const int r = 2 * t + q;
+      if (r < it.z) {
+        float* o = S + size_t(it.y + r) * ld + c0 + 16 * n + g;
+        o[0] = acc[n][q], o[8] = acc[n][2 + q];
+      }
+    }
+}
+
 // rotation unit: member m, matrix mat, blocks kRH h … kRH h + kRH − 1 (k_rot's rot4 each, m0 = 0)
 __device__ __forceinline__ void rot_unit(const Args& A, int m, int mat, int h, int lane) {
   const ExpArgs& a = A.a;
@@ -94,7 +108,7 @@ __device__ __forceinline__ void rot_unit(const Args& A, int m, int mat, int h, i
 }
 
 // up unit: item j, Grp pair np (column tiles 2 np, 2 np + 1), matrix mat — up_dec's warp (mat, np % 4) of block np / 4
-template <int K2, int NI>
+template <int K2, int NI, bool T8>
 __device__ __forceinline__ void up_unit(const Args& A, int j, int4 it, int np, int mat, int lane) {
   using GG = G<K2>;
   constexpr int NG = H / 16 / GG::KT, NP = NI / 32, NBU = NI / 128;
@@ -108,18 +122,24 @@ __device__ __forceinline__ void up_unit(const Args& A, int j, int4 it, int np, i
   const int m0 = g < it.z ? it.y + g : -1, m1 = g + 8 < it.z ? it.y + g + 8 : -1;
   const uint32_t* rc = A.c.rc + size_t(mat) * A.pq + it.y;
   wait_all([&] { return lane >= it.z || ld_acquire(rc + lane) >= 2u; }, 200);  // the rows' rotations of this matrix
-  float acc[2][2][4] = {};
-  chain_dec<K2, NG>(wg, kStride, a.xh + size_t(max(m0, 0)) * 2 * H + mat * H + 2 * t,
-                    a.xh + size_t(max(m1, 0)) * 2 * H + mat * H + 2 * t, m0 >= 0, m1 >= 0, lane, acc, wn);
   float* S = A.sgu + size_t(mat) * A.pq * NI;
+  if (T8 && it.z <= 8) {  // P4904: the transposed chain (moe.cu chain_dec_t8; rows 2t, 2t + 1 × columns g, g + 8)
+    float acc[2][4] = {};
+    chain_dec_t8<K2, NG>(wg, kStride, a.xh + size_t(max(m0, 0)) * 2 * H + mat * H + 2 * t, m0 >= 0, lane, acc, wn);
+    t8_store(S, NI, it, np * 32, g, t, acc);
+  } else {
+    float acc[2][2][4] = {};
+    chain_dec<K2, NG>(wg, kStride, a.xh + size_t(max(m0, 0)) * 2 * H + mat * H + 2 * t,
+                      a.xh + size_t(max(m1, 0)) * 2 * H + mat * H + 2 * t, m0 >= 0, m1 >= 0, lane, acc, wn);
 #pragma unroll
-  for (int n = 0; n < 2; ++n)
+    for (int n = 0; n < 2; ++n)
 #pragma unroll
-    for (int h = 0; h < 2; ++h) {
-      const int c = np * 32 + n * 16 + h * 8 + 2 * t;
-      if (m0 >= 0) *reinterpret_cast<float2*>(S + size_t(m0) * NI + c) = make_float2(acc[n][h][0], acc[n][h][1]);
-      if (m1 >= 0) *reinterpret_cast<float2*>(S + size_t(m1) * NI + c) = make_float2(acc[n][h][2], acc[n][h][3]);
-    }
+      for (int h = 0; h < 2; ++h) {
+        const int c = np * 32 + n * 16 + h * 8 + 2 * t;
+        if (m0 >= 0) *reinterpret_cast<float2*>(S + size_t(m0) * NI + c) = make_float2(acc[n][h][0], acc[n][h][1]);
+        if (m1 >= 0) *reinterpret_cast<float2*>(S + size_t(m1) * NI + c) = make_float2(acc[n][h][2], acc[n][h][3]);
+      }
+  }
   const int b = np >> 2;
   uint32_t* gc = A.c.gu + size_t(j) * NBU + b;
   if (ticket(gc, lane) != 8u - 1u) return;
@@ -144,7 +164,7 @@ __device__ __forceinline__ void up_unit(const Args& A, int j, int4 it, int np, i
 }
 
 // down unit: item j, Grp pair np of the 160 (column tiles 2 np, 2 np + 1) — dn_dec's warp np % 8 of block np / 8
-template <int K2, int NI>
+template <int K2, int NI, bool T8>
 __device__ __forceinline__ void dn_unit(const Args& A, int j, int4 it, int np, int lane) {
   using GG = G<K2>;
   constexpr int NG = NI / 16 / GG::KT, NP = H / 32, NBU = NI / 128;
@@ -163,17 +183,23 @@ __device__ __forceinline__ void dn_unit(const Args& A, int j, int4 it, int np, i
       pf_l2(wg + size_t(8 / GG::KT + q / kL) * kStride + (q % kL) * 32);
   }
   wait_all([&] { return ld_acquire(ic) >= uint32_t(NBU); }, 500);
-  float acc[2][2][4] = {};
-  chain_dec<K2, NG>(wg, kStride, a.xd + size_t(max(m0, 0)) * NI + 2 * t, a.xd + size_t(max(m1, 0)) * NI + 2 * t,
-                    m0 >= 0, m1 >= 0, lane, acc, wn);
+  if (T8 && it.z <= 8) {  // P4904 (as up_unit's)
+    float acc[2][4] = {};
+    chain_dec_t8<K2, NG>(wg, kStride, a.xd + size_t(max(m0, 0)) * NI + 2 * t, m0 >= 0, lane, acc, wn);
+    t8_store(A.sdn, H, it, np * 32, g, t, acc);
+  } else {
+    float acc[2][2][4] = {};
+    chain_dec<K2, NG>(wg, kStride, a.xd + size_t(max(m0, 0)) * NI + 2 * t, a.xd + size_t(max(m1, 0)) * NI + 2 * t,
+                      m0 >= 0, m1 >= 0, lane, acc, wn);
 #pragma unroll
-  for (int n = 0; n < 2; ++n)
+    for (int n = 0; n < 2; ++n)
 #pragma unroll
-    for (int h = 0; h < 2; ++h) {
-      const int c = np * 32 + n * 16 + h * 8 + 2 * t;
-      if (m0 >= 0) *reinterpret_cast<float2*>(A.sdn + size_t(m0) * H + c) = make_float2(acc[n][h][0], acc[n][h][1]);
-      if (m1 >= 0) *reinterpret_cast<float2*>(A.sdn + size_t(m1) * H + c) = make_float2(acc[n][h][2], acc[n][h][3]);
-    }
+      for (int h = 0; h < 2; ++h) {
+        const int c = np * 32 + n * 16 + h * 8 + 2 * t;
+        if (m0 >= 0) *reinterpret_cast<float2*>(A.sdn + size_t(m0) * H + c) = make_float2(acc[n][h][0], acc[n][h][1]);
+        if (m1 >= 0) *reinterpret_cast<float2*>(A.sdn + size_t(m1) * H + c) = make_float2(acc[n][h][2], acc[n][h][3]);
+      }
+  }
   const int b = np >> 2;
   uint32_t* dc = A.c.dn + size_t(j) * kNbD + b;
   if (ticket(dc, lane) != 4u - 1u) return;
@@ -191,7 +217,7 @@ __device__ __forceinline__ void dn_unit(const Args& A, int j, int4 it, int np, i
   if (ticket(A.c.it + j, lane) == uint32_t(NBU + kNbD) - 1u && lane == 0) A.c.it[j] = 0u;
 }
 
-template <int NI>
+template <int NI, bool T8 = false>
 __global__ void __launch_bounds__(kThreads, kMinB) k_dq(const Args A) {
   constexpr unsigned kU = 2 * (NI / 32), kD = H / 32;  // up / down units an item
   pdl_wait();  // the plan (and the previous call) done
@@ -208,11 +234,11 @@ __global__ void __launch_bounds__(kThreads, kMinB) k_dq(const Args A) {
     } else if (u < ngu) {
       const unsigned j = (u - nr) / kU, r = (u - nr) % kU;
       const int4 it = a.items[j];
-      with_k2(int(a.W.eu[it.x].y), [&](auto k) { up_unit<decltype(k)::value, NI>(A, int(j), it, int(r >> 1), int(r & 1u), lane); });
+      with_k2(int(a.W.eu[it.x].y), [&](auto k) { up_unit<decltype(k)::value, NI, T8>(A, int(j), it, int(r >> 1), int(r & 1u), lane); });
     } else {
       const unsigned j = (u - ngu) / kD, r = (u - ngu) % kD;
       const int4 it = a.items[j];
-      with_k2(int(a.W.ed[it.x].y), [&](auto k) { dn_unit<decltype(k)::value, NI>(A, int(j), it, int(r), lane); });
+      with_k2(int(a.W.ed[it.x].y), [&](auto k) { dn_unit<decltype(k)::value, NI, T8>(A, int(j), it, int(r), lane); });
     }
     u = nx;
   }

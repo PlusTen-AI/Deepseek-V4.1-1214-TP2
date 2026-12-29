@@ -349,7 +349,7 @@ Drafter::~Drafter() {
 
 void Drafter::load(const Init& in, const Source& src, const Hooks& hooks, cudaStream_t s) {
   C_ = in.cfg, hk_ = hooks, R_ = in.rank, W_ = in.world, comm_ = in.comm;
-  slots_ = in.slots, crows_ = in.ctx_rows, kf8_ = in.k_fp8, vf8_ = in.v_fp8, wm_ = in.whole_m;
+  slots_ = in.slots, crows_ = in.ctx_rows, kf8_ = in.k_fp8, vf8_ = in.v_fp8, wm_ = in.whole_m, cw4_ = in.conv_w4;
   const Config& c = C_;
   const bool sel = c.markov == Markov::kSelector;
   const bool mz = c.muse_round;  // every NVFP4 Lin below in muse-inference's 16-bit decode (nvfp4_of)
@@ -419,8 +419,16 @@ void Drafter::load(const Init& in, const Source& src, const Hooks& hooks, cudaSt
       const int64_t CG = 4 * H / c.conv_group;
       const Tensor ka = src(p + "attention_conv.kernel_projection.weight");
       const Tensor km = src(p + "mlp_conv.kernel_projection.weight");
-      Ly.ca = whole_of(ka, CG, H, "attention_conv", &wbytes_, mz);
-      Ly.cm = whole_of(km, CG, H, "mlp_conv", &wbytes_, mz);
+      // Init::conv_w4: a bf16 kernel_projection as its 4-bit draft copy (lin_make_nvfp4, split from the shape)
+      auto conv = [&](const Tensor& t, const char* what) {
+        if (!cw4_ || t.fmt != kTBF16) return whole_of(t, CG, H, what, &wbytes_, mz);
+        if (t.shape != std::vector<int64_t>{CG, H} || H % 256)
+          qlog::fail("drafter", "%s: bf16 [%lld, %lld] expected (k %% 256)", what, (long long)CG, (long long)H);
+        wbytes_ += double(CG) * double(H) * (0.5 + 1.0 / 16);
+        return lin_make_nvfp4(int(CG), int(H), reinterpret_cast<const bf16*>(t.w.data()), 0);
+      };
+      Ly.ca = conv(ka, "attention_conv");
+      Ly.cm = conv(km, "mlp_conv");
       Ly.cab = vec_bf16(src(p + "attention_conv.base_kernel"), 4 * H, "attention_conv.base_kernel", &wbytes_);
       Ly.cmb = vec_bf16(src(p + "mlp_conv.base_kernel"), 4 * H, "mlp_conv.base_kernel", &wbytes_);
       pbytes_[1] += wbytes_ - w0;

@@ -46,6 +46,12 @@ This product includes code ported from or written after:
     P4617 (engine/src/model/model.cc: lane 0's all-reduce under lane 1's shared expert and combine) follows its
     engine/model/prefill.cu AB_FFN schedule, and the prediction source of copy drafts (server/copy_draft.py,
     decode.prediction) its docs/copy.md (the design only, no code).
+  ArcFlash-DSV41-1214-4M-2x-Spark (https://github.com/wojo/ArcFlash-DSV41-1214-4M-2x-Spark @ 28bd478, Apache-2.0,
+    Robert Wojciechowski; its patch 0218 ported from PLI Labs' 0245) — the two-step draft head of P3350
+    (engine/src/kernels/dspark/dsp_head2.cu): the EXL3 head turned into the operand basis at load and packed as 2-bit
+    codes in the u8 × s8 m16n8k32 MMA's operand order with a 4-bit rest, the whole vocabulary scanned on int8 rows of
+    the operand, the best words refined (its ds_head2.cuh's layout and scan form; written anew with fp16 steps, this
+    drafter's candidates a chain step after the Markov bias and the P811 noise, and a fixed order of every sum).
   HeNryous/deepseek-v41-1017-dgx-spark (@ d413916d, Apache-2.0) and vLLM pull request #62517 — the reply parser's
     acceptance of the `<｜DSML｜ tool_calls>` block name besides `calls` (server/chat_model.py; the behaviour, no
     code).

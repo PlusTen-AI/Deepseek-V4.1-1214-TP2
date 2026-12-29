@@ -1,4 +1,4 @@
-// fmt_fitq.cuh — format policy FITQ 2.0 (codes fq2p5 / fq3 / fq3p5 / fq4 / fq4p5 / fq5 / fq5p5 / fq6;
+// fmt_fitq.cuh — format policy FITQ 2.0 (codes fq2 / fq2p5 / fq3 / fq3p5 / fq4 / fq4p5 / fq5 / fq5p5 / fq6;
 // kernels/expert/fitq_codec.h for the decode itself):
 // a warp's coalesced tile load, the lanes' words by shuffle, the exact fp16 values q − c as mma.m16n8k16 B fragments
 // in the standard k order (A16), the q bytes as mma.m16n8k32 s8 B registers (A8), the output transform
@@ -7,13 +7,13 @@
 // is fmt_exl3.cuh's rot128 with σ_in as fp16 ±1 (the same xh bits). Header-only; dense kernels: kernels/fitq.
 //
 // Tile loads (one warp, one tile; every word of a tile in exactly one lane slot, so each word a lane needs is one
-// shuffle): W ≤ 32 (fq2p5 20, fq3 24, fq3p5 28, fq4 32 words): r[0] = word lane % W (lanes W … 31 load words 0 …
+// shuffle): W ≤ 32 (fq2 16, fq2p5 20, fq3 24, fq3p5 28, fq4 32 words): r[0] = word lane % W (lanes W … 31 load words 0 …
 // again: same sectors); W > 32 (fq4p5 36, fq5 40, fq5p5 44, fq6 48): r[0] = coarse word lane % WC (WC 20 / 16 / 12 /
 // 16; lanes WC … 31 again), r[1] = fine word lane % (8F) (fq4p5 16, fq5 24: lanes 8F … 31 again). A lane reads 4
 // coarse words and 2 (F 1 / 2 / 4), 4 (F 3) or no (F 0) fine words of its two steps (fitq_codec.h lane_words: the same
 // places for every tile, computed once a kernel — FLane).
 // A16 values: q − c in fp16 exactly: h = fp16(1024 + q) by byte permute (0x6400 | q), h − (1024 + ⌊c⌋) (exact
-// integers), and − 0.5 for the half-integer centres (fq2p5 22.5, fq4 / fq4p5 28.5, fq5 114.5, fq5p5 97.5; |q − c| ≤
+// integers), and − 0.5 for the half-integer centres (fq2 / fq2p5 22.5, fq4 / fq4p5 28.5, fq5 114.5, fq5p5 97.5; |q − c| ≤
 // 120: exact).
 #pragma once
 #include <cuda_fp16.h>
@@ -74,7 +74,7 @@ struct FLane {
 template <int CODE>
 struct FTile {
   using C = Code<CODE>;
-  static_assert(code_ok<CODE>(), "FITQ code: fq2p5 / fq3 / fq3p5 / fq4 / fq4p5 / fq5 / fq5p5 / fq6");
+  static_assert(code_ok<CODE>(), "FITQ code: fq2 / fq2p5 / fq3 / fq3p5 / fq4 / fq4p5 / fq5 / fq5p5 / fq6");
   static constexpr int kW = C::W, VW = C::W <= 32 ? 1 : 2;
   __device__ static __forceinline__ void load(const uint32_t* t, int lane, uint32_t (&r)[VW]) {
     if constexpr (VW == 1) {
@@ -252,16 +252,19 @@ __device__ __forceinline__ uint32_t quant8(const float (&x)[4], float& s, int& s
 // fq3p5 = 28 words a tile, Grp<7>'s packing: a group = KT 2 k tiles × 2 tiles, word i of tile (kk, m) at 4 i + 2 kk + m;
 // lane L's 16-byte load = word hold(L) of the 4 tiles (lanes 28 … 31 load lanes 0 … 3's words again) — the FTile<0x87>
 // slot layout, so dec = frag16 on the component. Values: q − c (the expert's f and signs: the kernel's epilogue).
+// fq3 (FITQ2 packs with fq3 experts) = 24 words a tile, the same packing (96 words a group; lanes 24 … 31 load lanes 0 … 7's
+// words again) — the FTile<0x86> slots (slot<24>). hold(L) = slot<kW>(L): for fq3p5 the expression it had (lane < 28 ?
+// lane : lane − 28), so FGrp<0x87> compiles to the same instructions.
 template <int CODE>
 struct FGrp {
-  static_assert(CODE == 0x87, "FITQ expert groups: fq3p5 (28 words a tile, one word a lane)");
+  static_assert(CODE == 0x87 || CODE == 0x86, "FITQ expert groups: fq3p5 (28 words a tile) / fq3 (24): one word a lane");
   struct TL {
     static constexpr int kW = Code<CODE>::W;
   };
   static constexpr int KT = 2;
-  static constexpr int kGW = KT * 2 * TL::kW;  // 112 words
+  static constexpr int kGW = KT * 2 * TL::kW;  // 112 words (fq3p5), 96 (fq3)
   __host__ __device__ static constexpr int pos(int kk, int m, int i) { return 4 * i + 2 * kk + m; }
-  __device__ static __forceinline__ int hold(int lane) { return lane < TL::kW ? lane : lane - TL::kW; }
+  __device__ static __forceinline__ int hold(int lane) { return slot<TL::kW>(lane); }
   __device__ static __forceinline__ uint4 load(const uint32_t* g, int lane) { return exl3::ldw4(g + 4 * hold(lane)); }
   // the lane's decode constants, made once a kernel (Lane(lane)) and handed to dec instead of the lane number
   struct Lane {

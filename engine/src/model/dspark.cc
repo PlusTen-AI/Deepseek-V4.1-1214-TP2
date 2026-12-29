@@ -2,6 +2,7 @@
 #include "model/dspark.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 
 #include "core/log.h"
@@ -217,9 +218,46 @@ void DsvDraft::load(const Weights& w, const Init& in, const Hooks& hk, cudaStrea
   msc_ = moe_scratch(MoeCfg{kDrExperts, kDrTopK, in.moe_split, r}, M);
   dsp_mhc_reserve(M);
   exl3_init();
-  qlog::ok("dspark", "rank%d · drafter loaded (3 stages, 4-bit EXL3; Markov + confidence heads) · %.2f GiB · %d sequences "
-           "a call · %.0f MiB workspaces", r, weight_gib(), S, (wsb + moe_scratch_bytes(MoeCfg{kDrExperts, kDrTopK,
-           in.moe_split, r}, M)) / 1048576.0);
+  // P3351 / P3350: their copies only when the patch is on at load (the memory only then)
+  double h2b = 0;
+  if (patch::on(patch::dsp_mk8)) {
+    mk8_ = dalloc<int8_t>(size_t(kVocabR) * kDspMarkov, allocs_), mk8s_ = dalloc<float>(kVocabR, allocs_);
+    dsp_mk8_build(mk_w_, kVocabR, mk8_, mk8s_, s);
+    h2b += double(kVocabR) * (kDspMarkov + 4);
+  }
+  if (patch::on(patch::dsp_head2) && in.head_w && S <= kH2MaxB) {
+    // the scan's code; the refinement's form: P3353's int8 rows when it is on at load, else the 2 + 4-bit rest
+    // (DSV41_DSP_H2_REST=1: the rest as well — both forms in one load, for measuring P3353 against it)
+    dsp_h2_init();
+    const size_t cb = dsp_h2_code_bytes(kVocabR), rb = dsp_h2_bytes(kVocabR) - cb, tb = dsp_h2_r8_bytes(kVocabR);
+    const bool r8 = patch::on(patch::dsp_h2r8), both = std::getenv("DSV41_DSP_H2_REST") != nullptr;
+    h2_.code = dalloc<uint8_t>(cb, allocs_);
+    size_t hb = cb;
+    if (!r8 || both) {
+      uint8_t* p = dalloc<uint8_t>(rb, allocs_);
+      h2_.rest = reinterpret_cast<uint64_t*>(p), h2_.fine = reinterpret_cast<half*>(p + size_t(kVocabR) * (kHidden / 16) * 8);
+      hb += rb;
+    }
+    if (r8) {
+      uint8_t* p = dalloc<uint8_t>(tb, allocs_);
+      h2_.t8 = reinterpret_cast<int8_t*>(p), h2_.s8 = reinterpret_cast<half*>(p + size_t(kVocabR) * kHidden);
+      hb += tb;
+    }
+    dsp_h2_build(*in.head_w, h2_, s);
+    xh_ = reinterpret_cast<half*>(dalloc<uint8_t>(size_t(M) * kHidden * 2, allocs_));
+    xq_ = reinterpret_cast<uint32_t*>(dalloc<uint8_t>(dsp_h2_xq_bytes(M), allocs_));
+    xs_ = reinterpret_cast<float2*>(dalloc<uint8_t>(dsp_h2_xs_bytes(M), allocs_));
+    const int ks = dsp_h2_parts(M);
+    if (ks > 1) h2p_ = dalloc<float>(size_t(ks) * M * kVocabR, allocs_);
+    h2ws_ = dalloc<uint8_t>(dsp_h2_ws(S, kVocabR), allocs_);
+    h2_ok_ = true;
+    h2b += double(hb);
+  }
+  B += h2b;
+  CUDA_CHECK(cudaStreamSynchronize(s));
+  qlog::ok("dspark", "rank%d · drafter loaded (3 stages, 4-bit EXL3; Markov + confidence heads) · %.2f GiB (P3350 / "
+           "P3351 copies %.0f MiB) · %d sequences a call · %.0f MiB workspaces", r, weight_gib(), h2b / 1048576.0, S,
+           (wsb + moe_scratch_bytes(MoeCfg{kDrExperts, kDrTopK, in.moe_split, r}, M)) / 1048576.0);
 }
 
 void DsvDraft::rings(const RingView v[kDrStages]) {
@@ -374,7 +412,20 @@ void DsvDraft::draft(const std::vector<SpecSeq*>& all, Spec* sp, long max_pos, c
     else dsp_mhc_tail(R_, ao_, post_, comb_, pre_, norm_, inp_, ol_, M, s);
     chk(s, "draft.hc", __LINE__);
   }
-  hk_.head(inp_, M, base_, s);  // this rank's half [M][kVocabR]
+  // P3350 (P811's path, ≤ kH2MaxB sequences): the 2-bit scan of the head's copy (k parts summed by the chain step)
+  const bool h2 = h2_ok_ && !qrows && B <= kH2MaxB && patch::on(patch::dsp_head2);
+  const bool w8 = mk8_ && !qrows && patch::on(patch::dsp_mk8);
+  const bool r8 = h2_.t8 && (patch::on(patch::dsp_h2r8) || !h2_.rest);  // P3353's int8 rows (else the 2 + 4-bit rest)
+  const int ks = h2 ? dsp_h2_parts(M) : 1;
+  const long pst = long(maxM_) * kVocabR;
+  float* parts = ks > 1 ? h2p_ : base_;
+  if (h2) {
+    exl3_rotate(*in_.head_w, inp_, M, kHidden, xh_, s);
+    dsp_h2_quant(xh_, M, xq_, xs_, s);
+    dsp_h2_scan(h2_, xq_, xs_, M, parts, pst, s);
+  } else {
+    hk_.head(inp_, M, base_, s);  // this rank's half [M][kVocabR]
+  }
   chk(s, "draft.head", __LINE__);
   // the Markov chain: step i over every sequence's row i (rows b·5 + i of base_). P3311: odd steps read the Markov rows
   // from the last down (L2 keeps what the step before read last); P3312: the bias and the draw's part rec in one pass
@@ -399,7 +450,18 @@ void DsvDraft::draft(const std::vector<SpecSeq*>& all, Spec* sp, long max_pos, c
           CUDA_CHECK(cudaMemcpyAsync(sp->qs + (size_t(seqs[b]->slot) * sp->ndraft() + i) * kVocab,
                                      zf_ + size_t(b) * kVocab, size_t(kVocab) * 4, cudaMemcpyDeviceToDevice, s));
     } else {
-      if (fused) {
+      if (h2) {  // P3350: z' and each CTA's best, then the 32 best refined → rec_ (P3351: the int8 rows)
+        const bool keep = i + 1 < kDspBlock;  // (P3351's L2 policy: evict_first on the last step)
+        dsp_h2_step(parts + size_t(i) * kVocabR, ks, pst, z, ldz, B, prevs_ + i, kDspBlock, mk_e_, mk_w_,
+                    w8 ? mk8_ : nullptr, mk8s_, kVocabR, rev, in_.rank * kVocabR, temp_, seed_, ctr_ + size_t(i) * B,
+                    h2ws_, s, keep);
+        dsp_h2_refine(h2_, xh_ + size_t(i) * kHidden, long(kDspBlock) * kHidden, B, prevs_ + i, kDspBlock, mk_e_, mk_w_,
+                      w8 ? mk8_ : nullptr, mk8s_, in_.rank * kVocabR, temp_, seed_, ctr_ + size_t(i) * B, h2ws_, rec_, s,
+                      r8, keep);
+      } else if (fused && w8 && B <= kH2MaxB) {  // P3351 alone: P3312's pass on the int8 rows
+        dsp_markov_draw8(z, ldz, B, prevs_ + i, kDspBlock, mk_e_, mk8_, mk8s_, kVocabR, in_.rank * kVocabR, temp_,
+                         seed_, ctr_ + size_t(i) * B, rec_, mkws_, s, i + 1 < kDspBlock);
+      } else if (fused) {
         dsp_markov_draw(z, ldz, B, prevs_ + i, kDspBlock, mk_e_, mk_w_, kVocabR, rev, in_.rank * kVocabR, temp_, seed_,
                         ctr_ + size_t(i) * B, rec_, mkws_, s);
       } else {
@@ -484,6 +546,7 @@ class DsparkSeam final : public DraftIface {
   explicit DsparkSeam(const DraftInit& di) : max_rows_(di.max_rows) {
     DsvDraft::Init in;
     in.rank = di.rank, in.world = di.world, in.comm = di.pc, in.slots = di.slots, in.embed = di.embed;
+    in.head_w = di.head_w;
     // the table's rule for the drafter's experts (tools/tensor_table.py: own:r = EP, d1 = TP), as model.cc's for the
     // target's
     const std::string k = "mtp.0.ffn.experts.0.w1.trellis";

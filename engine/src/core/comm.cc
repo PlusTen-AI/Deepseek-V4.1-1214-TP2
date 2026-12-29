@@ -732,6 +732,13 @@ void Comm::all_reduce_add_norm(const ArNorm& a, cudaStream_t s) {
   issue(s, [=](cudaStream_t x) { ar_norm(a, x); }, 'N', arn_bytes(a));
 }
 bool Comm::post_dst(PostDst* d) const { return world_ > 2 && rd_ && rd_->post_dst(d); }
+bool Comm::ar_rows(bf16* buf, int M, int ld, int wl, cudaStream_t s,
+                   const std::function<void(const ArRowsDesc&, cudaStream_t)>& launch) {
+  if (world_ != 2 || !use_rdma() || n_ch_[0]) return false;
+  if (!rd_->rows_call(buf, M, ld, wl, s, launch)) return false;
+  CT('A', 2 * size_t(M) * size_t(wl));
+  return true;
+}
 
 // P707 (comm.h)
 void* Comm::zc_alloc(size_t bytes) { return rd_ ? rd_->zc_alloc(bytes) : nullptr; }

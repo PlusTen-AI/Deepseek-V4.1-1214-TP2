@@ -389,6 +389,8 @@ using CsaPolD = CsaPolK<3>;  // P4616 on
 // decode pieces a row: one wave of 48 CTAs, ≤ the chunks (a row's bits do not depend on it)
 int pieces(int M, int nch) { return M >= 48 ? 1 : std::max(1, std::min(nch, 48 / M)); }
 
+#include "kernels/attn/p4907_dec.cuh"  // P4907 dec_qrope (inside this namespace: AttnP, CsaPol, pieces)
+
 template <class Pol>
 void dec_launch(const AttnP& P, int M, float* ws, size_t ws_bytes, cudaStream_t s) {
   constexpr int smem = int(sizeof(latent::dec::Smem<Pol, false>));
@@ -483,6 +485,7 @@ void csa_attn(const CsaAttn& a, const CsaRow* rows, int M, bool prefill, float* 
   const AttnP P{a, rows, M, a.comp ? kList / kWinList : 1};
   const bool p32 = patch::on(patch::csa_pf32) || patch::on(patch::csa_pf32x);
   if (a.xh && !(prefill && patch::on(patch::csa_pf) && p32)) qlog::fail("csa", "P4760: xh output needs P4619 / P4620");
+  if (a.q_raw && prefill) qlog::fail("csa", "P4907: an unrotated q is the decode kind's only");
   if (prefill && patch::on(patch::csa_pf)) {
     (p32 ? csa_attn_p4619 : csa_attn_p4612)(a, rows, M, s);
     return;
@@ -498,6 +501,11 @@ void csa_attn(const CsaAttn& a, const CsaRow* rows, int M, bool prefill, float* 
     // CPA: key rows by cp.async pieces (no bulk-copy driver routine: dev.cuh cp_async16_hint)
     latent::k_pf<CsaPol, false, true><<<M, latent::pf::threads<CsaPol>(), smem, s>>>(P);
     CUDA_CHECK(cudaGetLastError());
+    return;
+  }
+  if (a.q_raw) {  // P4907 dec_qrope: q unrotated — k_dec7 rotates it at its load (same bits)
+    if (patch::on(patch::dec_keys)) p4907::launch<CsaPolD>(P, M, ws, ws_bytes, s);
+    else p4907::launch<CsaPol>(P, M, ws, ws_bytes, s);
     return;
   }
   if (patch::on(patch::dec_keys)) dec_launch<CsaPolD>(P, M, ws, ws_bytes, s);

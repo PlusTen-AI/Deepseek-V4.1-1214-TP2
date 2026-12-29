@@ -22,10 +22,11 @@ sent (server defaults), seed 1 (1..n at once), answers run to their natural end 
   agent                 — the bench's One agent order (bench §5): a cold --read prompt written to its natural end
                           (read = prompt tokens / time to first token, solo decode tok/s at that context), then right
                           after the answer the next turn (same conversation + ≈7K new tokens, max_tokens 1)
---std = the standard run, about 5 min: decode by task with thinking at max — code, prose, structured
-(JSON), 1 and 4 at once, an 8K context, each reply measured up to 2048 tokens — and prefill at 16K (3 times) / 32K /
+--std = the standard run: decode by task with thinking at max — code, prose, structured
+(JSON), 1 and 4 at once, an 8K context, each reply measured whole up to 8192 tokens (a 2048 cap measured only the
+start of the thinking, where drafts are accepted less) — and prefill at 16K (3 times) / 32K /
 64K / 128K (--std sets --ctx 8192 --only items,prefill --item-ids coding,prose,json --streams 1,4 --effort max
---cap 2048 --prefill 16384x3,32768,65536,131072; --items is still needed).
+--cap 8192 --prefill 16384x3,32768,65536,131072; --items is still needed).
 A server with an API key (server.api_key): the key is read from <XX>_SERVER_API_KEY (or --key-env's variable, else
 serve.local.toml) and sent as the Authorization header — never printed.
 The document is the model's README + chat template repeated (text the model can talk about), with a nonce up front
@@ -60,7 +61,7 @@ ap.add_argument("--key-env", default="", help="the environment variable holding 
                                               "<XX>_SERVER_API_KEY, else serve.local.toml server.api_key)")
 a = ap.parse_args()
 if a.std:  # the standard run: decode by task at thinking max, prefill by length
-    a.ctx, a.only, a.item_ids, a.streams, a.effort, a.cap = 8192, "items,prefill", "coding,prose,json", "1,4", "max", 2048
+    a.ctx, a.only, a.item_ids, a.streams, a.effort, a.cap = 8192, "items,prefill", "coding,prose,json", "1,4", "max", 8192
     a.prefill = "16384x3,32768,65536,131072"
 BASE = a.url
 

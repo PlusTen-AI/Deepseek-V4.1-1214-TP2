@@ -1,6 +1,6 @@
 // fitq_cpu.cpp — the FITQ 2.0 decode policy on the CPU (kernels/expert/fitq_codec.h, the functions the kernels call
 // after their shuffles) for test_fitq_cpu.py (and test_fitqd.py's q of the codes fitq2.py lacks): stdin = int32 code
-// (0x85 fq2p5 … 0x8C fq6), int32 tiles, then tiles × W uint32 (0 tiles: stdout = the code's int32 W, float32 centre,
+// (0x84 fq2, 0x85 fq2p5 … 0x8C fq6), int32 tiles, then tiles × W uint32 (0 tiles: stdout = the code's int32 W, float32 centre,
 // int32 A8 wide); stdout per tile 768 bytes: q[256] in tile value order (tile_step), the A16 fragments (lane 0 … 31 ×
 // n8 block 0 / 1 × the 4 q bytes of k rows 2t4, 2t4 + 1, 2t4 + 8, 2t4 + 9 of column g + 8·block: lane_words / lane_q /
 // a16_merge with the partner lane), the A8 fragments (lane × block × the 4 q bytes of step lane / lane + 32).
@@ -55,13 +55,14 @@ void all(const std::vector<uint32_t>& t, int n, std::vector<uint8_t>& o) {
 int main() {
   int32_t code, n;
   if (fread(&code, 4, 1, stdin) != 1 || fread(&n, 4, 1, stdin) != 1) return 1;
-  const int W = code == 0x85 ? 20 : code == 0x86 ? 24 : code == 0x87 ? 28 : code == 0x88 ? 32 : code == 0x89 ? 36
+  const int W = code == 0x84 ? 16 : code == 0x85 ? 20 : code == 0x86 ? 24 : code == 0x87 ? 28 : code == 0x88 ? 32 : code == 0x89 ? 36
               : code == 0x8A ? 40 : code == 0x8B ? 44 : code == 0x8C ? 48 : 0;
   if (!W) return 2;
   std::vector<uint32_t> t(size_t(n) * W);
   if (fread(t.data(), 4, t.size(), stdin) != t.size()) return 3;
   std::vector<uint8_t> o(size_t(n) * 768);
   switch (code) {
+    case 0x84: all<0x84>(t, n, o); break;
     case 0x85: all<0x85>(t, n, o); break;
     case 0x86: all<0x86>(t, n, o); break;
     case 0x87: all<0x87>(t, n, o); break;

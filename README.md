@@ -44,7 +44,7 @@ cp serve.local.toml.example serve.local.toml   # the worker, its CX7 address, th
 
 > Cloned before 2026-12-29? The repository history was rewritten that day (how the engine works is unchanged), so `git pull` stops with "unrelated histories". Run `git fetch origin && git reset --hard origin/main` once. Your git-ignored local files (`serve.local.toml`, `tools/site.local.sh`, …) stay.
 
-**Engine: Plus 1.0.26** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
+**Engine: Plus 1.0.27** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
 
 ## Why this engine
 
@@ -188,6 +188,23 @@ after `</think>`; the schema also goes into DeepSeek's prompt encoder as its `##
 `tool_choice` `auto` puts the schema's grammar in the place of the calls (TensorFold's rule); with `required` or a named
 function it is a 400. vLLM's `stop_token_ids` and `min_tokens` are served too.
 Design and checks: [docs/design.md](docs/design.md), the model's math: [docs/model.md](docs/model.md).
+
+### Anthropic API / Claude Code
+
+`/v1/messages` (and `/v1/messages/count_tokens`) is Anthropic's Messages API on the same chat path: system and content
+blocks, images, custom tools and their results, `thinking` (`enabled` + `budget_tokens` is the thinking budget,
+`disabled` is effort none, `adaptive`) with `output_config.effort`, `stop_sequences`, streamed events (`event: ping`
+while a long prompt is read). Prompt reuse shows as `cache_read_input_tokens`; a prompt past the context is
+`prompt is too long: N tokens > M maximum`. The key goes as `x-api-key` or `Authorization: Bearer`. Anthropic's own
+tool types (web search, code execution, …) are a 400: this server runs no tool. Claude Code against it:
+
+```sh
+ANTHROPIC_BASE_URL=http://<head>:8888 ANTHROPIC_API_KEY=<server.api_key, any text without one> \
+ANTHROPIC_MODEL=deepseek-ai/DeepSeek-V4.1-Flash-1214 CLAUDE_CODE_MAX_CONTEXT_TOKENS=1048576 claude
+```
+
+`CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1` turns off Claude Code's beta request fields (tool search, context
+management) if one gets in the way.
 
 ## Credits
 

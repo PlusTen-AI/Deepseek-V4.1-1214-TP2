@@ -13,6 +13,21 @@
   --ws   P1411 fitq_dws (the warp-specialized turned form, force 31): bits == the decode kernel (force 1) at M 1 … 64
          (fp32 / bf16 / acc out, a 2-slot ring, fitq_linear_n), then cold µs at M 1 … 64, its knockouts (no MMA / the
          stream alone) at M 8 / 32, and the bytes read as plain sequential streams (probe_seq) — against the bytes floor
+  --wide P1420 fitq_dkw (Glimmer's TP1 gate / up 6656 → 19968, fq4 / fq4p5, and a 32768-wide fq5 call): bits, with
+         every Glimmer flag on + P1420 (force 0, and force 32 at ≤ 40 rows: gemm_wc in column pieces), == the decode
+         kernel (force 1, dk off) at M 1 … 64 (fp32 / bf16 / acc out); P1411's rule at the TP2 CASES (--p1411's bits:
+         gemm_wc's piece fields at their defaults); then (with --time) cold µs a call at M 1 … 64, P1420 off (the
+         rule before: the decode kernel, the prompt GEMM past 16 rows) against on
+  --wseq P1421 fitq_wseq (gemm_wc launches back to back after one rot_n): bits — gate ‖ up pairs (TP2 9984, TP1 19968
+         wide, fq4 / fq4p5, fp32 and bf16 out) through fitq_linear_n and down's single calls, at pieces of ≤ 96 / 48 /
+         32 blocks (and force 34), == the members' decode-kernel calls (force 1, dk off) at M 1 … 40; then (with
+         --time) cold µs: the pair as today's two calls against P1421 at each piece size, down against its rule
+  --wt64 P1425 fitq_wt64 (gemm_wt to 64 rows) + P1426 fitq_wcq (groups of 33 … 40 rows by gemm_wc): bits — gate /
+         down at TP2 widths, M 49 … 64 (force 0 and 33), and q ‖ k ‖ v ‖ gate (fitq_linear_n) at M 33 … 40, fp32 / bf16 /
+         acc out == the decode kernel; then (with --time) cold µs off / on
+  --whd  P1430 fitq_whd (the fq6 head, rot_out 1, by gemm_wc pieces at ≤ 40 rows): bits at TP2 / TP1 head widths, M 1 …
+         40, fp32 out == the decode kernel; then (with --time) cold µs off (the rule: the decode kernel / the prompt GEMM)
+         / on
   --m5f  Mistral 5 Flash's TP2 trunk shapes (M5F_CASES, Flash's flag set: dk on, dk64 / dk128 / dcs / dsw off): P1406 /
          P1411 / both on (force 0) == the decode kernel (force 1, dk off) at M 1 … 32 (fp32 / bf16 / acc out,
          fitq_linear_n), then (with --time) cold µs a call of dk alone / +dkf / +dws / both at M 4 / 16 (Flash's c1 / c4
@@ -69,6 +84,10 @@ def main():
     ap.add_argument("--wcko", action="store_true", help="gemm_wc (force 32): its stream's knockouts (2 the stream with "
                     "the consumers' hand-off and the A copies, 3 no A copies, 4 no consumers, 5 neither) at M 8 / 32, "
                     "then its cold µs at M 1 … 56 — every case, cold")
+    ap.add_argument("--whd", action="store_true", help="P1430 fitq_whd bits (and --time: its cold µs)")
+    ap.add_argument("--wt64", action="store_true", help="P1425 / P1426 bits (and --time: their cold µs)")
+    ap.add_argument("--wseq", action="store_true", help="P1421 fitq_wseq bits (and --time: its cold µs)")
+    ap.add_argument("--wide", action="store_true", help="P1420 fitq_dkw bits (and --time: its cold µs)")
     ap.add_argument("--m5f", action="store_true", help="Mistral 5 Flash's shapes and flags: P1406 / P1411 bits (and "
                     "--time: cold µs at M 4 / 16)")
     ap.add_argument("--pat", action="store_true", help="the stream's read patterns (probe_pat: pieces of k rows, 16-byte "
@@ -89,6 +108,34 @@ def main():
     if a.nfcfg:
         dkf_cfg(X)
         sys.exit(0)
+    if a.whd:
+        bad = [] if a.no_bits else whd_bits(X)
+        if a.time and not bad:
+            whd_time(X)
+        print("PASS" if not bad else "FAIL:\n  " + "\n  ".join(bad[:40]))
+        sys.exit(1 if bad else 0)
+    if a.wt64:
+        bad = [] if a.no_bits else wt64_bits(X)
+        if a.time and not bad:
+            wt64_time(X)
+        print("PASS" if not bad else "FAIL:\n  " + "\n  ".join(bad[:40]))
+        sys.exit(1 if bad else 0)
+    if a.wseq:
+        bad = [] if a.no_bits else wseq_bits(X)
+        if a.time and not bad:
+            wseq_time(X)
+        print("PASS" if not bad else "FAIL:\n  " + "\n  ".join(bad[:40]))
+        sys.exit(1 if bad else 0)
+    if a.wide:
+        bad = [] if a.no_bits else wide_bits(X)
+        if not a.no_bits:
+            bad += ws_bits(X, 0)
+            print("bits P1411 (the rule, TP2 cases): " + ("= the decode kernel" if not any(
+                not b.startswith("wide ") for b in bad) else "DIFFERS"), flush=True)
+        if a.time and not bad:
+            wide_time(X)
+        print("PASS" if not bad else "FAIL:\n  " + "\n  ".join(bad[:40]))
+        sys.exit(1 if bad else 0)
     if a.pat:
         pat_time(X)
         sys.exit(0)
@@ -461,6 +508,297 @@ def ws_bits(X, force=32):
               f"{'= the decode kernel' if not any(b.startswith(name + ' ') for b in bad) else 'DIFFERS'}", flush=True)
         del L
     return bad
+
+
+# P1420: Glimmer TP1's gate / up (the pack: fq4 36 layers, fq4p5 16) and a 32768-wide call (3 pieces at 48 SMs)
+WIDE_CASES = [("ffn.gate1", "fq4", 6656, 19968), ("ffn.gate1", "fq4p5", 6656, 19968), ("wide32k", "fq5", 4096, 32768)]
+WIDE_M = (1, 4, 8, 13, 16, 17, 24, 32, 40, 41, 48, 56, 64)
+
+
+def glim_flags(X, on, dkw):
+    """Glimmer's FitqModel (P1401 … P1409, P1411 — on) with P1420 (dkw); off: dk off (the decode kernel)"""
+    dkf_flags(X, on, True)
+    X.set_dws(on)
+    X.set_dkw(on and dkw)
+
+
+def wide_bits(X):
+    """P1420 on (force 0; force 32 at ≤ 40 rows) == the decode kernel (force 1, dk off) — fp32 / bf16 / acc out"""
+    bad = []
+    for name, code, K, N in WIDE_CASES:
+        cv, W, c, unit, wide = CODES[code]
+        l = rand_lin(code, K, N)
+        args = (l[0], l[1], l[2], l[3], cv, unit, 128)
+        x = (torch.randn(64, K) * 2).bfloat16().cuda()
+        for M in WIDE_M:
+            z0 = torch.randn(M, N, device="cuda")
+            for mode in (0, 1, 2):
+                glim_flags(X, False, False)
+                X.force(1)
+                ref = X.linear(*args, x[:M], mode, z0 if mode == 2 else None, 0, True, 0).cpu()
+                glim_flags(X, True, True)
+                for force in ((0, 32) if M <= 40 else (0,)):
+                    X.force(force)
+                    y = X.linear(*args, x[:M], mode, z0 if mode == 2 else None, 0, True, 0).cpu()
+                    if not torch.equal(y, ref):
+                        bad.append(f"wide {name} {code} {K}→{N} M {M} mode {mode} force {force} "
+                                   f"max|Δ| {(y.float() - ref.float()).abs().max().item():.3g}")
+        X.force(0)
+        glim_flags(X, False, False)
+        print(f"bits wide {name:9s} {code} {K}→{N}: M {WIDE_M[0]} … {WIDE_M[-1]} "
+              f"{'= the decode kernel' if not any(f' {name} {code} ' in b for b in bad) else 'DIFFERS'}", flush=True)
+        del l
+    return bad
+
+
+def wide_time(X):
+    """cold µs a call (G copies ≥ 1 GB cycled), Glimmer's flags, P1420 off / on, against the bytes floor (237 GB/s)"""
+    for name, code, K, N in WIDE_CASES:
+        cv, W, c, unit, wide = CODES[code]
+        gb = K * N * W * 4 / 256 + N * 4
+        G = max(8, math.ceil(1.0e9 / gb))
+        L = [rand_lin(code, K, N) for _ in range(G)]
+        args = ([l[0] for l in L], [l[1] for l in L], [l[2] for l in L], [l[3] for l in L], 1, cv, unit, 128)
+        fl = gb / 237e9 * 1e3
+        X.force(0)
+        r = []
+        for M in (1, 8, 13, 16, 20, 24, 28, 32, 40, 48, 64):
+            x = torch.randn(M, K, device="cuda").bfloat16()
+            t = []
+            for dkw in (False, True):
+                glim_flags(X, True, dkw)
+                t.append(X.bench_n(*args, x, False, 0, max(40, 2 * G)))
+            r.append(f"M {M:2d} {t[0] * 1e3:6.1f} → {t[1] * 1e3:6.1f} ({t[0] / fl:.2f} → {t[1] / fl:.2f}×)")
+        glim_flags(X, False, False)
+        print(f"time wide {name:9s} {code} {K}→{N} (G {G}; µs P1420 off → on): " + " · ".join(r) +
+              f"  floor {fl * 1e3:6.1f} µs", flush=True)
+        del L
+        torch.cuda.empty_cache()
+
+
+# P1421: (name, code, K, N, members) — gate ‖ up pairs at TP2 / TP1 widths, down singles
+WSEQ_CASES = [("gu2", "fq4", 6656, 9984, 2), ("gu2", "fq4p5", 6656, 9984, 2), ("gu1", "fq4", 6656, 19968, 2),
+              ("gu1", "fq4p5", 6656, 19968, 2), ("down2", "fq4p5", 9984, 6656, 1), ("down1", "fq4p5", 19968, 6656, 1)]
+WSEQ_M = (1, 5, 8, 16, 17, 24, 33, 40)
+
+
+def wseq_flags(X, on, pb=0):
+    glim_flags(X, on, True)
+    X.set_wseq(on)
+    X.test_wcs(pb)
+
+
+def wseq_bits(X):
+    """P1421 (pieces ≤ 96 / 48 / 32 blocks; force 34) == the members' decode-kernel calls — fp32 / bf16 out"""
+    bad = []
+    for name, code, K, N, n in WSEQ_CASES:
+        cv, W, c, unit, wide = CODES[code]
+        L = [rand_lin(code, K, N) for _ in range(n)]
+        x = (torch.randn(64, K) * 2).bfloat16().cuda()
+        for M in WSEQ_M:
+            for f32 in (True, False):
+                wseq_flags(X, False)
+                X.force(1)
+                refs = [X.linear(l[0], l[1], l[2], l[3], cv, unit, 128, x[:M], 0 if f32 else 1, None, 0, True, 0).cpu()
+                        for l in L]
+                for force, pb in ((0, 0), (0, 48), (0, 32), (34, 0)):
+                    wseq_flags(X, True, pb)
+                    X.force(force)
+                    if n > 1:
+                        ys = X.linear_n([l[0] for l in L], [l[1] for l in L], [l[2] for l in L], [l[3] for l in L], cv,
+                                        unit, 128, [x[:M]] * n, 0, f32, None)
+                        if not ys:
+                            bad.append(f"wseq {name} {code} M {M} f32 {f32} force {force} pb {pb}: not taken")
+                            continue
+                    else:
+                        l = L[0]
+                        ys = [X.linear(l[0], l[1], l[2], l[3], cv, unit, 128, x[:M], 0 if f32 else 1, None, 0, True, 0)]
+                    if not all(torch.equal(y.cpu(), o) for y, o in zip(ys, refs)):
+                        bad.append(f"wseq {name} {code} M {M} f32 {f32} force {force} pb {pb}: ≠ the decode kernel")
+                    if n == 2 and f32 and force == 0:  # P1422: the SwiGLU in the up's epilogue == swiglu(g, u)
+                        X.set_gluw(True)
+                        r = X.glu_dec([l[0] for l in L], [l[1] for l in L], [l[2] for l in L],
+                                      [l[3] for l in L], cv, unit, 128, x[:M])
+                        X.set_gluw(False)
+                        want = X.swiglu_ref(refs[0].cuda(), refs[1].cuda(), 0)[0].cpu()
+                        if not r:
+                            bad.append(f"wseq {name} {code} M {M} pb {pb}: glu_dec not taken")
+                        elif not torch.equal(r[1].cpu(), refs[0]) or not torch.equal(r[0].cpu(), want):
+                            bad.append(f"wseq {name} {code} M {M} pb {pb}: glu_dec ≠ swiglu(the decode kernel's g, u)")
+        X.force(0)
+        wseq_flags(X, False)
+        print(f"bits wseq {name:6s} {code} {K}→{N}×{n}: M {WSEQ_M[0]} … {WSEQ_M[-1]} "
+              f"{'= the decode kernel' if not any(f' {name} {code} ' in b for b in bad) else 'DIFFERS'}", flush=True)
+        del L
+    return bad
+
+
+WT64_CASES = [("gate2", "fq4", 6656, (9984,), (49, 56, 57, 60, 61, 64)), ("gate2", "fq4p5", 6656, (9984,), (57, 60, 64)),
+              ("down2", "fq4p5", 9984, (6656,), (49, 57, 60, 64)),
+              ("qkvg2", "fq5p5", 6656, (2048, 128, 128, 2048), (32, 33, 36, 40))]
+
+
+HD_CASES = [("head2", 6656, 101024), ("head1", 6656, 202048)]
+HD_M = (1, 5, 8, 16, 17, 24, 33, 40)
+
+
+def whd_flags(X, on):
+    glim_flags(X, True, True)
+    X.set_wseq(True)
+    X.set_whd(on)
+
+
+def whd_bits(X):
+    bad = []
+    cv, W, c, unit, wide = CODES["fq6"]
+    for name, K, N in HD_CASES:
+        l = rand_lin("fq6", K, N, 1)
+        args = (l[0], l[1], l[2], l[3], cv, unit, 1)
+        x = (torch.randn(40, K) * 2).bfloat16().cuda()
+        for M in HD_M:
+            glim_flags(X, False, False)
+            X.force(1)
+            ref = X.linear(*args, x[:M], 0, None, 0, True, 0).cpu()
+            for force in (0, 34):
+                whd_flags(X, True)
+                X.force(force)
+                if not torch.equal(X.linear(*args, x[:M], 0, None, 0, True, 0).cpu(), ref):
+                    bad.append(f"whd {name} M {M} force {force}")
+        X.force(0)
+        whd_flags(X, False)
+        print(f"bits whd {name} fq6 {K}→{N}: M {HD_M[0]} … {HD_M[-1]} "
+              f"{'= the decode kernel' if not any(f' {name} ' in b for b in bad) else 'DIFFERS'}", flush=True)
+        del l
+        torch.cuda.empty_cache()
+    return bad
+
+
+def whd_time(X):
+    cv, W, c, unit, wide = CODES["fq6"]
+    for name, K, N in HD_CASES:
+        gb = K * N * W * 4 / 256 + N * 4
+        G = max(3, math.ceil(1.5e9 / gb))
+        L = [rand_lin("fq6", K, N, 1) for _ in range(G)]
+        args = ([l[0] for l in L], [l[1] for l in L], [l[2] for l in L], [l[3] for l in L], 1, cv, unit, 1)
+        fl = gb / 237e9 * 1e3
+        X.force(0)
+        r = []
+        for M in (1, 8, 16, 17, 24, 32, 40):
+            x = torch.randn(M, K, device="cuda").bfloat16()
+            t = []
+            for on in (False, True):
+                whd_flags(X, on)
+                t.append(X.bench_n(*args, x, False, 0, max(12, 2 * G)))
+            r.append(f"M {M:2d} {t[0] * 1e3:7.1f} → {t[1] * 1e3:7.1f} ({t[0] / fl:.2f} → {t[1] / fl:.2f}×)")
+        whd_flags(X, False)
+        print(f"time whd {name} fq6 {K}→{N} (G {G}; µs off → on): " + " · ".join(r) + f"  floor {fl * 1e3:7.1f} µs",
+              flush=True)
+        del L
+        torch.cuda.empty_cache()
+
+
+def wt64_flags(X, on):
+    glim_flags(X, True, True)
+    X.set_wseq(True)
+    X.set_gluw(True)
+    X.set_wt64(on, on)
+
+
+def wt64_bits(X):
+    """P1425 / P1426 on (force 0; force 33 for the singles) == the decode kernel (force 1, dk off)"""
+    bad = []
+    for name, code, K, Ns, ms in WT64_CASES:
+        cv, W, c, unit, wide = CODES[code]
+        L = [rand_lin(code, K, N) for N in Ns]
+        x = (torch.randn(64, K) * 2).bfloat16().cuda()
+        for M in ms:
+            refs = []
+            for l in L:
+                args = (l[0], l[1], l[2], l[3], cv, unit, 128)
+                z0 = torch.randn(M, l[0].shape[1] * 16, device="cuda")
+                for mode in (0, 1, 2):
+                    glim_flags(X, False, False)
+                    X.force(1)
+                    ref = X.linear(*args, x[:M], mode, z0 if mode == 2 else None, 0, True, 0).cpu()
+                    if mode == 1:
+                        refs.append(ref)
+                    if len(L) > 1:
+                        continue
+                    for force in (0, 33):
+                        wt64_flags(X, True)
+                        X.force(force)
+                        y = X.linear(*args, x[:M], mode, z0 if mode == 2 else None, 0, True, 0).cpu()
+                        if not torch.equal(y, ref):
+                            bad.append(f"wt64 {name} {code} M {M} mode {mode} force {force}")
+            if len(L) > 1:
+                wt64_flags(X, True)
+                X.force(0)
+                ys = X.linear_n([l[0] for l in L], [l[1] for l in L], [l[2] for l in L], [l[3] for l in L], cv, unit,
+                                128, [x[:M]] * len(L), 0, False, None)
+                if not ys or not all(torch.equal(y.cpu(), o) for y, o in zip(ys, refs)):
+                    bad.append(f"wt64 {name} {code} M {M}: fitq_linear_n " + ("not taken" if not ys else "≠"))
+        X.force(0)
+        glim_flags(X, False, False)
+        print(f"bits wt64 {name:6s} {code} {K}→{'/'.join(map(str, Ns))}: M {ms[0]} … {ms[-1]} "
+              f"{'= the decode kernel' if not any(f' {name} {code} ' in b for b in bad) else 'DIFFERS'}", flush=True)
+        del L
+    return bad
+
+
+def wt64_time(X):
+    """cold µs a call (set), Glimmer's flags + P1420 … P1422: P1425 / P1426 off / on"""
+    for name, code, K, Ns, ms in WT64_CASES:
+        cv, W, c, unit, wide = CODES[code]
+        gb = sum(K * N * W * 4 / 256 + N * 4 for N in Ns)
+        G = max(8, math.ceil(1.0e9 / gb))
+        L = [rand_lin(code, K, N) for _ in range(G) for N in Ns]
+        n = len(Ns)
+        args = ([l[0] for l in L], [l[1] for l in L], [l[2] for l in L], [l[3] for l in L], n, cv, unit, 128)
+        fl = gb / 237e9 * 1e3
+        X.force(0)
+        r = []
+        for M in ((32, 33, 36, 40) if n > 1 else (49, 56, 57, 60, 64)):
+            x = torch.randn(M, K, device="cuda").bfloat16()
+            t = []
+            for on in (False, True):
+                wt64_flags(X, on)
+                t.append(X.bench_n(*args, x, n > 1, 0, max(40, 2 * G)))
+            r.append(f"M {M:2d} {t[0] * 1e3:6.1f} → {t[1] * 1e3:6.1f} ({t[0] / fl:.2f} → {t[1] / fl:.2f}×)")
+        glim_flags(X, False, False)
+        print(f"time wt64 {name:6s} {code} {K}→{'/'.join(map(str, Ns))} (G {G}; µs off → on): " + " · ".join(r) +
+              f"  floor {fl * 1e3:6.1f} µs", flush=True)
+        del L
+        torch.cuda.empty_cache()
+
+
+def wseq_time(X):
+    """cold µs a call set (G copies ≥ 1 GB cycled), Glimmer's flags + P1420: today's calls (P1421 off: a pair as two
+    fitq_linear calls) against P1421 at pieces of ≤ 96 / 48 / 32 blocks"""
+    for name, code, K, N, n in WSEQ_CASES:
+        cv, W, c, unit, wide = CODES[code]
+        gb = n * (K * N * W * 4 / 256 + N * 4)
+        G = max(8, math.ceil(1.0e9 / gb))
+        L = [rand_lin(code, K, N) for _ in range(G * n)]
+        args = ([l[0] for l in L], [l[1] for l in L], [l[2] for l in L], [l[3] for l in L], n, cv, unit, 128)
+        fl = gb / 237e9 * 1e3
+        X.force(0)
+        r = []
+        for M in (1, 8, 16, 24, 32, 40):
+            x = torch.randn(M, K, device="cuda").bfloat16()
+            t = []
+            for on, pb in ((False, 0), (True, 0), (True, 48), (True, 32)):
+                wseq_flags(X, on, pb)
+                t.append(X.bench_n(*args, x, on and n > 1, 0, max(40, 2 * G)))
+            if n == 2:  # (today's SwiGLU launch on the pair's fp32 halves, alone: what P1422 takes away)
+                gg = torch.randn(M, N, device="cuda")
+                t.append(X.swiglu_ref(gg, gg, 200)[1].item())
+            r.append(f"M {M:2d} " + " / ".join(f"{v * 1e3:6.1f}" for v in t) + f" ({t[0] / fl:.2f} → "
+                     f"{min(t[1:4]) / fl:.2f}×)")
+        wseq_flags(X, False)
+        print(f"time wseq {name:6s} {code} {K}→{N}×{n} (G {G}; µs today / P1421 pb 96 / 48 / 32[ / swiglu]): " + " · ".join(r) +
+              f"  floor {fl * 1e3:6.1f} µs", flush=True)
+        del L
+        torch.cuda.empty_cache()
 
 
 def ws_time(X, force=32, seq=True):

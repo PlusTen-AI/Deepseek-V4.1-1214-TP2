@@ -30,6 +30,11 @@ Cases (one line each: `same` / `DIFF n` / a measured error; exit 1 on a DIFF whe
          beside P4612's: max |Δ| / max |o| and each row's (reported)
   mspf32 csa_attn prefill 4096 rows at 0 and at 128K: P4612 / P4619 / P4620 ms (the kernel alone), P4619 == P4612 on
          all rows (required), the error vs fp64 on 16 rows
+  pfsel  P4915 idx_pf_sel (the prefill plain pass by the sampled bound) == the dense path: lists and counts bitwise
+         (required) at 128K (1024 rows, every 7th row's scores all tied) and two sequences + padding in 64-row passes;
+         the pass ms off / on at 128K and 32K (1024 rows, the engine's 512 MiB workspace)
+  pfcand P4916 idx_cand_all: layer 24's candidate pass at 12K (600 rows, all blocks candidates) == the plain pass
+         (lists and counts bitwise, required); its ms off / on
   idxdec P4615 idx_dec (decode-kind passes: 256-entry score chunks, k_dsel selection) against the base, patch off vs on:
          scores (and block maxima, candidate counts) and lists bitwise — ratio 2 (two sequences, one of them dense, and
          padding rows), ratio 1 with layer 20's blocks, candidate mode at 40,000 (2048 blocks, a partial newest block)
@@ -40,6 +45,9 @@ Cases (one line each: `same` / `DIFF n` / a measured error; exit 1 on a DIFF whe
   deckeys P4616 dec_keys: decode bits off vs on (window + compressed and window only at 70,001, M 6; 8K M 24 — M rows,
          one row a call, padded to 30 and 48 rows; padding rows 0), then at 8K M 6 / 24 graph µs off / on; with decprof
          also each part alone and the stamped copy on P4616's policy (decprof's report)
+  p4907  P4907 dec_qrope: decode bits vs the base (csa_q_rope then csa_attn) — window + compressed at 70,001 M 6,
+         window only, 8K M 24, lists < 512 at 300; M rows, one row a call, padded to 12 / 30 / 48 rows; padding rows 0
+         (required); then at 8K M 6 / 24 graph µs: q_rope + attn (the base step) vs attn on the unrotated q
   ms     csa_attn decode M 6 / 24, prefill 4096 rows; idx_run decode M 6 / 24 at 128K and 1M (ratio 2 and 1 + blocks,
          candidate mode); one 64-row prefill pass at 128K; csa_compress / csa_kv_rows decode M 24 — CUDA events, median
          of 20 after 3
@@ -59,9 +67,11 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(HERE)), "tools",
 import attn_ref as A  # noqa: E402
 
 ap = argparse.ArgumentParser()
-ap.add_argument("--only", default="rope,qrope,kv,cmp,attn,idx,idxdec,deckeys,pf,pf32,mspf,ms")  # (+ xh: P4760)
+ap.add_argument("--only", default="rope,qrope,kv,cmp,attn,idx,idxdec,deckeys,p4907,pf,pf32,mspf,pfsel,pfcand,ms")  # (+ xh: P4760)
 ap.add_argument("--build", action="store_true", help="compile only")
 ap.add_argument("--reps", type=int, default=20)
+ap.add_argument("--ab-base", action="store_true", help="p4907: also time the base attention (logged on C–D)")
+ap.add_argument("--cases", default="", help="p4907: only these bit cases (indices; a re-run after a failure)")
 a = ap.parse_args()
 m = ext.load("attn", ["src/kernels/attn/csa.cu", "src/kernels/attn/p4612_csa_pf.cu", "src/kernels/attn/p4619_csa_pf32.cu",
                      "src/kernels/attn/indexer.cu", "src/model/patches.cc"])
@@ -271,8 +281,9 @@ def attn_setup(P, M, ratio=2, comp_on=True, floor=0):
                 idx=idx if comp_on else EI, cnt=cnt if comp_on else EI, q=q, sink=sink, P=P, M=M)
 
 
-def attn_call(S, sel, pad=0, prefill=False):
-    """rows sel (a contiguous range of S's step) as one call with `pad` padding rows after them; their o"""
+def attn_call(S, sel, pad=0, prefill=False, q=None, q_raw=False):
+    """rows sel (a contiguous range of S's step) as one call with `pad` padding rows after them; their o (q: instead of
+    S's; q_raw: P4907's unrotated q)"""
     k0, k1 = sel
     n = k1 - k0
     rows = S["rows"][k0:k1].clone()
@@ -288,8 +299,8 @@ def attn_call(S, sel, pad=0, prefill=False):
     ws = torch.zeros(max(1, m.attn_ws_bytes(M) // 4), dtype=F32, device=dev)
     idx = ext_(S["idx"]) if S["idx"].numel() else EI
     cnt = ext_(S["cnt"]) if S["cnt"].numel() else EI
-    m.attn(ext_(S["q"]), S["st"][k0:], S["ring"], S["comp"], idx, cnt, S["sink"], ext_(S["cs"]), o, rows,
-           prefill, ws)
+    m.attn(ext_(S["q"] if q is None else q), S["st"][k0:], S["ring"], S["comp"], idx, cnt, S["sink"], ext_(S["cs"]), o,
+           rows, prefill, ws, q_raw)
     return o
 
 
@@ -723,6 +734,54 @@ if "deckeys" in ONLY:  # P4616 dec_keys: bits off vs on, then graph µs (8K) and
         del S
 
 
+# ---------------------------------------------------------------------------------------------------------------- p4907
+if "p4907" in ONLY:  # P4907 dec_qrope: decode bits vs the base (q_rope then attn), then graph µs (8K)
+    def q_rot(S):
+        q = S["q"].clone()
+        m.q_rope(q, 32, S["rows"], S["cs"])
+        return q
+    CASES = ((70001, 6, True), (70001, 6, False), (8192, 24, True), (300, 6, True))
+    for ci, (P0, M, comp_on) in enumerate(CASES):
+        if a.cases and str(ci) not in a.cases.split(","):
+            continue
+        S = attn_setup(P0, M, comp_on=comp_on)  # S["q"]: wq_b's (unrotated)
+        qr = q_rot(S)
+
+        def calls(q, raw):  # M rows (pieces of M), one row a call (pieces 5, r0 < 0), padded to 12 / 30 / 48 rows
+            op = [attn_call(S, (0, M), pad=K - M, q=q, q_raw=raw) for K in (12, 30, 48) if K > M]
+            return [attn_call(S, (0, M), q=q, q_raw=raw),
+                    torch.cat([attn_call(S, (r, r + 1), q=q, q_raw=raw) for r in range(M)])] + \
+                [x[:M] for x in op] + [x[M:] for x in op]
+        out = {}
+        for name, q, raw in (("base", qr, False), ("P4907", S["q"], True)):
+            out[name] = calls(q, raw)
+        b = out["base"]
+        nr = 2 + (len(b) - 2) // 2  # the row outputs, then the padding rows
+        nb = {k: sum(bits(x, y) for x, y in zip(v[:nr], b[:nr])) for k, v in out.items() if k != "base"}
+        nany = sum(bits(b[0], y) for y in b[1:nr])
+        npad = sum(int((y != 0).sum()) for v in out.values() for y in v[nr:])
+        say(f"P4907 {'window+cmp' if comp_on else 'window only'} M {M} at {P0}",
+            " · ".join(f"{k} {'same bits' if not n else f'DIFF {n}'}" for k, n in nb.items()) +
+            f" (base calls {'same' if not nany else f'DIFF {nany}'}, padding {npad})", not any(nb.values()) and not nany
+            and not npad)
+        del S
+    for M in (6, 24):
+        S = attn_setup(8192, M)
+        qr = q_rot(S)
+        qb = qr.clone()  # (q_rope on a copy each call: the timing of the base step's two launches)
+        o = torch.zeros(M, 32 * 512, dtype=BF16, device=dev)
+        ws = torch.zeros(max(1, m.attn_ws_bytes(M) // 4), dtype=F32, device=dev)
+
+        def run(q, raw):
+            m.attn(q, S["st"], S["ring"], S["comp"], S["idx"], S["cnt"], S["sink"], S["cs"], o, S["rows"], False, ws, raw)
+        t = {}
+        if a.ab_base:
+            t["attn (base)"] = graph_us(lambda: run(qr, False))
+        t["q_rope + attn (base)"] = graph_us(lambda: (m.q_rope(qb, 32, S["rows"], S["cs"]), run(qb, False)))
+        t["P4907 attn"] = graph_us(lambda: run(S["q"], True))
+        say(f"P4907 M {M} graph µs (8K)", " · ".join(f"{k} {v:.1f}" for k, v in t.items()))
+        del S
+
 # ---------------------------------------------------------------------------------------------------------------- pf
 def err(o, ref, rows=None):
     x = o.float() if rows is None else o[rows].float()
@@ -955,6 +1014,72 @@ if "mspf" in ONLY:
             say(f"ms idx r{ratio}{'+blocks' if blk else ''} pf 1024 rows 128K P4613 {'on' if pf else 'off'}",
                 f"scores {ts:.3f} ms · pass {tr:.3f} ms")
         del Sp, L, Lb, ws
+
+# ---------------------------------------------------------------------------------------------------------------- pfsel
+# P4915 idx_pf_sel: the prefill plain pass by the sampled bound == the dense path (lists and counts bitwise, required) —
+# one sequence at 128K (1024 rows: two passes in the test's workspace) and a call of two sequences (one dense: U ≤ 512)
+# with padding rows and 64-row passes; rows with all scores tied (q zero: every score 0 — every entry a candidate, the
+# k_csels radix over all of them); then the pass ms off / on at 128K and 32K (1024 rows: the threshold's decision)
+def sel_both(fn):
+    m.patch("idx_pf_sel", False)
+    x0 = fn()
+    torch.cuda.synchronize()
+    m.patch("idx_pf_sel", True)
+    x1 = fn()
+    torch.cuda.synchronize()
+    m.patch("idx_pf_sel", False)
+    return x0, x1
+
+
+if "pfsel" in ONLY:
+    m.patch("idx_pf", True)
+    cases = []
+    S = idx_setup(2, 131072 - 1024, 1024)
+    S["q"][::7] = 0  # (every 7th row: all scores tied at 0)
+    cases.append(("r2 128K 1024 rows", S, None))
+    Sm = idx_multi(2, [(0, 40000, 200), (1, 700, 30), (-1, 0, 6), (1, 34000, 100)])
+    Sm["q"][5:9] = 0
+    cases.append(("r2 two seqs + pad, 64-row passes", Sm, 64))
+    for name, Sx, pr in cases:
+        (i0, c0), (i1, c1) = sel_both(lambda: idx_run(Sx, pass_rows=pr, prefill=True))
+        n = bits(i0, i1) + bits(c0, c1)
+        say(f"pfsel {name}", "same lists" if not n else f"DIFF {n}", not n)
+    del cases, S, Sm
+if "pfcand" in ONLY:
+    # P4916 idx_cand_all: layer 24's candidate pass at < 16K positions (layer 20's blocks: all of them) == the plain pass
+    S20 = idx_setup(1, 12000, 600)
+    bl = torch.zeros(600, 2048, 2, dtype=I32, device=dev)
+    idx_run(S20, blocks=bl, prefill=True)
+    S24 = dict(S20)
+    S24["q"], S24["w"] = torch.zeros_like(S20["q"]), torch.zeros_like(S20["w"])
+    m.idx_q_prep(rnd(600, 32 * 128, scale=2.0), rnd(600, 32, scale=4.0), S24["rows"], S24["cs"], S24["q"], S24["w"])
+    m.patch("idx_cand_all", False)
+    i0, c0 = idx_run(S24, cand=bl, prefill=True)
+    m.patch("idx_cand_all", True)
+    i1, c1 = idx_run(S24, cand=bl, prefill=True)
+    torch.cuda.synchronize()
+    n = bits(i0, i1) + bits(c0, c1)
+    say("pfsel P4916 cand (24) @12K 600 rows", "same lists" if not n else f"DIFF {n}", not n)
+    for on in (False, True):
+        m.patch("idx_cand_all", on)
+        say(f"ms idx cand (24) pf 600 rows 12K P4916 {'on' if on else 'off'}",
+            f"pass {timeit(lambda: idx_run(S24, cand=bl, prefill=True)):.3f} ms")
+    m.patch("idx_cand_all", False)
+    del S20, S24, bl
+if "pfsel" in ONLY:
+    for ctx in (131072, 32768):
+        Sp = idx_setup(2, ctx - 1024, 1024)
+        M, maxp = 1024, ctx - 1
+        idx = torch.zeros(M, 512, dtype=I32, device=dev)
+        cnt = torch.zeros(M, dtype=I32, device=dev)
+        ws = torch.zeros(512 << 20, dtype=U8, device=dev)  # (the engine's idx_ws_mib)
+        for on in (False, True):
+            m.patch("idx_pf_sel", on)
+            tr = timeit(lambda: m.idx_run(2, Sp["keys"], Sp["q"], Sp["w"], Sp["rows"], Sp["seqs"], maxp, EI, EI, idx,
+                                          cnt, ws, prefill=True))
+            say(f"ms idx r2 pf 1024 rows {ctx // 1024}K P4915 {'on' if on else 'off'}", f"pass {tr:.3f} ms")
+        m.patch("idx_pf_sel", False)
+        del Sp, ws
 
 # ---------------------------------------------------------------------------------------------------------------- ms
 if "ms" in ONLY:

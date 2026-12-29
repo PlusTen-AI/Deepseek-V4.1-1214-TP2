@@ -32,10 +32,13 @@
 //   conf    c = Σ_k w_k · x_k over [ol (5120) ; E[prev] (256)] fp32 (thread t: k = t, t + 256, … by fmaf, then the tree)
 // Every launcher: graph-capturable (no host sync, no allocation); rows / meta are device arrays.
 #pragma once
+#include <cuda_fp16.h>
+
 #include <cstdint>
 
 #include "core/cache.h"  // RingView
 #include "core/common.h"
+#include "kernels/exl3/exl3_dense.h"  // Exl3Lin (P3350: the target head's slice)
 #include "kernels/sample/gumbel.cuh"  // GumbelRec (P3312)
 
 namespace PLUS_NS {
@@ -106,6 +109,76 @@ size_t dsp_markov_draw_ws(int B, int Vp);
 void dsp_markov_draw(float* z, long ldz, int B, const int* prev, int ps, const bf16* E, const bf16* W, int Vp, bool rev,
                      int off, const float* temp, const uint64_t* seed, const uint64_t* ctr, GumbelRec* rec, void* ws,
                      cudaStream_t s);
+// P3351 dsp_mk8: the Markov head's rows as int8 (a scale a row: s_v = fl(max_r |W[v][r]| / 127), q = rn(W / s_v) in
+// ±127) — 16.5 MB a rank instead of 33.1, so the 5 chain steps after the first read it from L2 (24 MiB); a row's bias
+// = s_v · (the same lane chain over fp32(q)). Drafts only (the qrows path of P811 off keeps the bf16 rows).
+// dsp_mk8_build: W bf16 [Vp][256] → W8 [Vp][256], ws [Vp]; dsp_markov_draw8 (B ≤ 8): dsp_markov_draw on them (no
+// reversed order), the rows read with L2 evict_last (keep: the chain's steps before its last) or evict_first (its last)
+// and P3352's registers (dsp_mk.cuh)
+// P3352 dsp_mk_reg (dsp_markov_draw, B ≤ 8): the lane's 8 E[prev] values in registers — the same chain, the same bits
+void dsp_mk8_build(const bf16* W, int Vp, int8_t* W8, float* ws, cudaStream_t s);
+void dsp_markov_draw8(float* z, long ldz, int B, const int* prev, int ps, const bf16* E, const int8_t* W8,
+                      const float* ws, int Vp, int off, const float* temp, const uint64_t* seed, const uint64_t* ctr,
+                      GumbelRec* rec, void* ws_rec, cudaStream_t s, bool keep);
+
+// ---- P3350 dsp_head2 (dsp_head2.cu): the draft head in two steps (ArcFlash 0218 / PLI 0245's technique) ------------
+// At load the target head's slice (EXL3 6 bits, 5120 × Vp) is decoded (exl3_reconstruct) and turned into the operand
+// basis: T[v][k] = fl(H128(W'[k][blk(v) …]) · 2^-3.5 · svh_v), so logit_v ≈ Σ_k xh_k T[v][k] with xh = exl3_rotate(x).
+// Per word v and group g of 64 k: a 2-bit code c (value (c − 1.5) · sc_g, sc fp16 the best of 7 cuts of the group's
+// max) and a 4-bit rest r of what is left (value (r − 7.5) · sf_g, sf fp16 = that max / 7.5 rounded up).
+//   scan    every word, every row: the code only, rows rounded to int8 a group (st = max|xh| / 127), u8 × s8 MMA
+//           m16n8k32, per group acc += sc · fl(fl(dot · st) + fl(−1.5 · Σq · st)) — quarters of 20 groups each from 0,
+//           the row's value (Q0 + Q1) + (Q2 + Q3) whatever M is (KS parts of the k range, summed by the step: the same
+//           bits at every M — batch invariant)
+//   step    chain step i: z' = scan + Markov bias (written to z as the base writes z), the draw's score (P811 noise)
+//           or z' (greedy row); each of the step's CTAs keeps its best kH2KC (score, id) a row
+//   refine  a CTA a row: the kH2KR best of those by score; each refined from code + rest on the unrounded xh (fp32,
+//           a warp a word), z = that + its Markov bias, the score again → the row's GumbelRec (gs / gid over the
+//           refined, ax / aid over the refined) — the draft = the base's draw whenever the base's winner is among them
+// Drafts only: P811's accept keeps the target's own draws (exact for any draft); the qrows path never takes it.
+// Sizes: code [Vp/16][20][1152 B] (a tile of 16 words, a chunk of 256 k: [16 words][4 lanes][4 groups] u32 codes ‖
+// [16][4] fp16 sc), rest [Vp][320] u64, fine [Vp][80] fp16 — 4,160 B a word (268.9 MB at Vp 64,640).
+constexpr int kH2MaxB = 8;   // sequences a call (rows 5 B ≤ 40: 5 n-tiles of 8)
+constexpr int kH2KC = 4;     // candidates a step CTA keeps a row
+constexpr int kH2KR = 32;    // candidates refined a row
+// P3353 dsp_h2r8: the refinement from int8 rows instead of code + rest — t8 [Vp][5120] (per word and group of 64: s8 =
+// fp16(max |T| / 127) rounded up, q = rn(T / s8) in ±127), s8 [Vp][80] — 5,280 B a word (341.3 MB at 64,640); then the
+// rest / fine arrays are not needed (either form or both may be built)
+struct DspHead2 {
+  uint8_t* code = nullptr;
+  uint64_t* rest = nullptr;
+  half* fine = nullptr;
+  int8_t* t8 = nullptr;
+  half* s8 = nullptr;
+  int Vp = 0;
+};
+size_t dsp_h2_bytes(int Vp);       // code + rest + fine
+size_t dsp_h2_code_bytes(int Vp);  // code alone (the scan's)
+size_t dsp_h2_r8_bytes(int Vp);    // t8 + s8 (P3353)
+void dsp_h2_init();  // shared-memory opt-ins and the scan's grids (once, before any graph capture)
+// h's arrays allocated by the caller (dsp_h2_bytes); temporary device memory ~70 MB inside (freed before return)
+void dsp_h2_build(const Exl3Lin& head, DspHead2& h, cudaStream_t s);
+// the scan's k parts at M rows (1, 2 or 4) and the operand buffers: xq u32 [8P][80][16], xs float2 [80][8P] (P = ⌈M/8⌉)
+int dsp_h2_parts(int M);
+size_t dsp_h2_xq_bytes(int M);
+size_t dsp_h2_xs_bytes(int M);
+// xh fp16 [M][5120] (exl3_rotate's) → xq / xs (rows ≥ M zero)
+void dsp_h2_quant(const half* xh, int M, uint32_t* xq, float2* xs, cudaStream_t s);
+// out [KS][M][Vp] fp32 (part k at out + k · pstride; row m at + m · Vp)
+void dsp_h2_scan(const DspHead2& h, const uint32_t* xq, const float2* xs, int M, float* out, long pstride,
+                 cudaStream_t s);
+// chain step: rows b < B (≤ kH2MaxB) of parts (+ i · Vp, row stride ldz) → z (same rows) and the candidates in ws;
+// Markov rows W (bf16) or W8 / w8s (P3351, W8 non-null). ws: dsp_h2_ws(B, Vp) bytes
+size_t dsp_h2_ws(int B, int Vp);
+// keep: P3351's L2 policy of the int8 rows (evict_last; false on the chain's last step: evict_first)
+void dsp_h2_step(const float* parts, int KS, long pstride, float* z, long ldz, int B, const int* prev, int ps,
+                 const bf16* E, const bf16* W, const int8_t* W8, const float* w8s, int Vp, bool rev, int off,
+                 const float* temp, const uint64_t* seed, const uint64_t* ctr, void* ws, cudaStream_t s, bool keep);
+// refine: xh rows b (xh + b · ldxh), the step's candidates in ws → rec[b]; r8: from P3353's int8 rows
+void dsp_h2_refine(const DspHead2& h, const half* xh, long ldxh, int B, const int* prev, int ps, const bf16* E,
+                   const bf16* W, const int8_t* W8, const float* w8s, int off, const float* temp, const uint64_t* seed,
+                   const uint64_t* ctr, const void* ws, GumbelRec* rec, cudaStream_t s, bool r8, bool keep);
+
 // confidence logits: conf[m] = w · [ol[m] (5120) ; E[prev[m]] (256)] (w fp32 [5376])
 void dsp_conf(const bf16* ol, int M, const int* prev, const bf16* E, const float* w, float* conf, cudaStream_t s);
 // the chain's bookkeeping after step i's draws tok [B]: drafts[b·5 + i] = tok[b]; prevs[b·5 + i + 1] = tok[b] (i < 4)

@@ -153,6 +153,14 @@ Scenes:
            (order, sequence numbers); store, GET, previous_response_id (a tool result, a chain of three), another
            caller's id 404; store false, a record past the store; incomplete; the refused fields; an engine error
            (503 / error + response.failed); a client that leaves (cancelled)
+  msgs     /v1/messages through the HTTP front (server/messages.py, Anthropic's Messages API): a Messages request and the
+           chat request it stands for make the same engine calls (sampling, efforts, thinking types + budget,
+           tool_choice, stop_sequences, format, a Claude Code history); blocks, stop reasons, usage, the stream (order,
+           indexes, signature_delta, ping, live calls), count_tokens, /v1/models fields, the 400s / 503 in Anthropic's
+           shape ("prompt is too long"), a client that leaves; the Front's x-api-key and its 401 / 503 shapes
+  front    the [req] line names the time before the queue (handler start → queued) when it is long (FRONT_NOTE_S): a
+           client's slow body upload and a slow prompt build each show with their part; a quick request has no note
+           (release #24: a continued 130K-token prompt 10.7 s at the client, 0.15 s in the [req] line — no mark of where)
 Every scene also checks the fake engine's contract (positions, kinds, caps, pool books) and kvguard's throws == 0."""
 import contextlib
 import os
@@ -1757,6 +1765,55 @@ def _refused(resp, dt, wait_s, mem, name):
     check(f"MemAvailable rank0 {mem:.1f}" in msg and "floor of 4 GiB" in msg and "server.memory_floor_gib" in msg,
           f"{name}: the message does not name the memory and the floor: {msg!r}")
     check(wait_s <= dt < wait_s + 2.0, f"{name}: answered after {dt:.2f} s (memory_wait_seconds {wait_s})")
+
+
+def scene_front():
+    """the [req] line's note on the HTTP front's part: a slow body read, a slow prompt build, neither"""
+    import asyncio
+    import scheduler as SC
+
+    class SlowBody(_HttpReq):
+        async def body(self):
+            await asyncio.sleep(0.5)  # (a client's upload that stalls)
+            return self.b
+
+    class SlowChat(_TextChat):
+        slow = 0.0
+
+        def encode_chat(self, rd):
+            time.sleep(self.slow)  # (render + tokenize in the prep thread)
+            return list(self.prompt)
+
+    note0 = SC.FRONT_NOTE_S
+    SC.FRONT_NOTE_S = 0.3
+    try:
+        with _app(_TextParser) as A:
+            R = Run(slots=1)
+            ch = SlowChat(chat(200, 61))
+            app = A.build(ch, R.s, "fake/model", 8192)
+            b = {"messages": [{"role": "user", "content": "x"}], "max_tokens": 4, "temperature": 0}
+
+            async def go(req):
+                return await app.routes["/v1/chat/completions"](req)
+            asyncio.run(go(SlowBody(b)))
+            ch.slow = 0.5
+            asyncio.run(go(_HttpReq(b)))
+            ch.slow = 0.0
+            asyncio.run(go(_HttpReq(b)))
+            R.stop()
+    finally:
+        SC.FRONT_NOTE_S = note0
+    reqs = [x for x in LINES if x.startswith("[req] #")]
+    check(len(reqs) == 3, f"[req] lines: {reqs}")
+    import re
+    got = [re.search(r"queued ([0-9.]+) s after it came in \(body read ([0-9.]+) s, prompt made ([0-9.]+) s\)", x)
+           for x in reqs]
+    w = [tuple(float(v) for v in g.groups()) if g else None for g in got]
+    check(w[0] is not None and w[0][0] >= 0.5 and w[0][1] >= 0.5 and w[0][2] < 0.2,
+          f"a slow body: {reqs[0]!r} (want queued ≥ 0.5 s, body ≥ 0.5 s, prompt < 0.2 s)")
+    check(w[1] is not None and w[1][0] >= 0.5 and w[1][1] < 0.2 and w[1][2] >= 0.5,
+          f"a slow prompt build: {reqs[1]!r} (want queued ≥ 0.5 s, body < 0.2 s, prompt ≥ 0.5 s)")
+    check(w[2] is None and "came in" not in reqs[2], f"a quick request has a note: {reqs[2]!r}")
 
 
 def scene_reclaim():
@@ -3730,13 +3787,438 @@ def scene_rfbg():
             R.stop()
 
 
+# ---- /v1/messages: the chat path's requests in Anthropic's Messages API form -----------------------------------------
+def _acc(ev):
+    """Anthropic stream events → (the message they build, as the SDKs' accumulators do; the signature_delta count),
+    checking the order: message_start first, each block started at its index, its deltas inside it, its stop before the
+    next, message_delta then message_stop last"""
+    import json
+    check(ev and ev[0]["type"] == "message_start" and ev[0]["message"]["content"] == [],
+          f"msgs stream: message_start first ({[e['type'] for e in ev[:2]]})")
+    msg, blocks, js, open_, sigs = dict(ev[0]["message"]), [], {}, None, 0
+    for e in ev[1:-2]:
+        t = e["type"]
+        if t == "content_block_start":
+            check(open_ is None and e["index"] == len(blocks), f"msgs stream: block {e['index']} opened at "
+                                                               f"{len(blocks)} with {open_} open")
+            blocks.append(dict(e["content_block"]))
+            open_, js[e["index"]] = e["index"], ""
+        elif t == "content_block_delta":
+            d, b = e["delta"], blocks[e["index"]]
+            check(e["index"] == open_, f"msgs stream: a delta of block {e['index']} with {open_} open")
+            if d["type"] == "text_delta":
+                b["text"] += d["text"]
+            elif d["type"] == "thinking_delta":
+                b["thinking"] += d["thinking"]
+            elif d["type"] == "signature_delta":
+                b["signature"], sigs = d["signature"], sigs + 1
+            elif d["type"] == "input_json_delta":
+                js[e["index"]] += d["partial_json"]
+        elif t == "content_block_stop":
+            check(e["index"] == open_, f"msgs stream: stop of {e['index']} with {open_} open")
+            if blocks[open_]["type"] == "tool_use":
+                try:  # (a call cut by max_tokens: its pieces so far — the SDKs parse them as partial JSON)
+                    blocks[open_]["input"] = json.loads(js[open_]) if js[open_] else {}
+                except ValueError:
+                    blocks[open_]["input"] = None
+            open_ = None
+        else:
+            check(False, f"msgs stream: event {t} inside the blocks")
+    check([e["type"] for e in ev[-2:]] == ["message_delta", "message_stop"] and open_ is None,
+          f"msgs stream: ends {[e['type'] for e in ev[-2:]]}, open {open_}")
+    msg.update(ev[-2]["delta"], usage=ev[-2]["usage"], content=blocks)
+    return msg, sigs, js
+
+
+def scene_msgs():
+    """/v1/messages through the HTTP front (server/messages.py; draft rounds, the resp scene's stand-in parser / chat):
+    a Messages request and the chat request it stands for make the same engine calls (a fresh engine each) and the same
+    request — text with sampling, every effort, thinking enabled + budget / disabled / between_tools / adaptive,
+    tool_choice auto / any / tool / none + disable_parallel_tool_use, stop_sequences, output_config.format, a Claude
+    Code history (system blocks with the billing header, images base64 / url, a document, thinking read back,
+    redacted_thinking dropped, tool_use, tool_result with text and an image, system messages among the messages); the
+    reply's blocks (thinking, text, tool_use with a toolu_ id), stop_reason end_turn / tool_use / max_tokens /
+    stop_sequence (its string) / model_context_window_exceeded, usage (input + cache_read = the prompt, the second turn
+    reused); the stream (event names and order, block indexes, one signature_delta, accumulated = the whole reply),
+    `event: ping` in a long wait, calls streamed live (input_json_delta joined = the input; a cut call closed,
+    max_tokens); count_tokens = the prompt's tokens; /v1/models' fields; the 400s in Anthropic's shape ("prompt is too
+    long: N tokens > M maximum", server tool types, max_tokens, file / PDF sources, mcp_servers); an engine error (503
+    overloaded_error; streamed: an error event); a client that leaves (cancelled); the Front: x-api-key and Bearer, its
+    401 / 503 in Anthropic's shape on /v1/messages (OpenAI's elsewhere)"""
+    import asyncio
+    import json
+    import re
+
+    pings = []
+
+    def sse(chunks):
+        out = []
+        for c in chunks:
+            name, data = c.split("\n")[:2]
+            e = json.loads(data[6:])
+            check(name == f"event: {e['type']}", f"event line {name!r} for {e['type']}")
+            if e["type"] == "ping":
+                pings.append(e)
+                continue
+            out.append(e)
+        return out
+
+    async def call(app, path, b, raw=None, gone=False):
+        req = _HttpReq(b, None, raw)
+        req.gone = gone
+        resp = await app.routes[path](req)
+        if hasattr(resp, "body") and not isinstance(resp.body, (dict, type(None))):
+            return resp, sse([x async for x in resp.body])
+        return resp, None
+
+    def body_of(resp):
+        return resp if isinstance(resp, dict) else resp.body
+
+    def code(resp):
+        return getattr(resp, "status_code", 200)
+
+    REQ = ("prompt", "max_tokens", "temp", "top_k", "top_p", "seed", "min_p", "pen", "salt", "ignore_eos", "thinking",
+           "budget", "force", "prefix_out", "stop_tok", "one_call", "n_prompt", "bias", "glp", "stop_ids", "min_tok")
+
+    with _app(_RespParser) as A:
+        A.normalize_tools = lambda t: t
+        A.thinking_mode = _effort
+        ch = _RespChat()
+
+        def fresh(path, b):
+            R = Run(slots=1, block=4)
+            reqs, submit = [], R.s.submit
+            R.s.submit = lambda r: (reqs.append(r), submit(r))[1]
+            app = A.build(ch, R.s, "fake/model", 8192, {"budget_low": 6}, jguide=_FakeJson(text(6, 85)))
+            resp, _ = asyncio.run(call(app, path, b))
+            R.stop()
+            check(len(reqs) == 1, f"{path}: {len(reqs)} requests submitted · {body_of(resp)!r:.200}")
+            return resp, {k: getattr(reqs[0], k, None) for k in REQ}, [x for x in R.eng.log if x[0] not in POLL]
+
+        # -- the same engine calls: a Messages request and its chat request
+        ch.reply = text(3, 61) + [THINK_END] + text(3, 62)
+        hi, HI = [{"role": "user", "content": "hi"}], [{"role": "user", "content": [{"type": "text", "text": "hi"}]}]
+        AT = [{"name": "get", "description": "d", "input_schema": {"type": "object"},
+               "cache_control": {"type": "ephemeral"}}]
+        TC = [{"type": "function", "function": {"name": "get", "description": "d", "parameters": {"type": "object"}}}]
+        png = {"type": "base64", "media_type": "image/png", "data": "QUJD"}
+        hist = {"system": [{"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1; cch=00000;"},
+                           {"type": "text", "text": "You are X.", "cache_control": {"type": "ephemeral"}},
+                           {"type": "text", "text": "Be brief."}],
+                "messages": [
+                    {"role": "user", "content": [{"type": "text", "text": "a"}, {"type": "image", "source": png},
+                                                 {"type": "image", "source": {"type": "url", "url": "https://x/y.png"}},
+                                                 {"type": "document", "source": {"type": "text", "media_type":
+                                                                                 "text/plain", "data": "doc"}}]},
+                    {"role": "system", "content": "remember"},
+                    {"role": "assistant", "content": [
+                        {"type": "thinking", "thinking": "think", "signature": ""},
+                        {"type": "redacted_thinking", "data": "QUJD"}, {"type": "text", "text": "ok"},
+                        {"type": "tool_use", "id": "toolu_1", "name": "get", "input": {}},
+                        {"type": "tool_use", "id": "toolu_2", "name": "get", "input": {"n": 1}}]},
+                    {"role": "user", "content": [
+                        {"type": "tool_result", "tool_use_id": "toolu_1", "content": "r1"},
+                        {"type": "tool_result", "tool_use_id": "toolu_2", "is_error": True, "content": [
+                            {"type": "text", "text": "r2"}, {"type": "text", "text": "r3"},
+                            {"type": "tool_reference", "tool_name": "x"},
+                            {"type": "image", "source": dict(png, data="REVG")}]},
+                        {"type": "text", "text": "go on", "cache_control": {"type": "ephemeral"}}]},
+                    {"role": "system", "content": [{"type": "text", "text": "note"}]}],
+                "tools": AT, "metadata": {"user_id": "u"}, "context_management": {"edits": []},
+                "service_tier": "auto", "thinking": {"type": "adaptive", "display": "omitted"},
+                "output_config": {"effort": "high"}}
+        hist_chat = [{"role": "system", "content": "You are X.\nBe brief."},
+                     {"role": "user", "content": [{"type": "text", "text": "a"},
+                                                  {"type": "image_url", "image_url": {"url": "data:image/png;base64,QUJD"}},
+                                                  {"type": "image_url", "image_url": {"url": "https://x/y.png"}},
+                                                  {"type": "text", "text": "doc"},
+                                                  {"type": "text", "text": "<system>remember</system>"}]},
+                     {"role": "assistant", "content": "ok", "reasoning_content": "think", "tool_calls": [
+                         {"id": "toolu_1", "type": "function", "function": {"name": "get", "arguments": "{}"}},
+                         {"id": "toolu_2", "type": "function", "function": {"name": "get", "arguments": '{"n": 1}'}}]},
+                     {"role": "tool", "tool_call_id": "toolu_1", "content": "r1"},
+                     {"role": "tool", "tool_call_id": "toolu_2", "content": "r2\nr3"},
+                     {"role": "user", "content": [{"type": "image_url", "image_url":
+                                                   {"url": "data:image/png;base64,REVG"}}]},
+                     {"role": "user", "content": [{"type": "text", "text": "go on"},
+                                                  {"type": "text", "text": "<system>note</system>"}]}]
+
+        def M(**kw):
+            return dict({"model": "claude-x", "messages": HI, "max_tokens": 10, "seed": 1}, **kw)
+
+        def C(**kw):
+            return dict({"messages": hi, "max_tokens": 10, "seed": 1}, **kw)
+        pairs = [("text, sampling", M(temperature=0.7, top_p=0.9, top_k=5, stop_sequences=["zz", "yy"]),
+                  C(temperature=0.7, top_p=0.9, top_k=5, stop=["zz", "yy"]))]
+        pairs += [(f"effort {e}", M(output_config={"effort": e}), C(reasoning_effort=e))
+                  for e in ("low", "medium", "high", "xhigh", "max")]
+        pairs += [("effort unset", M(), C()),
+                  ("thinking enabled + budget", M(thinking={"type": "enabled", "budget_tokens": 5}),
+                   C(thinking_token_budget=5)),
+                  ("thinking enabled, effort low", M(thinking={"type": "enabled", "budget_tokens": 2048},
+                                                     output_config={"effort": "low"}),
+                   C(thinking_token_budget=2048, reasoning_effort="low")),
+                  ("thinking disabled", M(thinking={"type": "disabled"}, output_config={"effort": "max"}),
+                   C(reasoning_effort="none")),
+                  ("thinking between_tools", M(thinking={"type": "between_tools"}), C(reasoning_effort="none")),
+                  ("thinking adaptive", M(thinking={"type": "adaptive"}), C()),
+                  ("tool_choice auto + disable_parallel", M(tools=AT, tool_choice={
+                      "type": "auto", "disable_parallel_tool_use": True}),
+                   C(tools=TC, tool_choice="auto", parallel_tool_calls=False)),
+                  ("tool_choice any, thinking off", M(tools=AT, tool_choice={"type": "any"},
+                                                      thinking={"type": "disabled"}),
+                   C(tools=TC, tool_choice="required", reasoning_effort="none")),
+                  ("tool_choice tool", M(tools=AT, tool_choice={"type": "tool", "name": "get"}),
+                   C(tools=TC, tool_choice={"type": "function", "function": {"name": "get"}})),
+                  ("tool_choice none", M(tools=AT, tool_choice={"type": "none"}), C(tools=TC, tool_choice="none")),
+                  ("output_config.format", M(thinking={"type": "disabled"}, output_config={
+                      "format": {"type": "json_schema", "schema": {"type": "object"}}}),
+                   C(reasoning_effort="none", response_format={"type": "json_schema", "json_schema": {
+                       "name": "output", "schema": {"type": "object"}}})),
+                  ("chat extras", M(min_p=0.1, repetition_penalty=1.1, chat_template_kwargs={"x": 1}),
+                   C(min_p=0.1, repetition_penalty=1.1, chat_template_kwargs={"x": 1})),
+                  ("Claude Code history", M(**hist), C(messages=hist_chat, tools=TC, reasoning_effort="high"))]
+        for name, mb, cb in pairs:
+            r1, q1, log1 = fresh("/v1/messages", mb)
+            r2, q2, log2 = fresh("/v1/chat/completions", cb)
+            check(isinstance(r1, dict) and isinstance(r2, dict), f"{name}: {body_of(r1)!r:.200} / {body_of(r2)!r:.200}")
+            check(q1 == q2, f"{name}: the requests differ: " + ", ".join(f"{k} {q1[k]!r:.60} / {q2[k]!r:.60}"
+                                                                         for k in REQ if q1[k] != q2[k]))
+            k = diff(log1, log2)
+            check(log1 == log2 and len(log1) > 3, f"{name}: the engine calls differ at {k}: {log1[k:k + 1]!r:.160} / "
+                                                  f"{log2[k:k + 1]!r:.160}")
+            u, v = r1["usage"], r2["usage"]
+            check(u["input_tokens"] + u["cache_read_input_tokens"] == v["prompt_tokens"] and
+                  u["output_tokens"] == v["completion_tokens"], f"{name}: usage {u} / {v}")
+        js = ch.seen[-2][0]  # (the history as the template got it: the chat request's, above)
+        check(js == json.loads(json.dumps(hist_chat, sort_keys=True)), f"history: {js}")
+
+        # -- one engine: blocks, stop reasons, usage, the stream, count_tokens, models
+        R = Run(slots=2, block=4)
+        reqs, submit = [], R.s.submit
+        R.s.submit = lambda r: (reqs.append(r), submit(r))[1]
+        app = A.build(ch, R.s, "fake/model", 8192, {}, default_max=4096)
+
+        def go(b, path="/v1/messages", **kw):
+            return asyncio.run(call(app, path, b, **kw))
+        think, ans = text(3, 71), text(2, 72)
+        ch.reply = think + [THINK_END] + ans + [TOOL_TOK]
+        mb = {"model": "claude-x", "system": "sys", "messages": [{"role": "user", "content": "q"}], "tools": AT,
+              "temperature": 0, "max_tokens": 40, "thinking": {"type": "enabled", "budget_tokens": 1024}}
+        a, _ = go(mb)
+        check(isinstance(a, dict) and a["type"] == "message" and a["role"] == "assistant" and a["id"].startswith("msg_")
+              and a["model"] == "fake/model", f"a reply: {body_of(a)!r:.300}")
+        bl = a["content"]
+        check([x["type"] for x in bl] == ["thinking", "text", "tool_use"], f"blocks {[x['type'] for x in bl]}")
+        check(bl[0] == {"type": "thinking", "thinking": "".join(f"{t} " for t in think), "signature": ""} and
+              bl[1] == {"type": "text", "text": "".join(f"{t} " for t in ans)} and bl[2]["name"] == "get" and
+              bl[2]["input"] == {"n": 0} and bl[2]["id"] == "toolu_0" and a["stop_reason"] == "tool_use" and
+              a["stop_sequence"] is None, f"blocks {bl} · {a['stop_reason']}")
+        u = a["usage"]
+        check(u["output_tokens"] == len(ch.reply) + 1 and u["output_tokens_details"]["thinking_tokens"] > 0 and
+              u["cache_creation_input_tokens"] == 0 and u["input_tokens"] + u["cache_read_input_tokens"] ==
+              reqs[-1].n_prompt, f"usage {u} (prompt {reqs[-1].n_prompt})")
+        _, ev = go(dict(mb, stream=True))
+        want = ["message_start", "content_block_start"] + ["content_block_delta"] * (len(think) + 1) + [
+            "content_block_stop", "content_block_start"] + ["content_block_delta"] * len(ans) + [
+            "content_block_stop", "content_block_start", "content_block_delta", "content_block_stop", "message_delta",
+            "message_stop"]
+        check([e["type"] for e in ev] == want, f"the stream's events: {[e['type'] for e in ev]}")
+        sm, sigs, _ = _acc(ev)
+        su = sm.pop("usage")
+        check(sigs == 1 and {k: v for k, v in sm.items() if k != "id"} == {k: v for k, v in a.items()
+                                                                          if k not in ("id", "usage")} and
+              su["cache_read_input_tokens"] > 0 and
+              su["input_tokens"] + su["cache_read_input_tokens"] == reqs[-1].n_prompt and
+              ev[0]["message"]["usage"]["cache_read_input_tokens"] == su["cache_read_input_tokens"],
+              f"the stream's message = the reply's, its prompt reused ({su}; {sigs} signature_delta)")
+        # stop reasons: end_turn; max_tokens; stop_sequence (its string, the text before it)
+        ch.reply = ans + text(3, 73)
+        x, _ = go(dict(mb, tools=None, thinking={"type": "disabled"}))
+        check(x["stop_reason"] == "end_turn" and x["stop_sequence"] is None and [b["type"] for b in x["content"]] ==
+              ["text"], f"end_turn: {x['stop_reason']} {x['content']}")
+        x, _ = go(dict(mb, tools=None, thinking={"type": "disabled"}, max_tokens=2))
+        check(x["stop_reason"] == "max_tokens" and x["usage"]["output_tokens"] == 2, f"max_tokens: {x['stop_reason']}")
+        s = f"{ch.reply[2]} "
+        for st in (False, True):
+            x, ev = go(dict(mb, tools=None, thinking={"type": "disabled"}, stop_sequences=["nope", s], stream=st))
+            if st:
+                x = _acc(ev)[0]
+            check(x["stop_reason"] == "stop_sequence" and x["stop_sequence"] == s and x["content"][0]["text"] ==
+                  "".join(f"{t} " for t in ch.reply[:2]), f"stop_sequence (stream {st}): {x['stop_reason']} "
+                                                            f"{x['stop_sequence']!r} {x['content']}")
+        # count_tokens = the prompt's tokens of the same request; /v1/models
+        x, _ = go(dict(mb, thinking={"type": "disabled"}))
+        n = reqs[-1].n_prompt
+        y, _ = go({k: v for k, v in mb.items() if k not in ("max_tokens", "temperature")} | {
+            "thinking": {"type": "disabled"}}, "/v1/messages/count_tokens")
+        check(y == {"input_tokens": n}, f"count_tokens {y} (prompt {n})")
+        m = asyncio.run(app.routes["/v1/models"]())
+        d = m["data"][0]
+        check(m["has_more"] is False and m["first_id"] == m["last_id"] == "fake/model" and d["type"] == "model" and
+              d["id"] == d["display_name"] == "fake/model" and d["max_input_tokens"] == 8192 and d["max_tokens"] == 4096
+              and d["created_at"].endswith("Z") and d["object"] == "model" and d["max_model_len"] == 8192,
+              f"models: {m}")
+        # a long wait (the prompt's read): `event: ping`, the events as without them
+        ch.reply, R.eng.delay, A.PING_S = text(3, 79), 0.15, 0.05
+        pings.clear()
+        _, ev = go(dict(mb, tools=None, stream=True, max_tokens=8))
+        R.eng.delay, A.PING_S = 0.0, 25.0
+        check(pings and all(p == {"type": "ping"} for p in pings) and ev[-1]["type"] == "message_stop" and
+              _acc(ev)[0]["stop_reason"] == "end_turn", f"pings: {len(pings)} · {ev[-1]['type']}")
+        # refused, in Anthropic's shape
+        for name, b, text_ in (
+                ("max_tokens missing", {"messages": hi}, "max_tokens: Field required"),
+                ("max_tokens 0", {"messages": hi, "max_tokens": 0}, "max_tokens"),
+                ("server tool", dict(mb, tools=[{"type": "web_search_20250305", "name": "web_search"}] + AT),
+                 "'fake/model' does not support tool types: web_search_20250305"),
+                ("Anthropic-defined tool", dict(mb, tools=[{"type": "bash_20250124", "name": "bash"}]),
+                 "does not support tool types: bash_20250124"),
+                ("file source", dict(mb, messages=[{"role": "user", "content": [
+                    {"type": "image", "source": {"type": "file", "file_id": "f"}}]}]), "file sources"),
+                ("PDF", dict(mb, messages=[{"role": "user", "content": [
+                    {"type": "document", "source": {"type": "base64", "media_type": "application/pdf",
+                                                    "data": "x"}}]}]), "PDF"),
+                ("mcp_servers", dict(mb, mcp_servers=[{"type": "url", "url": "u"}]), "mcp_servers"),
+                ("thinking type", dict(mb, thinking={"type": "sometimes"}), "thinking.type"),
+                ("effort", dict(mb, output_config={"effort": "bogus"}), "reasoning effort"),
+                ("a role", dict(mb, messages=[{"role": "tool", "content": "x"}]), "role"),
+                ("past the context", dict(mb, max_tokens=9000), "max_model_len")):
+            x, _ = go(b)
+            e = body_of(x)
+            check(code(x) == 400 and e.get("type") == "error" and e["error"]["type"] == "invalid_request_error" and
+                  text_ in e["error"]["message"], f"refused {name}: {code(x)} {e!r:.200}")
+        x, _ = go(None, raw=b"{not json")
+        check(code(x) == 400 and x.body["error"]["type"] == "invalid_request_error", f"bad JSON: {code(x)}")
+        small = A.build(ch, R.s, "fake/model", 40, {})
+        x, _ = asyncio.run(call(small, "/v1/messages", dict(mb, max_tokens=4)))
+        check(code(x) == 400 and re.fullmatch(r"prompt is too long: \d+ tokens > 40 maximum",
+                                              x.body["error"]["message"] or ""), f"too long: {body_of(x)}")
+        x, _ = asyncio.run(call(small, "/v1/messages/count_tokens", {"messages": hi}))
+        check(isinstance(x, dict) and x["input_tokens"] > 40, f"count_tokens past the context: {body_of(x)}")
+        # the context's end before max_tokens: model_context_window_exceeded
+        ch.reply = text(30, 74)
+        edge = A.build(ch, R.s, "fake/model", 100, {})
+        x, _ = asyncio.run(call(edge, "/v1/messages", dict(mb, tools=None, thinking={"type": "disabled"},
+                                                         max_tokens=100)))
+        check(isinstance(x, dict) and x["stop_reason"] == "model_context_window_exceeded" and
+              x["usage"]["input_tokens"] + x["usage"]["cache_read_input_tokens"] + x["usage"]["output_tokens"] == 100,
+              f"context's end: {body_of(x)!r:.200}")
+        # an engine error: 503 overloaded_error (Retry-After); streamed: an error event
+        sub = R.s.submit
+
+        def refuse(r):
+            r.error, r.retry_after = "memory below the floor", 3
+            r.push([], "error")
+        R.s.submit = refuse
+        x, _ = go(dict(mb, max_tokens=4))
+        check(code(x) == 503 and x.headers.get("Retry-After") == "3" and x.body["error"]["type"] == "overloaded_error",
+              f"engine error: {code(x)} {body_of(x)}")
+        _, ev = go(dict(mb, max_tokens=4, stream=True))
+        check([e["type"] for e in ev] == ["error"] and ev[0]["error"]["type"] == "overloaded_error",
+              f"engine error streamed: {ev}")
+        R.s.submit = sub
+        # a client that leaves: the request is cancelled
+        ch.reply = text(200, 75)
+        R.eng.delay = 0.05
+
+        async def leave():
+            resp = await app.routes["/v1/messages"](_HttpReq(dict(mb, tools=None, max_tokens=200, stream=True,
+                                                                  thinking={"type": "disabled"})))
+            seen = []
+            async for c in resp.body:
+                seen.append(c)
+                if "text_delta" in c:
+                    break
+            await resp.body.aclose()
+            return seen
+        seen = asyncio.run(leave())
+        r = reqs[-1]
+        t0 = time.time()
+        while r.state != "done" and time.time() - t0 < 5:
+            time.sleep(0.02)
+        check(r.cancelled and r.state == "done" and r.n_out < 200 and not any("message_stop" in c for c in seen),
+              f"a stream left: cancelled {r.cancelled} · {r.state} · {r.n_out} tokens")
+        R.eng.delay = 0.0
+        R.stop()
+
+        # -- the Front: x-api-key and Bearer; its 401 / 503 in Anthropic's shape on /v1/messages
+        async def front(f, path, hdr):
+            sent = []
+
+            async def receive():
+                return {"type": "http.request", "body": b"", "more_body": False}
+
+            async def send(m):
+                sent.append(m)
+            await f({"type": "http", "path": path, "headers": hdr}, receive, send)
+            st = next((m["status"] for m in sent if m["type"] == "http.response.start"), None)
+            bd = next((json.loads(m["body"]) for m in sent if m["type"] == "http.response.body"), None)
+            return st, bd
+
+        async def inner(scope, receive, send):
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await send({"type": "http.response.body", "body": b"{}"})
+        f = A.Front("k1, k2")
+        f.app, f.state = inner, "ready"
+        for name, path, hdr, want in (("x-api-key", "/v1/messages", [(b"x-api-key", b"k2")], 200),
+                                      ("Bearer", "/v1/messages", [(b"authorization", b"Bearer k1")], 200),
+                                      ("x-api-key elsewhere", "/v1/chat/completions", [(b"x-api-key", b"k1")], 200),
+                                      ("wrong x-api-key", "/v1/messages", [(b"x-api-key", b"k3")], 401),
+                                      ("none", "/v1/messages/count_tokens", [], 401),
+                                      ("none, chat", "/v1/chat/completions", [], 401)):
+            st, bd = asyncio.run(front(f, path, hdr))
+            shape = (bd.get("type") == "error" and bd["error"]["type"] == "authentication_error" if "messages" in path
+                     else bd.get("error", {}).get("code") == 401) if want == 401 else True
+            check(st == want and shape, f"front {name}: {st} {bd}")
+        f.state = "loading"
+        st, bd = asyncio.run(front(f, "/v1/messages", [(b"x-api-key", b"k1")]))
+        st2, bd2 = asyncio.run(front(f, "/v1/chat/completions", [(b"x-api-key", b"k1")]))
+        check(st == st2 == 503 and bd["error"]["type"] == "overloaded_error" and "loading" in bd["error"]["message"]
+              and bd2["error"]["code"] == 503, f"front loading: {bd} / {bd2}")
+
+    # -- calls streamed live (proto/stream.LiveCalls): a tool_use block at its header, input_json_delta pieces
+    with _app(_LiveParser) as A:
+        A.normalize_tools = lambda t: t
+        A.thinking_mode = _effort
+        ch = _RespChat()
+
+        def run(b, reply):
+            ch.reply, ch.call = reply, ("write", "content")
+            R = Run(slots=1, block=4)
+            app = A.build(ch, R.s, "fake/model", 16384, {})
+            resp, ev = asyncio.run(call(app, "/v1/messages", b))
+            R.stop()
+            return ev if ev is not None else body_of(resp)
+
+        WT = [{"name": "write", "input_schema": {"type": "object"}}]
+        base = {"messages": hi, "tools": WT, "thinking": {"type": "disabled"}, "max_tokens": 4000}
+        reply = text(3, 70) + [TOOL_TOK] + text(300, 71) + [CALL_END] + [TOOL_TOK] + text(5, 73) + [CALL_END]
+        whole = run(base, reply)
+        ev = run(dict(base, stream=True), reply)
+        sm, _, js = _acc(ev)
+        tu = [i for i, b in enumerate(sm["content"]) if b["type"] == "tool_use"]
+        nd = sum(e["type"] == "content_block_delta" and e["delta"]["type"] == "input_json_delta" and e["index"] == tu[0]
+                 for e in ev)
+        check(whole["stop_reason"] == sm["stop_reason"] == "tool_use" and len(tu) == 2 and nd > 100 and
+              [b.get("input") for b in sm["content"]] == [b.get("input") for b in whole["content"]] and
+              all(b["id"].startswith("toolu_") for b in (sm["content"][i] for i in tu)),
+              f"live calls: {nd} input_json_delta, the inputs = the whole reply's ({sm['stop_reason']})")
+        cut = [TOOL_TOK] + text(40, 76) + [CALL_END]
+        ev = run(dict(base, stream=True, max_tokens=10), cut)
+        sm, _, js = _acc(ev)
+        check(sm["stop_reason"] == "max_tokens" and sm["content"] and sm["content"][-1]["type"] == "tool_use" and
+              js[len(sm["content"]) - 1] and not js[len(sm["content"]) - 1].endswith("}"),
+              f"a cut call: closed with what went out, max_tokens ({sm['stop_reason']})")
+
+
 SCENES = {"align": scene_align, "big": scene_big, "same": scene_same, "pack": scene_pack, "packrows": scene_packrows, "gather": scene_gather, "inside": scene_inside, "last": scene_last, "b1": scene_b1, "b2": scene_b2, "e2": scene_e2, "place": scene_place,
           "forced": scene_forced, "forcedopen": scene_forcedopen, "header": scene_header, "grammar": scene_grammar, "drain": scene_drain, "world1": lambda: scene_world(1), "world3": lambda: scene_world(3),
           "world4": lambda: scene_world(4), "ckdraft": scene_ckdraft, "media": scene_media, "mfree": scene_mfree,
           "pred": scene_pred, "sse": scene_sse, "lp": scene_lp, "api": scene_api, "reclaim": scene_reclaim, "idlerecl": scene_idlerecl, "hard": scene_hard, "mem503": scene_mem503, "norecl": scene_noreclaim, "ckroom": scene_ckroom,
           "stagger4": scene_stagger4, "sharedprefix": scene_sharedprefix, "pool8": scene_pool8,
           "drounds": scene_drounds, "idlefloor": scene_idlefloor, "engines": scene_engines, "more": scene_more,
-          "dsv": scene_dsv, "resp": scene_resp, "toolstream": scene_toolstream, "rfbg": scene_rfbg, "disk": scene_disk}
+          "dsv": scene_dsv, "resp": scene_resp, "msgs": scene_msgs, "toolstream": scene_toolstream, "rfbg": scene_rfbg, "disk": scene_disk, "front": scene_front}
 XFAIL = {}  # scene → the known bug it shows (one line)
 
 

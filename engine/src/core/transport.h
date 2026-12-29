@@ -19,6 +19,7 @@
 #include <cuda_runtime.h>
 
 #include <cstddef>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -47,6 +48,9 @@ struct A2aPiece {
   int width;
 };
 constexpr int kA2aMaxPieces = 4;
+
+// rows_call's descriptor (kernels/comm/rdma_ar_dev.cuh: complete in device code only)
+struct ArRowsDesc;
 
 // all_reduce_add_norm (an all-reduce fused with the residual add and the next RMSNorm) — one descriptor for the fused
 // call and for the plain add + norm (add_rmsnorm, kernels/comm/ring.h), so both give the same bits. Rows m < M of H
@@ -193,6 +197,16 @@ class Transport {
     qlog::fail("comm", "%s transport: no all_reduce_add_norm", name());
   }
   virtual bool post_dst(PostDst* d) const { (void)d; return false; }  // posted partials (ArNorm.part null) possible
+  // (optional; the pair, RdmaAR) one call of the transport's fused path over buf's M rows of ld bf16 elements whose
+  // kernel the caller launches: launch(desc, s) — one CTA a row with kernels/comm/rdma_ar_dev.cuh's steps, wl elements
+  // a row on the link (wl = ld: the all-reduce of the rows, its sums all_reduce_bf16's bf16(float(a) + float(b)); wl <
+  // ld: the caller's kernel picks what it sends and how it places the peer's), e.g. a boundary's work fused behind the
+  // sum (kernels/wres wres_ar_step). false: nothing issued (the call would not take that path)
+  virtual bool rows_call(bf16* buf, int M, int ld, int wl, cudaStream_t s,
+                         const std::function<void(const ArRowsDesc&, cudaStream_t)>& launch) {
+    (void)buf, (void)M, (void)ld, (void)wl, (void)s, (void)launch;
+    return false;
+  }
 
   // P707 zero-copy puts (optional: a transport without them returns nullptr / false, and the engine keeps gathers).
   // zc_alloc: every rank, the same sizes in the same order (nullptr on all if any fails); freed by the destructor.

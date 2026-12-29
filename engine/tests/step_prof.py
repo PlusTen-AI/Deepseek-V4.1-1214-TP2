@@ -98,7 +98,8 @@ ap.add_argument("--variants", default="base=", help="--seqs: 'name[@B,…,conten
                 "top of the defaults; conc_prof.py)")
 ap.add_argument("--staged-variant", default="", help="--seqs: also the staged parts under this variant at the largest B")
 ap.add_argument("--content", default="", help="--seqs: the contents in turn, 'code' or name=FILE.json (request, filler), "
-                "e.g. prose=engine/tests/prose_prompt.json,code (default: the code request on doc_long; conc_prof.py)")
+                "e.g. prose=engine/tests/prose_prompt.json,code (default: the code request on doc_long; conc_prof.py) — "
+                "the rounds read each reply's answer, after its thinking block (conc_prof.py's after think)")
 ap.add_argument("--distinct", action="store_true", help="--seqs: each slot a request of its own of the content's kind "
                 "(the 4 code requests; a content FILE's \"distinct\" list) — default off: one request, rotated fillers "
                 "(conc_prof.py)")

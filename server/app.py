@@ -51,7 +51,10 @@ it. Another shape, empty text or more than PRED_BYTES is no prediction (never an
 is ignored as before. A request with images / video takes it too (the reply's tokens are drawn the same way).
 /v1/responses and GET /v1/responses/{id}: OpenAI's Responses API on the chat endpoint's own path (chat_begin, chat_run;
 server/responses.py: the input → a chat body, the reply's events → output items and stream events, the stored
-responses apart by API key — Front puts the caller in the scope)."""
+responses apart by API key — Front puts the caller in the scope).
+/v1/messages and /v1/messages/count_tokens: Anthropic's Messages API on the same path (server/messages.py: the request
+→ a chat body, the reply's events → content blocks and named stream events; its errors in that API's shape, Front's
+401 / 503 too; the API key also as x-api-key). /v1/models carries that API's model fields beside OpenAI's."""
 import asyncio
 import functools
 import hashlib
@@ -66,6 +69,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 
 import copy_draft
+import messages
 import model  # MODEL: the model's hooks (server/model.py; stdlib, no side effects)
 import names
 import responses
@@ -95,24 +99,29 @@ class Front:
     def __init__(self, api_key=""):
         self.app, self.state = None, "loading"
         keys = [k.strip() for k in api_key.split(",") if k.strip()]
-        self.keys = [(("Bearer " + k).encode(), hashlib.sha256(k.encode()).hexdigest()[:24]) for k in keys]
+        self.keys = [(("Bearer " + k).encode(), k.encode(), hashlib.sha256(k.encode()).hexdigest()[:24]) for k in keys]
         self.key = bool(self.keys)
 
     async def __call__(self, scope, receive, send):
+        # /v1/messages (Anthropic's API): its errors in that API's shape; the key also as x-api-key (Anthropic's header)
+        anth = scope["type"] == "http" and scope["path"].startswith("/v1/messages")
         if scope["type"] == "http" and self.key and scope["path"].startswith("/v1"):
-            auth = dict(scope.get("headers") or []).get(b"authorization", b"")
+            hd = dict(scope.get("headers") or [])
+            auth, xk = hd.get(b"authorization", b""), hd.get(b"x-api-key", b"")
             who = None
-            for k, digest in self.keys:  # (every key compared: the time does not tell which one matched)
-                if hmac.compare_digest(auth, k):
+            for k, raw, digest in self.keys:  # (every key compared: the time does not tell which one matched)
+                if hmac.compare_digest(auth, k) | hmac.compare_digest(xk, raw):
                     who = digest
             if who is None:
-                await self._answer(receive, send, 401, {"error": {"message": "invalid or missing API key", "type":
-                                                                  "authentication_error", "code": 401}})
+                await self._answer(receive, send, 401, messages.error(401, "invalid x-api-key") if anth else
+                                   {"error": {"message": "invalid or missing API key", "type": "authentication_error",
+                                              "code": 401}})
                 return
             scope[CALLER] = who
         if scope["type"] == "http" and (self.state != "ready" or self.app is None):
             st = self.state
             await self._answer(receive, send, 503, {"status": st} if scope["path"] == "/health" else
+                               messages.error(503, f"server is {st}") if anth else
                                {"error": {"message": f"server is {st}", "type": "ServiceUnavailableError", "param": None,
                                           "code": 503}})
             return
@@ -135,7 +144,7 @@ class BadRequest(ValueError):
 
     def __init__(self, msg, param=None, value=None):
         super().__init__(msg + (f" (parameter={param}, value={value})" if param is not None else ""))
-        self.param = param
+        self.param, self.value = param, value
 
 
 # accepted only at their neutral value: (neutral, message) — vLLM 0.32's text where it has one
@@ -738,12 +747,17 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0, guide=None, v
         return PlainTextResponse(txt)
 
     def card():
-        return {"id": served, "object": "model", "created": int(time.time()), "owned_by": f"{names.STEM}-engine",
-                "root": served, "parent": None, "max_model_len": ctx}
+        """OpenAI's model object (vLLM's fields) and Anthropic's (type, display_name, created_at, max_input_tokens,
+        max_tokens) in one"""
+        now = int(time.time())
+        return {"id": served, "object": "model", "created": now, "owned_by": f"{names.STEM}-engine",
+                "root": served, "parent": None, "max_model_len": ctx, "type": "model", "display_name": served,
+                "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)), "max_input_tokens": ctx,
+                "max_tokens": min(default_max, ctx) if default_max > 0 else ctx}
 
     @app.get("/v1/models")
     async def models():
-        return {"object": "list", "data": [card()]}
+        return {"object": "list", "data": [card()], "first_id": served, "last_id": served, "has_more": False}
 
     @app.get("/v1/models/{name:path}")
     async def model(name: str):
@@ -891,7 +905,9 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0, guide=None, v
         if glp is not None:
             extra["glp"] = glp
         r, q = submit(prompt, b, label, thinking, budget, api_fields=tuple(api), **extra)
-        return SimpleNamespace(b=b, r=r, q=q, thinking=thinking, tl=tl, tc=tc, one_call=one_call, glp=glp)
+        # (stopped: the stop string that ended the reply, chat_run's — /v1/messages' stop_sequence)
+        return SimpleNamespace(b=b, r=r, q=q, thinking=thinking, tl=tl, tc=tc, one_call=one_call, glp=glp,
+                               stopped=None)
 
     def stop_strs(b):
         return [b["stop"]] if isinstance(b.get("stop"), str) else list(b.get("stop") or [])
@@ -922,9 +938,10 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0, guide=None, v
                         out.append((kind, v))
                         continue
                     held[kind] += v
-                    hits = [held[kind].find(s) for s in stops if s and s in held[kind]]
-                    if hits:
-                        out.append((kind, held[kind][:min(hits)]))
+                    hits = [(held[kind].find(s), s) for s in stops if s and s in held[kind]]
+                    if hits:  # (the first in the text; c.stopped: which string — the first listed at a tie)
+                        at, c.stopped = min(hits, key=lambda h: h[0])
+                        out.append((kind, held[kind][:at]))
                         held[kind], f = "", "stop"
                         r.cancelled = True
                         break
@@ -1257,6 +1274,127 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0, guide=None, v
             return kept_
         return err(400, f"the response has already ended (status {kept_.get('status')}); only a queued or in-progress "
                         "one can be cancelled", "response_id")
+
+    def aerr(code, msg, retry=None):
+        """Anthropic's error body (messages.error); retry: a Retry-After header (seconds)"""
+        return JSONResponse(messages.error(code, msg), status_code=code,
+                            **({"headers": {"Retry-After": str(int(retry))}} if retry else {}))
+
+    def a400(e):
+        """a 400's exception → Anthropic's error; a prompt past the context in the API's words (Claude Code compacts
+        the conversation on them)"""
+        if isinstance(e, BadRequest) and e.param == "input_tokens":
+            return aerr(400, f"prompt is too long: {e.value} tokens > {ctx} maximum")
+        return aerr(400, str(e))
+
+    @app.post("/v1/messages")
+    async def messages_create(req: Request):
+        """Anthropic's Messages API on the chat path (server/messages.py): the request → the chat body → chat_begin,
+        the reply's events → content blocks / stream events"""
+        th = [time.time()]
+        arr = sched.arrive()
+        raw = await req.body()
+        th.append(time.time())
+        try:
+            mb = await parse(raw)
+        except ValueError as e:
+            return aerr(400, f"invalid JSON body: {e}")
+        th.append(time.time())
+        try:
+            cb = messages.to_chat(mb, served)
+            c = await chat_begin(cb, th, arr, "messages")
+        except (TemplateError, ValueError, KeyError, TypeError) as e:
+            return a400(e)
+        r, stops = c.r, stop_strs(cb)
+        out = messages.Out(f"msg_{uuid.uuid4().hex}", served)
+
+        def done(fin):
+            """the reply's end → Out.end's events (the stop string, whether the context's end cut it)"""
+            return out.end(fin[0], messages.usage_of(usage(r, fin[1])), c.stopped,
+                           fin[0] == "length" and r.max_tokens < cb["max_tokens"])
+
+        if cb.get("stream"):
+            async def sse():
+                run, nxt, started = chat_run(c, req, stops), None, False
+                try:
+                    fin, last = None, time.time()
+                    while True:
+                        # `event: ping` after PING_S without an event (a long prompt's read: before message_start
+                        # too), the reply's events as they come
+                        nxt = nxt or asyncio.ensure_future(run.__anext__())
+                        done_, _ = await asyncio.wait({nxt}, timeout=max(0.0, last + PING_S - time.time()))
+                        if not done_:
+                            last = time.time()
+                            yield messages.PING
+                            continue
+                        try:
+                            kind, v = nxt.result()
+                        except StopAsyncIteration:
+                            break
+                        finally:
+                            nxt = None if done_ else nxt
+                        if kind == "finish":
+                            fin = v
+                            continue
+                        if kind == "start":  # (the engine's first output: the prompt's reuse is known)
+                            started, last = True, time.time()
+                            yield messages.sse(out.start(messages.usage_of(usage(r, 0)))[0])
+                            continue
+                        if r.t_sse is None and kind in ("reasoning", "content"):
+                            r.t_sse = time.time()
+                            timing(r)
+                        for e in out.feed(kind, v):
+                            last = time.time()
+                            yield messages.sse(e)
+                    if fin is None:  # (the client went away: the request is cancelled)
+                        return
+                    if not started:
+                        yield messages.sse(out.start(messages.usage_of(usage(r, 0)))[0])
+                    for e in done(fin):
+                        yield messages.sse(e)
+                except Exception as e:  # noqa: BLE001 — the stream ends with an error event, whatever broke
+                    r.cancelled = True
+                    for x in out.fail(503 if isinstance(e, EngineGone) else 500, str(e) or type(e).__name__):
+                        yield messages.sse(x)
+                finally:  # (the client went away: the reply's loop closed — its tokens' loop cancels the request)
+                    if nxt is not None:
+                        nxt.cancel()
+                    else:
+                        await run.aclose()
+            return StreamingResponse(sse(), media_type="text/event-stream",
+                                     headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+        fin = None
+        try:
+            async for kind, v in chat_run(c, req, stops):
+                if kind == "finish":
+                    fin = v
+                else:
+                    out.feed(kind, v)
+        except EngineGone as e:
+            return aerr(503, str(e), retry=e.retry)
+        if fin is None:
+            return aerr(499, "client closed request")
+        done(fin)
+        return out.msg
+
+    @app.post("/v1/messages/count_tokens")
+    async def messages_count(req: Request):
+        """the request's prompt tokens as /v1/messages renders and encodes them (template, tools, thinking mode,
+        images) → {"input_tokens": n}"""
+        try:
+            cb = messages.to_chat(await parse(await req.body()), served, count=True)
+            thinking, level = thinking_mode(cb)
+            tl = normalize_tools(cb.get("tools"))
+            tc, _ = tool_choice(cb, tl)
+            if none_drops and tc == "none":
+                tl = None
+            rd = await off(chat.render, normalize_messages(cb["messages"]), tl, thinking, level,
+                           chat.template_kwargs(cb))
+            ids = await encode(rd)
+        except (TemplateError, ValueError, KeyError, TypeError) as e:
+            return a400(e)
+        return {"input_tokens": len(ids)}
 
     @app.post("/v1/completions")
     async def completions(req: Request):

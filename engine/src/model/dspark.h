@@ -61,6 +61,7 @@ class DsvDraft {
     int ctx_rows = 512;     // context rows a ctx call piece (larger calls run in pieces)
     int moe_split = kMoeEP; // the tensor table's rule for mtp.*.ffn.experts (EP or TP)
     const bf16* embed = nullptr;  // the target's embedding table on the device (bf16 [kVocab][5120], whole)
+    const Exl3Lin* head_w = nullptr;  // the target head's slice (P3350's copy is built from it; null: no P3350)
   };
   struct Hooks {
     // out [M][kVocabR] fp32 = this rank's vocabulary half of the target head's logits of x [M][5120] bf16 (dec kind)
@@ -147,6 +148,16 @@ class DsvDraft {
   float* mrs_ = nullptr;  // their 2^k [K]
   StepInputs cin_;
   int *cpos_ = nullptr, *cslot_ = nullptr;
+  // P3350 dsp_head2 / P3351 dsp_mk8 (built at load when the patch is on then)
+  DspHead2 h2_;
+  bool h2_ok_ = false;
+  half* xh_ = nullptr;      // the head rows' operand [maxM][5120] (exl3_rotate)
+  uint32_t* xq_ = nullptr;  // its int8 image (dsp_h2_quant)
+  float2* xs_ = nullptr;
+  float* h2p_ = nullptr;    // the scan's k parts [KS][maxM][kVocabR] when KS > 1 (else the scan writes base_)
+  void* h2ws_ = nullptr;    // the chain step's candidates
+  int8_t* mk8_ = nullptr;   // P3351: the Markov rows int8 [kVocabR][256] and their scales
+  float* mk8s_ = nullptr;
   // P805
   float gate_ = 0.f;
   std::vector<float> rcost_;

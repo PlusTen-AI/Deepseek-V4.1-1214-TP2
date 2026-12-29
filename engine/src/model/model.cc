@@ -322,6 +322,7 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
     di.head = [this](const bf16* x, int M, float* out, cudaStream_t s) {
       exl3_linear(head_, kExl3Dec, x, M, kHidden, out, s, ews(0));
     };
+    di.head_w = &head_;
     dr_ = make_dspark(di);
   }
   mark("drafter");
@@ -546,6 +547,10 @@ void Engine::build_program() {
   auto w_exl3 = [](const Exl3Lin& x, std::vector<L2Range>& w) {
     w.push_back({x.trellis, size_t(x.in) * x.out * x.bits / 8});
   };
+  // P4910 hc_l2pf: a boundary's mixer fn (fp32 [5120][24][4]) for the decode plans' prefetch before the collective ahead
+  auto w_hc = [](const MhcW& m, std::vector<L2Range>& w) {
+    if (patch::on(patch::hc_l2pf) && m.fnq) w.push_back({m.fnq, size_t(kHidden) * 24 * 4 * 4});
+  };
   // the fp32 all-reduce of a layer's ar_ rows: kAllReduce below layer 20; above, a custom call over the clipped rows
   auto ar = [this, bAR](POp& o, bool clip) {
     o.coll.f32 = true;
@@ -554,7 +559,9 @@ void Engine::build_program() {
       o.coll.rs32 = patch::sp_rs32;  // P905: under P261 an fp32 reduce-scatter (its readers attn.y / ffn.y are SP)
       return;
     }
-    o.coll.kind = PColl::kCustom, o.coll.reads = {bAR}, o.coll.writes = {bAR};
+    // (the op's own call writes those ar_ rows before its collective reads them: the collective names it written only —
+    // a read named here would be a read of the previous sum, which keeps layer 19's MoE sum from P4918's reduce-scatter)
+    o.coll.kind = PColl::kCustom, o.coll.writes = {bAR};
     o.coll.custom = [this](const PCtx& c, PComm& pc, bool async) -> int {
       int a, e;
       rows_of(c, c.layer, a, e);  // (the rows its op's call ran: call(c, layer, true))
@@ -598,6 +605,7 @@ void Engine::build_program() {
         mhc_mean(at(hs_, v.a, size_t(kHc) * kHidden), v.n, at(mh_, v.a, 3 * size_t(kHidden)) + size_t(c.layer - kDrTargets[0]) * kHidden,
                  3 * kHidden, c.s);
     };
+    o.weights = [this, w_hc](int Li, std::vector<L2Range>& w) { w_hc(L_[Li].hca, w); };  // (P4910)
     return o;
   };
   // Engram layers (1, 14): the post alone, the store's rows, wkv, the gate, then the attention's mixer on the stored R
@@ -657,6 +665,7 @@ void Engine::build_program() {
     mhc_stored(L_[c.layer].hca, hs_, c.r0, c.n, post_, comb_, pre_, x_, dec(), c.s);
     if (!taps_.empty()) keep_taps(kTPreA, c.layer, pre_, 16, c.s);
   };
+  hc_stored.weights = [this, w_hc](int Li, std::vector<L2Range>& w) { w_hc(L_[Li].hca, w); };  // (P4910)
 
   // ---- attention
   POp aq = op("attn.q", {bX, bCS, bCSW}, {bQA, bQ, bKV, bSTG}, Rows::kHeads);
@@ -674,7 +683,8 @@ void Engine::build_program() {
     if (!qk1) exl3_linear(l.wq_a, ek(), at(x_, v.a, kHidden), v.n, kHidden, at(qa_, v.a, kQLora), c.s, ws);
     glue::rms_norm(at(qa_, v.a, kQLora), kQLora, l.q_norm, v.n, kQLora, kEps, at(qa_, v.a, kQLora), kQLora, c.s);
     exl3_linear(l.wq_b, ek(), at(qa_, v.a, kQLora), v.n, kQLora, at(q_, v.a, kQR), c.s, ws);
-    csa_q_rope(at(q_, v.a, kQR), kQR, kHeadsR, v.rows, at(cs, v.a, 32), v.n, c.s);
+    if (pf_ || !patch::on(patch::dec_qrope))  // (P4907: a decode-kind step's attention rotates q itself)
+      csa_q_rope(at(q_, v.a, kQR), kQR, kHeadsR, v.rows, at(cs, v.a, 32), v.n, c.s);
     if (!qk1) exl3_linear(l.wkv, ek(), at(x_, v.a, kHidden), v.n, kHidden, at(kv_, v.a, kHeadDim), c.s, ws);
     csa_kv_rows(at(kv_, v.a, kHeadDim), kHeadDim, l.kv_norm, v.rows, at(cs, v.a, 32), v.n, at(stg_, v.a, kWinRowBytes), c.s);
   };
@@ -710,7 +720,8 @@ void Engine::build_program() {
     if (v.n <= 0) return;
     const Layer& l = L_[c.layer];
     exl3_linear(l.wq_b, ek(), at(qa_, v.a, kQLora), v.n, kQLora, at(q_, v.a, kQR), c.s, ews(c.sid));
-    csa_q_rope(at(q_, v.a, kQR), kQR, kHeadsR, v.rows, at(l.ratio ? cs_cmp_ : cs_win_, v.a, 32), v.n, c.s);
+    if (pf_ || !patch::on(patch::dec_qrope))  // (P4907)
+      csa_q_rope(at(q_, v.a, kQR), kQR, kHeadsR, v.rows, at(l.ratio ? cs_cmp_ : cs_win_, v.a, 32), v.n, c.s);
   };
   aqb.weights = [this, w_exl3](int Li, std::vector<L2Range>& w) { w_exl3(L_[Li].wq_b, w); };
   // the compressor of a kv source: every row of the step (layer 20 too: its compressed rows and keys are every
@@ -740,11 +751,21 @@ void Engine::build_program() {
     }
   };
   // the indexer of an index source (its keys: its kv source's), causal
-  POp idx = op("idx", {bQA, bX, bCS, bKEY, bBLK}, {bQI, bWP, bIQ, bIW, bIDX, bCNT, bBLK}, Rows::kRep);
+  // P4917 idx_tail_sp: a prompt step's layers ≥ 20 (one sequence) — each rank its part of the call's rows (rank 0 the
+  // first ⌈n / 2⌉, rank 1 the last ⌈n / 2⌉: one shared row when n is odd, the same bits from both), then the picks,
+  // the counts (16-byte rows) and layer 20's blocks gathered (the op's collective) — row-wise passes: same bits
+  auto tsp = [this](int L) { return pf_ && B_ == 1 && L >= kReplayL0 && patch::on(patch::idx_tail_sp); };
+  POp idx = op("idx", {bQA, bX, bCS, bKEY, bBLK}, {bQI, bWP, bIQ, bIW, bIDX, bCNT, bCN16, bBLK}, Rows::kRep);
   idx.causal = true;
   idx.run = [=](const PCtx& c) {
-    const Call v = call(c, c.layer, true);
+    Call v = call(c, c.layer, true);
     if (v.n <= 0) return;
+    if (tsp(c.layer)) {  // P4917: this rank's part of the call
+      const int h = (v.n + 1) / 2, a = v.a + c_.rank * (v.n - h);
+      CsaRow* rv = vrows_ + size_t(c.sid) * c_.max_rows;
+      glue::call_view(d_rows_, a, h, plo_[c.layer] >= 0 ? plo_[c.layer] : -1, rv, vseq_ + c.sid, c.s);
+      v.a = a, v.n = h, v.rows = rv, v.seq = vseq_ + c.sid, v.B = 1, v.maxp = pos_[a + h - 1];
+    }
     const Layer& l = L_[c.layer];
     exl3_linear(l.iq_b, ek(), at(qa_, v.a, kQLora), v.n, kQLora, at(qi_, v.a, kIdxHeads * kIdxDim), c.s, ews(c.sid));
     lin_forward(l.iwp, at(x_, v.a, kHidden), at(wp_, v.a, kIdxHeads), v.n, c.s);
@@ -761,7 +782,8 @@ void Engine::build_program() {
     if (l.cand) r.cand = at(blk_, v.a, kCandBlocks), r.ldc = kCandBlocks;
     r.idx = at(idx_, v.a, kIdxTop), r.cnt = cnt_ + v.a, r.prefill = pf_;
     idx_run(r, v.n, cache_->ws(ws_idx_), idx_ws_, c.s);
-    if (pf_ && c.layer < kReplayL0)  // P4740: the counts also in 16-byte rows — what the SP gather moves (attn.core reads them back)
+    if (pf_ && (c.layer < kReplayL0 || tsp(c.layer)))  // P4740 / P4917: the counts also in 16-byte rows — what the
+      // gather moves (attn.core reads them back)
       CUDA_CHECK(cudaMemcpy2DAsync(cnt16_ + size_t(v.a) * 4, 16, cnt_ + v.a, 4, 4, v.n, cudaMemcpyDeviceToDevice, c.s));
     if (!taps_.empty()) keep_taps(kTTopk, c.layer, idx_, kIdxTop * 4, c.s);
   };
@@ -771,6 +793,32 @@ void Engine::build_program() {
   POp idx_sp = idx;
   idx_sp.causal = false, idx_sp.sp = true, idx_sp.sp_gate = patch::sp_idx;
   idx_sp.reads = {bQA, bX, bCS, bKEY}, idx_sp.writes = {bQI, bWP, bIQ, bIW, bIDX, bCN16};
+  // P4917: the tail's gather (planned only while the patch is on; decode plans never issue it)
+  idx.coll.kind = PColl::kCustom, idx.coll.need = patch::idx_tail_sp;
+  idx.coll.reads = {bIDX, bCN16, bBLK}, idx.coll.writes = {bIDX, bCN16, bBLK};
+  idx.coll.on = [this] { return pf_; };
+  idx.coll.custom = [=](const PCtx& c, PComm& pc, bool async) -> int {
+    if (!tsp(c.layer)) return -1;
+    Call v;  // the call's rows as call(c, layer, true) takes them (host only: no view)
+    int e = c.r0 + c.n;
+    v.a = c.r0;
+    if (plo_[c.layer] >= 0) rows_of(c, c.layer, v.a, e);
+    v.n = e - v.a;
+    if (v.n <= 0) return -1;
+    const int h = (v.n + 1) / 2;
+    const long long st = v.n - h;  // rank 1's part starts st rows after rank 0's
+    const size_t a = size_t(v.a) + size_t(c_.rank) * size_t(st);
+    AgPiece pc3[3];
+    int np = 0;
+    pc3[np++] = AgPiece{idx_ + a * kIdxTop, idx_ + size_t(v.a) * kIdxTop, kIdxTop * 4, kIdxTop * 4, 0, st * kIdxTop * 4, kIdxTop * 4};
+    pc3[np++] = AgPiece{cnt16_ + a * 4, cnt16_ + size_t(v.a) * 4, 16, 16, 0, st * 16, 16};
+    // layer 20's blocks — not when every later candidate pass takes the plain form (P4916: ≤ 16,384 entries)
+    if (c.layer == kCandSource && !(pos_[v.a + v.n - 1] + 1 <= long(kCandBlocks) * kCandBlock && patch::on(patch::idx_cand_all))) {
+      const long long rb = (long long)kCandBlocks * sizeof(idxsel::Cand);
+      pc3[np++] = AgPiece{blk_ + a * kCandBlocks, blk_ + size_t(v.a) * kCandBlocks, rb, rb, 0, st * rb, int(rb)};
+    }
+    return pc.gather_rows(pc3, np, h, c.s, async);
+  };
   // P4760 attn_xh: a prompt step's attention writes the wo_a slices' operands into o's buffer ([4][max_rows][4096] fp16,
   // group j at xh_of(j, row)) and attn.o takes them as given (P1403); the same predicate in both ops of a step
   auto xh_fold = [this] {
@@ -786,7 +834,8 @@ void Engine::build_program() {
     const Call v = call(c, c.layer, true);
     if (v.n <= 0) return;
     const Layer& l = L_[c.layer];
-    if (pf_ && l.isrc && c.layer < kReplayL0)  // P4740: the call's counts back from the 16-byte rows (the peer's gathered)
+    if (pf_ && l.isrc && (c.layer < kReplayL0 || tsp(c.layer)))  // P4740 / P4917: the call's counts back from the
+      // 16-byte rows (the peer's gathered)
       CUDA_CHECK(cudaMemcpy2DAsync(cnt_ + v.a, 4, cnt16_ + size_t(v.a) * 4, 16, 4, v.n, cudaMemcpyDeviceToDevice, c.s));
     CsaAttn a;
     a.q = at(q_, v.a, kQR), a.staged = at(stg_, v.a, kWinRowBytes), a.ring = cache_->ring(k_win_, c.layer);
@@ -796,6 +845,7 @@ void Engine::build_program() {
       a.comp = pv.base, a.comp_stride = pv.stride, a.idx = at(idx_, v.a, kIdxTop), a.cnt = cnt_ + v.a;
     }
     a.sink = l.sink, a.cs = at(l.ratio ? cs_cmp_ : cs_win_, v.a, 32), a.o = at(o_, v.a, kQR);
+    a.q_raw = !pf_ && patch::on(patch::dec_qrope);  // P4907: attn.q / attn.qb left q unrotated
     if (xh_fold()) {  // P4760
       a.xh = xh_of(0, v.a), a.xh_gs = long(c_.max_rows) * kOGroupIn;
       for (int j = 0; j < kOGroupsR; j++) a.suh[j] = l.wo_a[j].suh;
@@ -850,6 +900,7 @@ void Engine::build_program() {
     else mhc_boundary(L_[c.layer].hcf, y_, hs_, v.a, v.n, post_, comb_, pre_, x_, dec(), c.s);
     if (!taps_.empty()) keep_taps(kTAttn, c.layer, hs_, int(kR2), c.s), keep_taps(kTPreF, c.layer, pre_, 16, c.s);
   };
+  hcf.weights = [this, w_hc](int Li, std::vector<L2Range>& w) { w_hc(L_[Li].hcf, w); };  // (P4910)
   POp hcf_t = hcf;  // layers ≥ 20: y alone (P4742 reads ar_ only below 20)
   hcf_t.reads = {bY, bHS, bPO, bCO, bPR};
   // the shared expert's half: an fp32 partial the MoE's combine adds before the all-reduce (decode: a side op)
@@ -955,6 +1006,22 @@ void Engine::build_program() {
     return o;
   };
 
+  // P4918 sp_end19: layer 19 → 20 under P261. (a) layer 20's boundary reads R and the coefficients of every row: an
+  // SP op that does nothing (hc.keep: named as rewriting them, SP only while the patch is on) makes their gather a
+  // call of its own after x's (layer 19's shared expert and experts waited for one call of both), under the experts; (b) layer 19's MoE sum as an fp32 reduce-scatter (its only reader, ffn.y, is SP) under this patch's id
+  // instead of P905's — the same rows, the same fp32 adds: same bits. (12-29 t1: hc.keep after the experts put R's
+  // 82 MB a lane on the link under the reduce-scatter — layer 19's comb waited 12 ms on it)
+  POp hc_keep = op("hc.keep", {bHS, bPO, bCO, bPR}, {bHS, bPO, bCO, bPR}, Rows::kRep);
+  hc_keep.sp_gate = patch::sp_end19;
+  hc_keep.run = [](const PCtx&) {};
+  // … right after the router, behind a non-SP op that does nothing (sp.cut: it ends hc.ffn's SP run, so x's and the
+  // router rows' gather is its own call, issued before R's — the shared expert and the experts wait for that one only)
+  POp sp_cut = op("sp.cut", {}, {}, Rows::kRep);
+  sp_cut.sp = false;
+  sp_cut.run = [](const PCtx&) {};
+  POp comb19 = comb(false);
+  comb19.coll.rs32 = patch::sp_end19;
+
   // P4618 pf_tail_ab: a barrier (no call: lanes plans only, kWhole while the patch is on) between the step's halves'
   // lanes and the tail's (rows_of) in layer 20 — every lane of the ops before it runs before any lane after it
   POp tail_cut = op("tail.cut", {}, {}, Rows::kWhole);
@@ -986,11 +1053,13 @@ void Engine::build_program() {
     if (l.isrc) ops.push_back(clip ? idx : idx_sp);
     ops.insert(ops.end(), {core, ao(clip), sp(to_y("attn.y", true)), sp(clip ? hcf_t : hcf)});
     if (!clip) ops.push_back(sp(route));  // (P4741: in hc.ffn's SP run — its rows go with x's gather)
-    ops.insert(ops.end(), {shared, moe(clip), shared_b, comb(clip), sp(to_y("ffn.y", false))});
+    if (i == kReplayL0 - 1) ops.insert(ops.end(), {sp_cut, sp(hc_keep)});  // (P4918)
+    if (i == kReplayL0 - 1) ops.insert(ops.end(), {shared, moe(clip), shared_b, comb19, sp(to_y("ffn.y", false))});
+    else ops.insert(ops.end(), {shared, moe(clip), shared_b, comb(clip), sp(to_y("ffn.y", false))});
     const std::string key = std::string(i == 0 ? "first" : l.eng >= 0 ? "engram" : "plain") + ".r" +
                             std::to_string(l.ratio) + (l.src ? ".src" : "") + (l.isrc ? ".idx" : "") +
                             (l.cand ? ".cand" : "") + (i == kCandSource ? ".blocks" : "") + (clip ? ".tail" : "") +
-                            (mh ? ".tap" : "");
+                            (mh ? ".tap" : "") + (i == kReplayL0 - 1 ? ".end" : "");
     auto it = kinds.find(key);
     lk[i] = it != kinds.end() ? it->second : (kinds[key] = p.kind(key, ops));
   }

@@ -215,6 +215,11 @@ class Drafter {
     // kernel (false, the default: as before). A model's patch (Muse Glimmer P3340 dfl_whole_m); the head hook is the
     // model's either way
     bool whole_m = false;
+    // DFlash2's convs' kernel_projection (stored bf16, conv_group > 0) as an NVFP4 W4A16 copy quantized at load
+    // (kernels/linear lin_make_nvfp4: the draft-only 4-bit form) instead of the bf16 Lin — a quarter of the bytes a
+    // pass; the drafts' numbers change (the target verifies every draft: the output distribution does not). false (the
+    // default): as before. A model's patch (Muse Glimmer P3350 dfl_conv4)
+    bool conv_w4 = false;
   };
   Drafter() = default;
   ~Drafter();
@@ -321,6 +326,7 @@ class Drafter {
   void tree_side_all(const std::vector<SpecSeq*>& go, bool agree, int ntree, cudaStream_t s);
   // DFlash2: conv rows / coefficients; the selector's projection, 4-bit codebooks and per-call buffers
   bool pre_ = false, ctx_split_ = false, wm_ = false;  // wm_: Init::whole_m
+  bool cw4_ = false;                                    // Init::conv_w4
   double pbytes_[4] = {0, 0, 0, 0}, bbytes_ = 0;
   bf16 *cv_ = nullptr, *coef_ = nullptr, *hpr_ = nullptr, *prow_ = nullptr, *srow_ = nullptr;
   Lin hp_;

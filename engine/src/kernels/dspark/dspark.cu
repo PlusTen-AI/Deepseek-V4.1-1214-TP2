@@ -5,8 +5,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <type_traits>
 
 #include "core/log.h"
+#include "kernels/dspark/dsp_mk.cuh"   // P3351 / P3352: the Markov rows' forms
 #include "kernels/sample/gumbel.cuh"  // P3312: the P811 noise, score and order (inline for a drafter's own kernels)
 #include "model/patches.h"
 
@@ -393,6 +395,174 @@ __global__ void __launch_bounds__(kAttnT) k_attn_blk(const bf16* q, const bf16* 
   }
 }
 
+// P3354 dsp_attn_stage: k_attn_blk with each 64-key block staged first — the 4 warps load a key's row a warp (lane l:
+// dims 16 l … 16 l + 15, 4 keys' loads in flight a lane), dequantize (the window rows' fp8 · 2^e, exact in bf16; the
+// block's rows as stored) into kb, one barrier — then the 5 rows' dot chains read kb (the same values k_attn_blk's
+// chains read from registers: fp8 · 2^e is exact in bf16), 8 keys at a time (their 40 xor trees side by side): every
+// other step k_attn_blk's — the same bits. The keys were one global round trip each, in turn (~0.5 µs a key).
+__global__ void __launch_bounds__(kAttnT) k_attn_stage(const bf16* q, const bf16* kblk, const DspRow* rows, RingView ring,
+                                                       const float* sink, const float* inv, bf16* o) {
+  constexpr int NR = kDspBlock, NW = kAttnT / 32, KG = 8;
+  extern __shared__ __align__(16) uint8_t smem[];
+  bf16* kb = reinterpret_cast<bf16*>(smem);  // [64][512]
+  __shared__ float part[NR][NW][kKb];
+  __shared__ float pk[NR][kKb];
+  __shared__ float redm[NR][NW], reds[NR][NW];
+  const int h = blockIdx.x, m0 = blockIdx.y * NR, t = threadIdx.x, w = t >> 5, lane = t & 31, d = 4 * t;
+  const DspRow r = rows[m0];
+  const int n = min(kDspWin, r.anchor), r0 = r.anchor - n, K = n + kDspBlock;
+  const float scale = 0.044194173824159216f;  // 512^-0.5
+  float qv[NR][4], mr[NR], l[NR], acc[NR][4];
+#pragma unroll
+  for (int k = 0; k < NR; k++) {
+    const bf16* qp = q + (size_t(m0 + k) * kDspHeadsR + h) * kDspHd + d;
+#pragma unroll
+    for (int j = 0; j < 4; j++) qv[k][j] = __bfloat162float(qp[j]), acc[k][j] = 0.f;
+    mr[k] = -1e30f, l[k] = 0.f;
+  }
+  for (int c0 = 0; c0 < K; c0 += kKb) {
+    const int nk = min(kKb, K - c0);
+    // stage: warp w keys j = w, w + 4, …, 4 a lane in flight
+    for (int j0 = w; j0 < nk; j0 += 4 * NW) {
+      uint4 raw[4][2];
+      int ex[4];
+#pragma unroll
+      for (int u = 0; u < 4; u++) {
+        const int j = j0 + u * NW, kk = c0 + j;
+        ex[u] = 0;
+        if (j >= nk) continue;
+        if (kk < n) {
+          const int p = r0 + (((kk - r0) % kDspWin) + kDspWin) % kDspWin;
+          const uint8_t* row = ring.at(r.slot, p);
+          raw[u][0] = *reinterpret_cast<const uint4*>(row + 16 * lane);
+          ex[u] = int(row[kDspHd + lane / 2]) - 127;
+        } else {
+          const bf16* src = kblk + size_t(r.b0 + kk - n) * kDspHd + 16 * lane;
+          raw[u][0] = reinterpret_cast<const uint4*>(src)[0], raw[u][1] = reinterpret_cast<const uint4*>(src)[1];
+        }
+      }
+#pragma unroll
+      for (int u = 0; u < 4; u++) {
+        const int j = j0 + u * NW, kk = c0 + j;
+        if (j >= nk) continue;
+        uint4* dst = reinterpret_cast<uint4*>(kb + j * kDspHd + 16 * lane);
+        if (kk < n) {
+          const uint8_t* qb = reinterpret_cast<const uint8_t*>(&raw[u][0]);
+          uint4 o2[2];
+          bf16* ob = reinterpret_cast<bf16*>(o2);
+#pragma unroll
+          for (int i = 0; i < 16; i++) ob[i] = __float2bfloat16_rn(fp8_v(qb[i], ex[u]));
+          dst[0] = o2[0], dst[1] = o2[1];
+        } else {
+          dst[0] = raw[u][0], dst[1] = raw[u][1];
+        }
+      }
+    }
+    __syncthreads();
+    for (int j0 = 0; j0 < nk; j0 += KG) {
+      float sv[KG][NR];
+#pragma unroll
+      for (int u = 0; u < KG; u++) {
+        float v[4] = {0.f, 0.f, 0.f, 0.f};
+        if (j0 + u < nk) {
+          const uint2 kr = *reinterpret_cast<const uint2*>(kb + (j0 + u) * kDspHd + d);
+          const bf16* kv = reinterpret_cast<const bf16*>(&kr);
+#pragma unroll
+          for (int i = 0; i < 4; i++) v[i] = __bfloat162float(kv[i]);
+        }
+#pragma unroll
+        for (int k = 0; k < NR; k++) {
+          float sx = __fmul_rn(qv[k][0], v[0]);
+#pragma unroll
+          for (int i = 1; i < 4; i++) sx = __fmaf_rn(qv[k][i], v[i], sx);
+          sv[u][k] = sx;
+        }
+      }
+#pragma unroll
+      for (int o = 16; o; o >>= 1)
+#pragma unroll
+        for (int u = 0; u < KG; u++)
+#pragma unroll
+          for (int k = 0; k < NR; k++) sv[u][k] = __fadd_rn(sv[u][k], __shfl_xor_sync(0xffffffffu, sv[u][k], o));
+      if (lane == 0) {
+#pragma unroll
+        for (int u = 0; u < KG; u++)
+          if (j0 + u < nk) {
+#pragma unroll
+            for (int k = 0; k < NR; k++) part[k][w][j0 + u] = sv[u][k];
+          }
+      }
+    }
+    __syncthreads();
+    float sc[NR], mx[NR];
+#pragma unroll
+    for (int k = 0; k < NR; k++) {
+      sc[k] = -INFINITY;
+      if (t < nk)
+        sc[k] = __fmul_rn(__fadd_rn(__fadd_rn(__fadd_rn(part[k][0][t], part[k][1][t]), part[k][2][t]), part[k][3][t]), scale);
+      mx[k] = warp_max(sc[k]);
+    }
+    if (lane == 0) {
+#pragma unroll
+      for (int k = 0; k < NR; k++) redm[k][w] = mx[k];
+    }
+    __syncthreads();
+    float re[NR], p[NR], mn[NR];
+#pragma unroll
+    for (int k = 0; k < NR; k++) {
+      float bm = redm[k][0];
+      for (int i = 1; i < NW; i++) bm = fmaxf(bm, redm[k][i]);
+      mn[k] = fmaxf(mr[k], bm);
+      re[k] = expf(__fsub_rn(mr[k], mn[k]));
+      p[k] = t < nk ? expf(__fsub_rn(sc[k], mn[k])) : 0.f;
+      if (t < kKb) pk[k][t] = p[k];
+      p[k] = warp_sum(p[k]);
+    }
+    if (lane == 0) {
+#pragma unroll
+      for (int k = 0; k < NR; k++) reds[k][w] = p[k];
+    }
+    __syncthreads();  // (also publishes pk)
+#pragma unroll
+    for (int k = 0; k < NR; k++) {
+      float ps = reds[k][0];
+      for (int i = 1; i < NW; i++) ps = __fadd_rn(ps, reds[k][i]);
+      l[k] = __fadd_rn(__fmul_rn(l[k], re[k]), ps);
+#pragma unroll
+      for (int i = 0; i < 4; i++) acc[k][i] = __fmul_rn(acc[k][i], re[k]);
+    }
+    for (int j = 0; j < nk; j++) {
+      float kv[4];
+#pragma unroll
+      for (int i = 0; i < 4; i++) kv[i] = __bfloat162float(kb[j * kDspHd + d + i]);
+#pragma unroll
+      for (int k = 0; k < NR; k++) {
+        const float pb = bfr(pk[k][j]);
+#pragma unroll
+        for (int i = 0; i < 4; i++) acc[k][i] = __fmaf_rn(pb, kv[i], acc[k][i]);
+      }
+    }
+#pragma unroll
+    for (int k = 0; k < NR; k++) mr[k] = mn[k];
+    __syncthreads();
+  }
+#pragma unroll
+  for (int k = 0; k < NR; k++) {
+    const float lk = __fadd_rn(l[k], expf(__fsub_rn(sink[h], mr[k])));
+    float y[4];
+#pragma unroll
+    for (int i = 0; i < 4; i++) y[i] = bfr(__fdiv_rn(acc[k][i], lk));
+    if (d >= kDspHd - kDspRope) {
+      const int i = (d - (kDspHd - kDspRope)) / 2, pos = rows[m0 + k].pos;
+      rope2(y[0], y[1], pos, inv[i], true);
+      rope2(y[2], y[3], pos, inv[i + 1], true);
+    }
+    bf16* op = o + (size_t(m0 + k) * kDspHeadsR + h) * kDspHd + d;
+#pragma unroll
+    for (int i = 0; i < 4; i++) op[i] = __float2bfloat16_rn(y[i]);
+  }
+}
+
 // ---- FFN glue -----------------------------------------------------------------------------------------------------
 __global__ void k_swiglu(const bf16* g, const bf16* u, size_t n, bf16* act) {
   const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -449,10 +619,16 @@ __device__ __forceinline__ void mk_fold(GumbelRec& a, const GumbelRec& b) {  // 
   if (b.gid >= 0 && (a.gid < 0 || gumbel::above(b.gs, b.gid, a.gs, a.gid))) a.gs = b.gs, a.gid = b.gid;
   if (b.aid >= 0 && (a.aid < 0 || gumbel::above(b.ax, b.aid, a.ax, a.aid))) a.ax = b.ax, a.aid = b.aid;
 }
-template <int NB>
+// MODE (dsp_mk.cuh): 0 the base (bf16 rows, E[prev] read from shared memory), 1 P3352 dsp_mk_reg (the lane's 8 E values
+// in registers: the same chain, the same bits), 2 P3351 dsp_mk8 (int8 rows with a scale a row, registers, the rows read
+// with the L2 policy of keep: evict_last / evict_first) — the rest k_markov_draw's
+template <int NB, int MODE = 0>
 __global__ void __launch_bounds__(kMkT) k_markov_draw(float* z, long ldz, int B, const int* prev, int ps, const bf16* E,
-                                                      const bf16* W, int Vp, int rev, int off, const float* temp,
-                                                      const uint64_t* seed, const uint64_t* ctr, GumbelRec* ws) {
+                                                      const void* W, int Vp, int rev, int off, const float* temp,
+                                                      const uint64_t* seed, const uint64_t* ctr, GumbelRec* ws,
+                                                      const float* w8s = nullptr, int keep = 1) {
+  constexpr bool W8 = MODE == 2, REG = MODE >= 1;
+  using Row = dspmk::Row<W8>;
   __shared__ float e[NB][kDspMarkov];
   __shared__ float sc[NB];
   __shared__ bool smp[NB];
@@ -469,6 +645,14 @@ __global__ void __launch_bounds__(kMkT) k_markov_draw(float* z, long ldz, int B,
   __syncthreads();
   const int lane = threadIdx.x & 31, w = threadIdx.x >> 5, wg = blockIdx.x * (kMkT / 32) + w, nw = gridDim.x * (kMkT / 32);
   const int ng = (Vp + kMkG - 1) / kMkG;
+  float er[REG ? NB : 1][8];
+  if constexpr (REG) {
+#pragma unroll
+    for (int b = 0; b < NB; b++)
+#pragma unroll
+      for (int k = 0; k < 8; k++) er[b][k] = e[b][8 * lane + k];
+  }
+  const uint64_t pol = W8 ? dspmk::policy(keep) : 0;
   GumbelRec best[NB];
 #pragma unroll
   for (int b = 0; b < NB; b++) best[b] = GumbelRec{-INFINITY, -1, -INFINITY, -1};
@@ -477,27 +661,61 @@ __global__ void __launch_bounds__(kMkT) k_markov_draw(float* z, long ldz, int B,
     float mine[NB];
 #pragma unroll
     for (int b = 0; b < NB; b++) mine[b] = 0.f;
-    uint4 nxt = *reinterpret_cast<const uint4*>(W + size_t(rev ? Vp - 1 - i0 : i0) * kDspMarkov + 8 * lane);
-    for (int j = 0; j < nj; j++) {
-      const uint4 raw = nxt;
-      if (j + 1 < nj) {  // the next row's load ahead of this row's sums
-        const int vn = rev ? Vp - 1 - (i0 + j + 1) : i0 + j + 1;
-        nxt = *reinterpret_cast<const uint4*>(W + size_t(vn) * kDspMarkov + 8 * lane);
-      }
-      const bf16* wv = reinterpret_cast<const bf16*>(&raw);
-      float wf[8];
+    if constexpr (W8) {  // P3351: 4-row chunks, the next chunk's loads ahead of this chunk's sums (8 rows in flight)
+      constexpr int CK = 4;
+      uint2 cur[CK], nx[CK];
+      float cs[CK], ns[CK];
 #pragma unroll
-      for (int k = 0; k < 8; k++) wf[k] = __bfloat162float(wv[k]);
+      for (int u = 0; u < CK; u++)
+        if (u < nj) {
+          const int v = rev ? Vp - 1 - (i0 + u) : i0 + u;
+          cur[u] = Row::load(W, v, lane, pol), cs[u] = w8s[v];
+        }
+      for (int j0 = 0; j0 < nj; j0 += CK) {
+#pragma unroll
+        for (int u = 0; u < CK; u++)
+          if (j0 + CK + u < nj) {
+            const int v = rev ? Vp - 1 - (i0 + j0 + CK + u) : i0 + j0 + CK + u;
+            nx[u] = Row::load(W, v, lane, pol), ns[u] = w8s[v];
+          }
+#pragma unroll
+        for (int u = 0; u < CK; u++)
+          if (j0 + u < nj) {
+            float wf[8];
+            Row::unpack(cur[u], wf);
+#pragma unroll
+            for (int b = 0; b < NB; b++)
+              if (b < B) {
+                const float s = Row::bias(wf, er[b], cs[u]);
+                if (lane == j0 + u) mine[b] = s;
+              }
+          }
+#pragma unroll
+        for (int u = 0; u < CK; u++) cur[u] = nx[u], cs[u] = ns[u];
+      }
+    } else {
+    typename Row::T nxt = Row::load(W, rev ? Vp - 1 - i0 : i0, lane, pol);
+    for (int j = 0; j < nj; j++) {
+      const typename Row::T raw = nxt;
+      if (j + 1 < nj) nxt = Row::load(W, rev ? Vp - 1 - (i0 + j + 1) : i0 + j + 1, lane, pol);  // the next row ahead
+      float wf[8];
+      Row::unpack(raw, wf);
 #pragma unroll
       for (int b = 0; b < NB; b++) {
         if (b < B) {
-          float s = __fmul_rn(e[b][8 * lane], wf[0]);
+          float s;
+          if constexpr (REG) {
+            s = Row::bias(wf, er[b], 1.f);
+          } else {
+            s = __fmul_rn(e[b][8 * lane], wf[0]);
 #pragma unroll
-          for (int k = 1; k < 8; k++) s = __fmaf_rn(e[b][8 * lane + k], wf[k], s);
-          s = warp_sum(s);
+            for (int k = 1; k < 8; k++) s = __fmaf_rn(e[b][8 * lane + k], wf[k], s);
+            s = warp_sum(s);
+          }
           if (lane == j) mine[b] = s;
         }
       }
+    }
     }
     if (lane < nj) {
       const int v = rev ? Vp - 1 - (i0 + lane) : i0 + lane, id = off + v;
@@ -543,6 +761,26 @@ __global__ void k_mk_fold(const GumbelRec* ws, int C, int B, GumbelRec* rec) {
   for (int k = 1; k < C; k++) mk_fold(a, ws[size_t(b) * C + k]);
   rec[b] = a;
 }
+// P3351: a row's int8 form — s = fl(max |W| / 127) (≥ the smallest normal), q = rn(fl(W / s)) in ±127; a warp a row
+__global__ void k_mk8_build(const bf16* W, int Vp, int8_t* W8, float* sc) {
+  const int lane = threadIdx.x & 31, v = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+  if (v >= Vp) return;
+  float x[8], m = 0.f;
+#pragma unroll
+  for (int k = 0; k < 8; k++) x[k] = __bfloat162float(W[size_t(v) * kDspMarkov + 8 * lane + k]), m = fmaxf(m, fabsf(x[k]));
+  m = warp_max(m);
+  const float s = fmaxf(__fdiv_rn(m, 127.f), 1.17549435e-38f);
+  uint2 o;
+  int8_t* q = reinterpret_cast<int8_t*>(&o);
+#pragma unroll
+  for (int k = 0; k < 8; k++) q[k] = int8_t(max(-127, min(127, __float2int_rn(__fdiv_rn(x[k], s)))));
+  *reinterpret_cast<uint2*>(W8 + size_t(v) * kDspMarkov + 8 * lane) = o;
+  if (lane == 0) sc[v] = s;
+}
+
+// P3351 / P3352 at 2 … 4 sequences (≥ 80 registers: 2 CTAs an SM): 3 groups a warp, the grid in one wave on 48 SMs
+// (85 CTAs, not 127 in two waves) — the grid splits rows only: the same z and recs (a total order)
+int mk_parts3(int Vp) { return std::max(1, ((Vp + kMkG - 1) / kMkG + (kMkT / 32) * 3 - 1) / ((kMkT / 32) * 3)); }
 int mk_parts(int Vp) { return std::max(1, ((Vp + kMkG - 1) / kMkG + (kMkT / 32) * kMkGW - 1) / ((kMkT / 32) * kMkGW)); }
 
 __global__ void __launch_bounds__(256) k_conf(const bf16* ol, const int* prev, const bf16* E, const float* w, float* c) {
@@ -585,6 +823,7 @@ void dsp_rope_inv(float* inv32) {  // model.py precompute_freqs_cis without YaRN
 void dsp_init() {
   CUDA_CHECK(cudaFuncSetAttribute(k_attn, cudaFuncAttributeMaxDynamicSharedMemorySize, kAttnSmem));
   CUDA_CHECK(cudaFuncSetAttribute(k_attn_blk, cudaFuncAttributeMaxDynamicSharedMemorySize, kAttnSmem));
+  CUDA_CHECK(cudaFuncSetAttribute(k_attn_stage, cudaFuncAttributeMaxDynamicSharedMemorySize, kAttnSmem));
 }
 
 void dsp_rms(const bf16* x, long ldx, int M, int n, const bf16* w, bf16* y, long ldy, cudaStream_t s) {
@@ -628,7 +867,9 @@ void dsp_kv_ring(const bf16* kv, long ldkv, int K, const int* pos, const int* sl
 void dsp_attn(const bf16* q, const bf16* kblk, const DspRow* rows, int M, RingView ring, const float* sink,
               const float* inv, bf16* o, cudaStream_t s) {
   if (M <= 0) return;
-  if (M % kDspBlock == 0 && patch::on(patch::dsp_attn_blk))  // P3115: a CTA a (block, head) — the base's bits
+  if (M % kDspBlock == 0 && patch::on(patch::dsp_attn_blk) && patch::on(patch::dsp_attn_stage))  // P3354: same bits
+    k_attn_stage<<<dim3(kDspHeadsR, M / kDspBlock), kAttnT, kAttnSmem, s>>>(q, kblk, rows, ring, sink, inv, o);
+  else if (M % kDspBlock == 0 && patch::on(patch::dsp_attn_blk))  // P3115: a CTA a (block, head) — the base's bits
     k_attn_blk<<<dim3(kDspHeadsR, M / kDspBlock), kAttnT, kAttnSmem, s>>>(q, kblk, rows, ring, sink, inv, o);
   else
     k_attn<<<dim3(kDspHeadsR, M), kAttnT, kAttnSmem, s>>>(q, kblk, rows, ring, sink, inv, o);
@@ -658,12 +899,19 @@ void dsp_markov_draw(float* z, long ldz, int B, const int* prev, int ps, const b
                      cudaStream_t s) {
   if (B <= 0) return;
   if (B > kMkB) qlog::fail("dspark", "markov_draw: %d sequences > %d", B, kMkB);
-  const int C = mk_parts(Vp);
   GumbelRec* w = static_cast<GumbelRec*>(ws);
-  if (B == 1)
+  const bool reg = patch::on(patch::dsp_mk_reg);  // P3352 (B ≤ 8: NB 16 keeps shared memory)
+  const int C = reg && B > 1 && B <= 4 ? mk_parts3(Vp) : mk_parts(Vp);
+  if (B == 1 && reg)
+    k_markov_draw<1, 1><<<C, kMkT, 0, s>>>(z, ldz, B, prev, ps, E, W, Vp, int(rev), off, temp, seed, ctr, w);
+  else if (B == 1)
     k_markov_draw<1><<<C, kMkT, 0, s>>>(z, ldz, B, prev, ps, E, W, Vp, int(rev), off, temp, seed, ctr, w);
+  else if (B <= 4 && reg)
+    k_markov_draw<4, 1><<<C, kMkT, 0, s>>>(z, ldz, B, prev, ps, E, W, Vp, int(rev), off, temp, seed, ctr, w);
   else if (B <= 4)
     k_markov_draw<4><<<C, kMkT, 0, s>>>(z, ldz, B, prev, ps, E, W, Vp, int(rev), off, temp, seed, ctr, w);
+  else if (B <= 8 && reg)
+    k_markov_draw<8, 1><<<C, kMkT, 0, s>>>(z, ldz, B, prev, ps, E, W, Vp, int(rev), off, temp, seed, ctr, w);
   else if (B <= 8)
     k_markov_draw<8><<<C, kMkT, 0, s>>>(z, ldz, B, prev, ps, E, W, Vp, int(rev), off, temp, seed, ctr, w);
   else
@@ -671,6 +919,28 @@ void dsp_markov_draw(float* z, long ldz, int B, const int* prev, int ps, const b
   ok("markov_draw");
   k_mk_fold<<<1, 32, 0, s>>>(w, C, B, rec);
   ok("markov_draw fold");
+}
+void dsp_mk8_build(const bf16* W, int Vp, int8_t* W8, float* ws, cudaStream_t s) {
+  if (Vp <= 0) return;
+  k_mk8_build<<<(Vp + 7) / 8, 256, 0, s>>>(W, Vp, W8, ws);
+  ok("mk8_build");
+}
+void dsp_markov_draw8(float* z, long ldz, int B, const int* prev, int ps, const bf16* E, const int8_t* W8,
+                      const float* w8s, int Vp, int off, const float* temp, const uint64_t* seed, const uint64_t* ctr,
+                      GumbelRec* rec, void* ws_rec, cudaStream_t s, bool keep) {
+  if (B <= 0) return;
+  if (B > kH2MaxB) qlog::fail("dspark", "markov_draw8: %d sequences > %d", B, kH2MaxB);
+  const int C = B > 1 && B <= 4 ? mk_parts3(Vp) : mk_parts(Vp);
+  GumbelRec* w = static_cast<GumbelRec*>(ws_rec);
+  if (B == 1)
+    k_markov_draw<1, 2><<<C, kMkT, 0, s>>>(z, ldz, B, prev, ps, E, W8, Vp, 0, off, temp, seed, ctr, w, w8s, int(keep));
+  else if (B <= 4)
+    k_markov_draw<4, 2><<<C, kMkT, 0, s>>>(z, ldz, B, prev, ps, E, W8, Vp, 0, off, temp, seed, ctr, w, w8s, int(keep));
+  else
+    k_markov_draw<8, 2><<<C, kMkT, 0, s>>>(z, ldz, B, prev, ps, E, W8, Vp, 0, off, temp, seed, ctr, w, w8s, int(keep));
+  ok("markov_draw8");
+  k_mk_fold<<<1, 32, 0, s>>>(w, C, B, rec);
+  ok("markov_draw8 fold");
 }
 void dsp_conf(const bf16* ol, int M, const int* prev, const bf16* E, const float* w, float* conf, cudaStream_t s) {
   if (M <= 0) return;

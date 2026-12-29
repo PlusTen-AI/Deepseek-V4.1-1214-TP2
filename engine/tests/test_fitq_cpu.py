@@ -21,7 +21,11 @@ compiler) against independent decoders of the format, on the CPU (no GPU). Two m
         A8 = §4 our A8 operand (a, s) of xr == FITQ's own A8 reference (fitq.convert.a8.quantize_activation_a8,
                 block 128, U identity: on the same fp32 x_rot) — bit; FITQ end to end (its own fp32 x_rot, a dense fp32
                 matmul — the spec leaves that order open): the count that differs, reported
-  python3 engine/tests/test_fitq_cpu.py --fitq <dir> [--cxx c++]  |  --fitq2 <dir> --rec <rec.json> [--cxx c++]
+  --vectors <FITQ checkout>   the format's published conformance vectors (vectors_v2/single + EXPECTED.json): every
+      packed record of a code in CODES — W~ = ((fp32(q) − c) · unit) · s_row from our q, and W = diag(σ_out) · H_out ·
+      W~ · H_in · diag(σ_in) in fp64 → fp32 (the records' own rotation blocks) — against the expected sha256 of each
+  python3 engine/tests/test_fitq_cpu.py --fitq <dir> [--cxx c++]  |  --fitq2 <dir> --rec <rec.json> [--cxx c++]  |
+  --vectors <dir> [--cxx c++]
 Exit 1 on any difference."""
 import argparse
 import atexit
@@ -39,7 +43,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 # name → (code value, W, centre, A8 wide: q − 128 and c − 128) — FORMAT.md v2.0 §2 / §2.2
 CODES = {"fq2p5": (0x85, 20, 22.5, False), "fq3": (0x86, 24, 19.0, False), "fq3p5": (0x87, 28, 21.0, False),
          "fq4": (0x88, 32, 28.5, False), "fq4p5": (0x89, 36, 28.5, False), "fq5": (0x8A, 40, 114.5, True),
-         "fq5p5": (0x8B, 44, 97.5, True), "fq6": (0x8C, 48, 120.0, True)}
+         "fq5p5": (0x8B, 44, 97.5, True), "fq6": (0x8C, 48, 120.0, True),
+         "fq2": (0x84, 16, 22.5, False)}  # (fq2 last: the --fitq cases before it keep their random data)
 CODE = {k: v[0] for k, v in CODES.items()}
 KHAD = np.float32(0.088388347648)  # 2^-3.5 as fmt_exl3.cuh's kHad
 
@@ -219,6 +224,56 @@ def h128_rows(w):
     return (w.reshape(m, n // 128, 128) @ h).reshape(m, n)
 
 
+def had_rows(w, b):
+    """w [m, n] fp64 · blockdiag(H_b / √b) (n a multiple of b; H symmetric)"""
+    i = np.arange(b)
+    h = np.where(np.bitwise_count(i[:, None] & i[None, :]) & 1, -1.0, 1.0) / np.sqrt(float(b))
+    m, n = w.shape
+    return (w.reshape(m, n // b, b) @ h).reshape(m, n)
+
+
+def vectors_mode(a, exe):
+    import hashlib
+    d = os.path.join(a.vectors, "vectors_v2", "single")
+    man = json.load(open(os.path.join(d, "fitq_manifest.json")))["tensors"]
+    exp = json.load(open(os.path.join(a.vectors, "vectors_v2", "EXPECTED.json")))["files"]["single"]["tensors"]
+    blob = open(os.path.join(d, "model.safetensors"), "rb").read()
+    n = int(np.frombuffer(blob[:8], np.uint64)[0])
+    hdr, base = json.loads(blob[8:8 + n]), 8 + n
+
+    def arr(name, dt):
+        a0, a1 = hdr[name]["data_offsets"]
+        return np.frombuffer(blob[base + a0:base + a1], dt).reshape(hdr[name]["shape"])
+    bad, seen = 0, set()
+    for name, r in sorted(man.items()):
+        if r["kind"] != "packed" or r["code"] not in CODES:
+            continue
+        seen.add(r["code"])
+        code, (N, K), ri, ro = r["code"], r["shape"], r["rot_in"], r["rot_out"]
+        W, c, _ = consts(exe, code)
+        st = arr(r["parts"]["streams"], "<u4")
+        e_c = list(st.shape) != [K // 16, N // 16, W]
+        q = codec_q(exe, code, st.reshape(K // 16, N // 16, W)) if not e_c else None
+        s_row = arr(r["parts"]["s_row"], "<f4")
+        wt = ((q.T.astype(np.float32) - np.float32(c)) * np.float32(r["unit"])).astype(np.float32) * s_row[:, None]
+        e_wt = hashlib.sha256(np.ascontiguousarray(wt, "<f4").tobytes()).hexdigest() != exp[name]["rotated_f32_sha256"]
+        Wo = wt.astype(np.float64)
+        if ri > 1:
+            Wo = had_rows(Wo, ri) * bits_pm1(arr(man[r["sign_in"]]["parts"]["bits"], "<u4"), K)[None, :]
+        if ro > 1:
+            Wo = bits_pm1(arr(r["parts"]["out_signs"], "<u4"), N)[:, None] * had_rows(Wo.T.copy(), ro).T
+        e_w = hashlib.sha256(np.ascontiguousarray(Wo.astype(np.float32), "<f4").tobytes()).hexdigest() != \
+            exp[name]["orig_f32_sha256"]
+        ok = not (e_c or e_wt or e_w)
+        bad += not ok
+        print(f"{code:6s} {name}  {N}×{K} rot {ri}/{ro}  streams {'=' if not e_c else 'shape differs'}  W~ sha "
+              f"{'=' if not e_wt else 'differs'}  W sha {'=' if not e_w else 'differs'}{'' if ok else '  FAIL'}")
+    if seen != set(CODES):
+        print(f"codes without a vector: {sorted(set(CODES) - seen)}  FAIL")
+        bad += 1
+    return bad
+
+
 def fitq_mode(a, exe):
     sys.path.insert(0, a.fitq)
     from fitq.format.codes import CodeChoice
@@ -234,7 +289,8 @@ def fitq_mode(a, exe):
     # (code, K, N, rot_out): every code at rot 128 / 128; the head form (rot_out 1) once (the output transform is code-free)
     # + the head form (rot_out 1) at out 128 and at out 400 (a multiple of 16, not of 128: the library's short last
     # column block), and in 19968 (> 16384)
-    cases = [(c, 256, 256, 128) for c in CODES] + [("fq5p5", 384, 128, 1), ("fq6", 384, 400, 1), ("fq4", 19968, 256, 128)]
+    cases = [(c, 256, 256, 128) for c in CODES if c != "fq2"] + [("fq5p5", 384, 128, 1), ("fq6", 384, 400, 1),
+                                                                   ("fq4", 19968, 256, 128), ("fq2", 256, 256, 128)]
     tmp = tempfile.mkdtemp()
     atexit.register(shutil.rmtree, tmp, True)
     out = os.path.join(tmp, "pack")
@@ -318,12 +374,13 @@ def main():
     ap.add_argument("--fitq2")
     ap.add_argument("--rec")
     ap.add_argument("--fitq")
+    ap.add_argument("--vectors")
     ap.add_argument("--cxx", default="c++")
     a = ap.parse_args()
-    if not a.fitq and not (a.fitq2 and a.rec):
-        ap.error("--fitq <dir>, or --fitq2 <dir> --rec <rec.json>")
+    if not a.fitq and not a.vectors and not (a.fitq2 and a.rec):
+        ap.error("--fitq <dir>, --vectors <dir>, or --fitq2 <dir> --rec <rec.json>")
     exe = build(a.cxx)
-    bad = rec_mode(a, exe) if a.fitq2 else fitq_mode(a, exe)
+    bad = rec_mode(a, exe) if a.fitq2 else vectors_mode(a, exe) if a.vectors else fitq_mode(a, exe)
     print("PASS" if not bad else f"FAIL ({bad} records)")
     sys.exit(1 if bad else 0)
 

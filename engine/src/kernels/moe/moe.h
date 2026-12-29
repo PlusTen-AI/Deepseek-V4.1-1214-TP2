@@ -49,7 +49,15 @@
 //   - graph-capturable: no host sync, no allocation; the plan and the counts are device-side (grids sized by host bounds,
 //     CTAs past the plan's items return)
 //   v1 = the ladder's base step (these bits); later steps keep them: the combine in the down epilogue by moe_common
-//   chain16 (no dq); one persistent decode launch = P2711 moe_dec_q (p2711_moe_dec_q.cuh: 8 ≤ T ≤ 48 rows). Tried, not faster (12-17, test_moe prefill 8192 rank 0, the same
+//   chain16 (no dq); one persistent decode launch = P2711 moe_dec_q (p2711_moe_dec_q.cuh: 8 ≤ T ≤ 48 rows); below it
+//   (T ≤ 8: items ≤ 8 members) the MMA turned over = P4900 moe_t8 (moe.cu chain_dec_t8: the decoded tile as A, the
+//   rows as B — one m16n8k16 a tile; 127 registers, two CTAs an SM), the rotation's loads first = P4902 moe_rot_ld;
+//   P2711's units of ≤ 8 members turned over the same way and the main layers' queue from 4 rows = P4904 moe_q_t8;
+//   the main layers' router at ≥ 12 rows two experts a warp = P4925 moe_router2 (k_router2).
+//   Tried 12-29 for the decode kind, not faster (test_moe --dec / --fold, the same bits): L2 read-ahead of the weight
+//   groups (P4901, +3 … +6 µs), the router + plan as one launch of 16-expert CTAs (P4903, +3 µs at T 1 / 6, ± 0 at 24),
+//   the combine in the down's last CTA of each block (P4926, +2.5 … +11.4 µs).
+//   Tried, not faster (12-17, test_moe prefill 8192 rank 0, the same
 //   bits): Ergo's P2950 form (the decoded tile as the MMA's A, 8-row groups of members as B, 3–4 stages, L2-hinted
 //   loads; k_rot kept — its in-kernel rotation would be redone by each of an item's 9 (TP) / 18 (EP) column CTAs, two
 //   operands) — experts TP 39.59 → 39.44 ms, EP 33.84 → 34.05 (8 warps); up / down 16-warp forms within ±1 %. 12-25
@@ -62,6 +70,11 @@
 //   best 39.18 → 38.64 ms (consumer decode, pipelined; noise ~0.25), the producers decoding (4 or 8 warps, words 1 or 3 blocks
 //   ahead) no faster than the base; the down slower. Knockouts (consumer-decode form): no MMA −6.8, no decode −3.5, no
 //   epilogue −3.6 (one CTA an SM: nothing beside it), no copies −1.2 ms (results/runs/2026-12-25-dsv41-pf2/result.md).
+//   12-29 (pfm, TP 8192, the same bits, retired P4920–P4924; knockouts of these kernels: test_moe --ko, PLUS_MOE_KO
+//   builds): the next range's rotation in the up CTAs 38.9 → +0.98 ms, beside them on a side stream +1.64, 32-k stages
+//   4 deep +2.79, the down epilogue's H128 on the fragments −0.37 (noise), group barriers + hoisted staging +1.56.
+//   Knockouts (the up alone 21.2 ms): MMA-only form 13.3, no decode −2.0, no copies −3.2, no epilogue −1.0, no barriers
+//   −1.7, operands from L2 −0.4 — the parts add up (results/runs/2026-12-29-dsv41-spd/pfm/cause.md).
 #pragma once
 #include <cuda_fp16.h>
 #include <cstddef>
@@ -204,13 +217,25 @@ void moe_scratch_poison(MoeScratch* sc, cudaStream_t s);
 // Raw probe (null: off): the MMA sums before the epilogues, fp32 — up [members][2][ni] (gate | up, by member), down
 // [members][5120] (by member). Timing never runs with it on.
 void moe_test_raw(float* raw_up, float* raw_dn);
-// Tests only (stage ms): the prompt kind's A16 launches a moe_experts call issues — 2 rot, 4 up, 8 down; default all
+// Tests only (stage ms): the A16 launches a moe_experts call issues (prompt kind, and the decode kind's base below
+// P2711's rows) — 2 rot, 4 up, 8 down; default all
 void moe_test_stages(int mask);
+// Tests only: the decode kind's base kernels in a test form — ko 0 the patches decide, 1 no MMA, 2 no decode
+// (knockouts), 4 the transposed chain (P4900's form); qmin: P2711's first row count (−1: the patches') — and the decode
+// route's launches (mask: 1 the router, 2 the plan; default 3), r2min: P4925's first row count (−1: its own, 12)
+void moe_test_ko(int ko, int qmin);
+void moe_test_route(int mask, int r2min);
+// Tests only (PLUS_MOE_KO builds, TP NI 1152): the base prompt-kind up / down timed as a knockout form (moe.cu ko_up /
+// ko_dn: outputs meaningless); 0 = the kernels
+void moe_test_ko_pf(int up, int dn);
 // the scratch's xh (the last range's up operand rows: fp16 A16 / xh8 under q8) — tests
 const void* moe_xh(const MoeScratch* sc);
 // A plain read of n local experts' packed words (device int32 [n] local ids: w1, w3, w2 at their widths; 16-byte
 // streaming loads over the GPU) — the bytes the expert kernels read, for the plain-read ratio
 void moe_read_experts(const MoeW& W, const int* le, int n, cudaStream_t s);
+// The decode kernels' weight loads alone (the last plan's items, T rows: k_up_dec's grid and addresses if up, else
+// k_dn_dec's; 8 groups in flight a warp, no decode / MMA / operands) — test_moe's access-pattern floor
+void moe_read_pattern(const MoeW& W, const MoeScratch* sc, int T, bool up, cudaStream_t s);
 // The last route / plan's used local experts (an expert's first item) → acc[0] += their count, acc[1] += their bytes
 // (packed w1 + w3 + w2 at their widths + the fp16 suh / svh: test_moe's floor bytes); acc device uint64 [2]. One CTA,
 // stream-ordered (a plain launch: waits for the plan), reads nothing the kernels write — the engine's expert-count probe

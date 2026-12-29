@@ -11,6 +11,7 @@
 #include <algorithm>
 
 #include "core/log.h"
+#include "kernels/comm/rdma_ar_dev.cuh"
 #include "kernels/gemm/gemm_act.cuh"
 #include "kernels/wres/wres.h"
 
@@ -67,29 +68,38 @@ struct Args {
   int nr;
 };
 
+// a row's step in two parts (k_wres and the fused all-reduce form wres_ar_step run the same two): pre — before the
+// wait, the weights of the norms and every factor (static tensors); body — the streams, the write (u from a.wr, or the
+// caller's fp32 values: the update already summed), the reads
 template <int NR>
-__global__ void __launch_bounds__(NT) k_wres(Args a) {
-  constexpr int NA = NR > 0 ? NR : 1;  // (array extents)
-  __shared__ float red[NA][NW];
-  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, c0 = tid * 8;
-  const size_t row = blockIdx.x;
-  // before the wait: the weights of the norms and every factor (static tensors)
-  float wn[NA][8], f[NA][NS], wf[NS], rf[NS];
+struct Pre {
+  float wn[NR > 0 ? NR : 1][8], f[NR > 0 ? NR : 1][NS], wf[NS], rf[NS];
+};
+template <int NR>
+__device__ __forceinline__ void pre(const Args& a, int c0, Pre<NR>& P) {
 #pragma unroll
   for (int i = 0; i < NR; i++) {
-    unpack8(*reinterpret_cast<const uint4*>(a.r[i].w + c0), wn[i]);
+    unpack8(*reinterpret_cast<const uint4*>(a.r[i].w + c0), P.wn[i]);
 #pragma unroll
-    for (int s = 0; s < NS; s++) f[i][s] = bfr(sig_r(a.r[i].rho[s]));
+    for (int s = 0; s < NS; s++) P.f[i][s] = bfr(sig_r(a.r[i].rho[s]));
   }
   if (a.write) {
 #pragma unroll
     for (int s = 0; s < NS; s++) {
-      wf[s] = __fmul_rn(sig_t(a.wr.omega[s]), 2.f);
-      rf[s] = __fmaf_rn(sig_t(-a.wr.kappa[s]), -a.wr.max_forget, 1.f);
+      P.wf[s] = __fmul_rn(sig_t(a.wr.omega[s]), 2.f);
+      P.rf[s] = __fmaf_rn(sig_t(-a.wr.kappa[s]), -a.wr.max_forget, 1.f);
     }
   }
-  gk::pdl_wait();
-  gk::pdl_launch();
+}
+template <int NR, bool UIN>
+__device__ __forceinline__ void body(const Args& a, size_t row, const Pre<NR>& P, const float (&uin)[8]) {
+  constexpr int NA = NR > 0 ? NR : 1;  // (array extents)
+  __shared__ float red[NA][NW];
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, c0 = tid * 8;
+  const auto& wn = P.wn;
+  const auto& f = P.f;
+  const auto& wf = P.wf;
+  const auto& rf = P.rf;
   bf16* sr = a.S + row * a.lds;
   float x[NS][8];
   if (a.x) {
@@ -107,8 +117,13 @@ __global__ void __launch_bounds__(NT) k_wres(Args a) {
   }
   if (a.write) {
     float u[8];
-    unpack8(*reinterpret_cast<const uint4*>(a.wr.u + row * a.wr.ldu + c0), u);
-    if (a.wr.u2) {
+    if constexpr (UIN) {
+#pragma unroll
+      for (int j = 0; j < 8; j++) u[j] = uin[j];
+    } else {
+      unpack8(*reinterpret_cast<const uint4*>(a.wr.u + row * a.wr.ldu + c0), u);
+    }
+    if (!UIN && a.wr.u2) {
       float u2[8];
       unpack8(*reinterpret_cast<const uint4*>(a.wr.u2 + row * a.wr.ldu2 + c0), u2);
 #pragma unroll
@@ -167,6 +182,73 @@ __global__ void __launch_bounds__(NT) k_wres(Args a) {
   }
 }
 
+template <int NR>
+__global__ void __launch_bounds__(NT) k_wres(Args a) {
+  Pre<NR> P;
+  pre<NR>(a, threadIdx.x * 8, P);
+  gk::pdl_wait();
+  gk::pdl_launch();
+  const float none[8] = {};
+  body<NR, false>(a, blockIdx.x, P, none);
+}
+
+// wres_ar_step (wres.h): the pair's fused all-reduce of the update rows (kernels/comm/rdma_ar_dev.cuh RowsCall — CTA m
+// row m of ld elements) and the step from the sums: the row's ≤ 2 uint4 a thread (ld ≤ 2H) to the staging, the chunk's
+// doorbell and the peer's flag, sum = add8 (all_reduce_bf16's bf16(float(a) + float(b))) stored back (the buffer as the
+// all-reduce leaves it), then body() with u = fl(sum[c0 …]) [+ fl(sum[H + c0 …]) — the two-part update: k_wres's
+// fadd of its u and u2, commutative]. two 2 (the second part gathered, not summed): the wire row is [the first H |
+// this rank's half of the second, H / 2 at H + rank · H / 2]; the peer's half is placed at its columns — the bytes the
+// all-reduce of a row whose other half holds −0.0 gives (x + (−0) = x; a NaN keeps its bits here) — then the same
+// step. The norm weights and factors before griddepcontrol.wait, launch_dependents right after it: the next kernel's
+// pre-wait part runs under the network wait
+template <int NR>
+__global__ void __launch_bounds__(NT) k_ar_wres(rdma_dev::RowsCall d, Args a, int two) {
+  Pre<NR> P;
+  const int tid = threadIdx.x;
+  pre<NR>(a, tid * 8, P);
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+  const size_t row = blockIdx.x;
+  const unsigned long long seq = rdma_dev::rows_begin(d);
+  uint4* buf = reinterpret_cast<uint4*>(d.a.buf + row * size_t(d.ld));
+  uint4* snd = reinterpret_cast<uint4*>(rdma_dev::rows_send(d, seq, row));
+  const uint4 z = make_uint4(0, 0, 0, 0);
+  uint4 v0, v1 = z;
+  if (two == 2) {  // [H summed | H gathered by halves]: the own half's 352 uint4 at NT + rank · NT / 2
+    constexpr int NH = NT / 2;
+    const int own = NT + d.rank * NH, peer = NT + (1 - d.rank) * NH;
+    v0 = __ldcs(buf + tid);
+    __stcs(snd + tid, v0);
+    if (tid < NH) __stcs(snd + NT + tid, __ldcs(buf + own + tid));
+    rdma_dev::rows_wait(d, seq, int(row));
+    const uint4* rcv = reinterpret_cast<const uint4*>(rdma_dev::rows_recv(d, seq, row));
+    v0 = rdma_dev::add8<false>(v0, __ldcs(rcv + tid)), buf[tid] = v0;
+    if (tid < NH) buf[peer + tid] = __ldcs(rcv + NT + tid);
+    __syncthreads();
+    v1 = buf[NT + tid];
+  } else {
+    const int nv = d.ld / 8;
+    const bool h0 = tid < nv, h1 = tid + NT < nv;
+    v0 = h0 ? __ldcs(buf + tid) : z, v1 = h1 ? __ldcs(buf + tid + NT) : z;
+    if (h0) __stcs(snd + tid, v0);
+    if (h1) __stcs(snd + tid + NT, v1);
+    rdma_dev::rows_wait(d, seq, int(row));
+    const uint4* rcv = reinterpret_cast<const uint4*>(rdma_dev::rows_recv(d, seq, row));
+    if (h0) v0 = rdma_dev::add8<false>(v0, __ldcs(rcv + tid)), buf[tid] = v0;
+    if (h1) v1 = rdma_dev::add8<false>(v1, __ldcs(rcv + tid + NT)), buf[tid + NT] = v1;
+  }
+  float u[8];
+  unpack8(v0, u);
+  if (two) {
+    float u2[8];
+    unpack8(v1, u2);
+#pragma unroll
+    for (int j = 0; j < 8; j++) u[j] = __fadd_rn(u2[j], u[j]);
+  }
+  body<NR, true>(a, row, P, u);
+  rdma_dev::rows_end(d, seq);
+}
+
 __global__ void k_factors(const float* l, float mf, float* out) {
   const int s = threadIdx.x;
   if (s >= NS) return;
@@ -220,6 +302,38 @@ void wres_step(bf16* S, int lds, int T, const bf16* init, int ldx, const WresWri
   }
   if (nr == 1) return launch(k_wres<1>, T, a, s);
   launch(k_wres<2>, T, a, s);
+}
+
+void wres_ar_step(const ArRowsDesc& d, int two, bf16* S, int lds, const WresWrite* wr, const WresRead* r, int nr,
+                  cudaStream_t s) {
+  using namespace wres;
+  const int T = d.c.rows, ld = d.c.ld;
+  const int wl = d.c.wl;
+  if (nr < 0 || nr > 2 || (nr && !r) || !wr || lds < NS * H || lds % 8 || ld < H || ld > 2 * H || two < 0 || two > 2 ||
+      (two && ld != 2 * H) || wl != (two == 2 ? H + H / 2 : ld) || (two == 2 && H % 16))
+    qlog::fail("wres", "ar step: %d reads, write %d, lds %d, ld %d, wire %d, two %d", nr, wr != nullptr, lds, ld, wl, two);
+  Args a{};
+  a.S = S, a.lds = lds, a.T = T, a.nr = nr, a.write = 1, a.wr = *wr;
+  a.wr.u = nullptr, a.wr.u2 = nullptr, a.wr.ldu = a.wr.ldu2 = 0;  // (the update: the call's sums)
+  if (!wr->omega || !wr->kappa) qlog::fail("wres", "ar step: logits");
+  for (int i = 0; i < nr; i++) {
+    a.r[i] = r[i];
+    if (!r[i].rho || !r[i].w || (!r[i].y && !r[i].q) || (r[i].y && r[i].ldy % 8) ||
+        (r[i].q && (!r[i].qs || r[i].ldq % 32 || r[i].ldq < H)))
+      qlog::fail("wres", "ar step read %d: logits, weight, an output, strides", i);
+  }
+  cudaLaunchConfig_t cfg = {};
+  cfg.gridDim = dim3(T), cfg.blockDim = dim3(NT), cfg.dynamicSmemBytes = 0, cfg.stream = s;
+  cudaLaunchAttribute at[1];
+  at[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  at[0].val.programmaticStreamSerializationAllowed = 1;
+  cfg.attrs = at, cfg.numAttrs = d.pdl ? 1 : 0;
+  rdma_dev::RowsCall c = d.c;
+  void* args[] = {&c, &a, &two};
+  const void* fn = nr == 0 ? reinterpret_cast<const void*>(k_ar_wres<0>)
+                   : nr == 1 ? reinterpret_cast<const void*>(k_ar_wres<1>)
+                             : reinterpret_cast<const void*>(k_ar_wres<2>);
+  CUDA_CHECK(cudaLaunchKernelExC(&cfg, fn, args));
 }
 
 void wres_factors(const float* l, float max_forget, float* out, cudaStream_t s) {

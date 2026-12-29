@@ -67,6 +67,7 @@ struct DraftInit {
   const bf16* embed = nullptr;   // [kVocab][5120] bf16 (replicated)
   // x [M][5120] bf16 → out [M][kVocabR] fp32: this rank's vocabulary half of the target head (dec kind)
   std::function<void(const bf16* x, int M, float* out, cudaStream_t s)> head;
+  const Exl3Lin* head_w = nullptr;  // that head's slice (P3350: the drafter builds its two-step copy from it)
 };
 class DraftIface {
  public:
