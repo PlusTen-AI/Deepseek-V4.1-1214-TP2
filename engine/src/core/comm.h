@@ -67,6 +67,14 @@
 // NCCL's flat gathers and channels) but sends its prefill lanes' SP row gathers over RDMA. The same bytes. The caller's
 // patch picks it (core reads no patch for it); every rank alike, set between calls. Default off: nothing changes.
 //
+// P760 ar_zc — the fp32 all-reduce of a partial its producer wrote into zero-copy memory (zc_alloc), the sum taken by
+// its reader (kernels/comm/rdma_ar.h): zar_ok, then zar_post for parts 0 … parts − 2 (each after its column block's
+// producer), then zar_take (the last part rung, y = bf16(own + peer) and / or the fp32 sum) — the same bits as
+// all_reduce_f32 + f32_to_bf16. World 2 over RDMA only (zar_ok false otherwise: the caller keeps its all-reduce). A call
+// from its first post to its take is the only one in flight: no other collective may be issued between (stops), and none
+// may be outstanding when it begins (join first). No patch is read here: the caller picks the call. XX_COMM_CALLS: kinds
+// Q (a post: its part's bytes) and K (the take: the last part's bytes).
+//
 // XX_COMM_TRACE=<label> (measurement; read at every async issue, so a test switches it per window): a wall-time
 // timeline of the asynchronous collectives from timing events, no synchronization added — per call when s reaches it,
 // when the comm stream takes it and when it ends, per join the time s waits; mark() adds a point of s. Written at close
@@ -162,6 +170,10 @@ class Comm {
   bool zc_ready() const;  // puts possible now (RDMA, a region, the stream-memop path)
   void put(const ZcPut* p, int np, cudaStream_t s);
   int put_async(const ZcPut* p, int np, cudaStream_t s);
+  // P760 (above): own [M · N] fp32 in a zc_alloc region, as [parts][M][N / parts]
+  bool zar_ok(const float* own, int M, int N, int parts) const;
+  void zar_post(const float* own, int M, int N, int parts, int part, cudaStream_t s);
+  void zar_take(const float* own, int M, int N, int parts, bf16* y, long ldy, float* y32, long ldy32, cudaStream_t s);
   void join(int ticket, cudaStream_t s);
   void async_cut(bool on) { cut_ = on; }  // (above)
   void mark(const char* what, int i, cudaStream_t s);  // XX_COMM_TRACE (above); `what` a string literal
@@ -203,6 +215,8 @@ class Comm {
   cudaStream_t cs2_ = nullptr;      // P714: channel 1's comm stream
   int route_ = 1;                   // P714: 2 = gathers on channel 1
   bool rows_rdma_ = false;          // P716
+  int zar_parts_ = 0, zar_next_ = 0;  // P760: an open call's parts (0: none open) and its next part to post
+  void zar_free(const char* what) const;  // stops when a P760 call is open (`what` would run inside it)
   cudaEvent_t ready_ = nullptr, done_[kTickets] = {};
   cudaEvent_t cut_ev_ = nullptr;  // async_cut's node
   bool cut_ = false;

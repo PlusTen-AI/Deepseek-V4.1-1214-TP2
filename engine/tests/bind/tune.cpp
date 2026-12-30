@@ -62,6 +62,10 @@ void free_lin(int h) { lin_free(g_lin.at(h)); }
 void patch_set(const std::string& name, bool on) { patch::set(name, on); }
 void p004_tile(int t) { lin_p004_tile(t); }
 void p098_tile(int t) { lin_p098_tile(t); }  // tests: P098's tile forced (−1 = pick, 0 = Row, 1 = Small)
+#ifdef PLUS_LIN_API_P781
+void p781_test(int ko, int gm) { lin_p781_test(ko, gm); }
+void p781_force(bool on) { lin_p781_force(on); }  // tests: P781's knockouts / persistence / raster
+#endif
 std::vector<int64_t> info(int h) {
   const Lin& L = g_lin.at(h);
   return {L.n, L.k, L.split, L.npad, L.w ? 1 : 0, L.pk ? 1 : 0};
@@ -272,6 +276,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("patch_set", &patch_set);
   m.def("p004_tile", &p004_tile);
   m.def("p098_tile", &p098_tile);
+#ifdef PLUS_LIN_API_P781
+  m.def("p781_test", &p781_test);
+  m.def("p781_force", &p781_force);
+#endif
   m.def("info", &info);
   m.def("force", &force);
   m.def("run", &run);

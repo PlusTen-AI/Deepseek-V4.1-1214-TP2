@@ -23,6 +23,8 @@
 // P774 lin12_exc: at upload, a matrix whose 12-bit copy would carry more than 16·k / 1024 exceptions in a 16-row tile
 // (0.1 % of its values) keeps the bf16 copy instead (kPack12Only → the bf16 copy alone, kPack12Both → no 12-bit copy):
 // the decode kernel walks a tile's exceptions one by one, so such a copy is slower than the bf16 bytes (same bits).
+// P791 lin_dec_w2 (default off): at M ≤ 32 a Lin of 3–4 K splits whose base grid is ≤ 32 four-warp CTAs runs on P114's
+// decode kernel with two-warp CTAs (twice the CTAs streaming) — the same chains and split sums (same bits).
 // P777 lin_dec_deep: the decode kernel on a 12-bit copy whose grid is at most one CTA an SM takes a 96 KB budget (more
 // stages in flight) instead of 48 KB — scheduling only, same bits.
 // INT8 weight-only copy (W8A16, a model setting, not a patch; int8_copy.cuh): a bf16 Lin uploaded with kInt8Both is also
@@ -150,6 +152,15 @@ void lin_forward_bias(const Lin& L, const bf16* x, const bf16* bias, bf16* y, in
 #define PLUS_LIN_GLU 1
 bool lin_glu_takes(const Lin& G, const Lin& U, int M);
 void lin_forward_glu(const Lin& G, const Lin& U, const bf16* x, bf16* y, int M, cudaStream_t s);
+// P790 lin12_glu_dec (the step assembly's switch, default off): at M ≤ 32 the same y as lin_forward_glu — gate and up
+// (same n, k, split and decode copy: both 12-bit or both bf16) as one launch of P114's decode kernel, each CTA half its
+// warps on gate tiles, half on the same rows of up, silu_mul's arithmetic in its store on the bf16-rounded rows: every
+// output bitwise lin_forward_parts(G, U) (P671) + silu_mul, without the two bf16 outputs and the pass (p790_lin_glu_dec.cuh).
+// lin_glu_dec_takes: M ≤ 32 and those shapes; else the caller runs the three calls. lin_glu_dec_warps: tests (2 / 4 a CTA).
+#define PLUS_LIN_GLU_DEC 1
+bool lin_glu_dec_takes(const Lin& G, const Lin& U, int M);
+void lin_forward_glu_dec(const Lin& G, const Lin& U, const bf16* x, bf16* y, int M, cudaStream_t s);
+void lin_glu_dec_warps(int w);
 // = lin_forward(…, LinCopy::kInt8): the INT8 copy at any M. M > 64 the tiled INT8 GEMM — every row's bits as at M ≤ 64.
 void lin_forward_q8(const Lin& L, const bf16* x, bf16* y, int M, cudaStream_t s);
 void lin_forward_q8_f32(const Lin& L, const bf16* x, float* y, int M, cudaStream_t s);
@@ -166,6 +177,18 @@ void lin_forward_mx8(const Lin& L, const bf16* x, bf16* y, int M, cudaStream_t s
 // lin_forward_f32(B). Same bits.
 void lin_forward_f32_pair(const Lin& A, const Lin& B, const bf16* x, float* ya, float* yb, int M, cudaStream_t s);
 
+// P840 cert_head (kernels/cert): lin_forward_f32's own decode kernel (M ≤ 64; the bf16 values — the 12-bit copy or the
+// bf16 one, as lin_forward_f32 reads them) on part of the matrix. _tiles: only the 16-row tiles tl[0 … *tcnt) (device;
+// *tcnt ≤ max_tiles, both multiples of 4 — a list padded by repeating a tile), each tile's 16 rows written at their
+// places in y [M, n], every value bitwise lin_forward_f32's there, nothing else written. _gated: the whole call, run only
+// if *gate == gval (device, read when the kernel starts) — then bitwise lin_forward_f32. Both graph-capturable (the grid
+// is fixed: max_tiles / 4 CTAs, the plain grid). lin_sel_takes: a call they take (a bf16 Lin, M ≤ 64, not P115's grids).
+#define PLUS_LIN_SEL 1
+bool lin_sel_takes(const Lin& L, int M);
+void lin_forward_f32_tiles(const Lin& L, const bf16* x, float* y, int M, const int* tl, const int* tcnt, int max_tiles,
+                           cudaStream_t s);
+void lin_forward_f32_gated(const Lin& L, const bf16* x, float* y, int M, const int* gate, int gval, cudaStream_t s);
+
 // Several Lins (same K and split; bf16 outputs y_i [M, n_i]) on inputs x_i, e.g. the same-input small projections:
 // one launch where a variant covers the shape — P671 lin_parts (M ≤ 32: P114's kernel, each part its own x), P670
 // lin_split_pf (M > 128, one x shared: the tiled K-split kernel) — else lin_forward for each. Same bits as the latter.
@@ -176,6 +199,11 @@ void lin_forward_parts(const Lin* const* Ls, const bf16* const* xs, bf16* const*
 void lin_p004_tile(int t);
 // Tests only: force the P098 prefill tile (-1 = automatic, 0 = 128×128, 1 = 128×64).
 void lin_p098_tile(int t);
+// Tests only: P781 lin12_ws — timing knockouts (ko 1 no MMA, 2 no copies, 4 no store: built with PLUS_LIN_TEST_FORMS,
+// tests/bind/linear_tf.cu), the raster group (gm 0: 8).
+void lin_p781_test(int ko, int gm);
+void lin_p781_force(bool on);  // tests: P781 takes the split-1 shapes its rule refuses (a partial last tile)
+#define PLUS_LIN_API_P781 1
 // Tests only: force the INT8 copy's prefill tile (-1 = automatic, 0 = 128×128, 1 = 128×64, 2 = 128×64 deep; split-1 shapes).
 void lin_q8_tile(int t);
 // Tests only: P114 / P115 warps a CTA (0 = automatic; 1, 2, 4 forced — same bits).

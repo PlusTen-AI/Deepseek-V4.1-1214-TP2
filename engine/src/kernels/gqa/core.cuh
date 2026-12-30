@@ -102,6 +102,69 @@ __device__ __forceinline__ int dec_half(bool local, int tpc) {
   if constexpr (split_of<Pol>::v == 0) return 0;
   else return !local && tpc >= Pol::kDecSplitMin ? tpc / 2 : 0;
 }
+// decode-kind tree groups (a policy with kDecTree true — Muse Glimmer's P2993 attn_dec_tree; none other has it):
+// R's sequences are a tree verify step's chains (Muse Glimmer's AttnRows::wpos — rows of a chain consecutive
+// positions, each chain's keys from its first position p_c on at Args::kvw row r_c + j − p_c, the cache below it).
+// The base runs every chain as its own sequence: a 1–3-row side chain takes a whole row tile and reads every chunk of
+// the context again. With kDecTree the items run over groups — a maximal run of consecutive chains of one slot and one
+// tpc (dec_tpc of each chain's last position; a tree whose chains straddle a tpc step splits there) — row tiles of the
+// group's rows (any chains), the group's chunks (clo from its smallest first position, nch to its largest last one).
+// Each item's tiles are virtual: the tiles below the group's first position's tile (rounded down to NS tiles from ta)
+// once for every row of the tile (cache rows only), then for each chain of the row tile, in chain order, the rest of
+// the chunk's tiles with that chain's keys (core_k's per-key rule with the chain's r_c, p_c; keys past its last
+// position zero-filled), padded to NS tiles (empty). A warp's 16 rows are one token: it takes the shared tiles and
+// its own chain's, so its tiles are the base's in the base's ascending order, the same keys' bytes, the same per-tile
+// arithmetic; a tile it does not see is skipped (exact no-op, core.cuh above); its partial goes to its own chain's
+// chunk index (absolute chunk − the chain's clo, only the chain's chunks) — fold_k unchanged. Halves (kDecSplit): the
+// second half from the warp's own first tile ≥ t1 (block aligned: t1, ta and the tails' first tile are NS-aligned).
+// Every partial = the base's for that row: bitwise.
+template <class P, class = void>
+struct tree_of {
+  static constexpr bool v = false;
+};
+template <class P>
+struct tree_of<P, std::void_t<decltype(P::kDecTree)>> {
+  static constexpr bool v = P::kDecTree;
+};
+// the chain (sequence of R) holding row r, from chain c on
+template <class Rows>
+__device__ __forceinline__ int chain_from(const Rows& R, int c, int r) {
+  while (R.seq[c + 1] <= r) ++c;
+  return c;
+}
+// item rem of the tree enumeration (RT rows a row tile) → the group: chains c0 …, rows r0 … r0 + n − 1, its smallest
+// first position p0, tpc, clo, nch; rem left as the item within the group (false: past the last item)
+template <class Pol, int RT, class Rows>
+__device__ __forceinline__ bool tree_find(const Rows& R, bool local, int& rem, int& c0, int& r0, int& n, int& p0,
+                                          int& tpc, int& clo, int& nch) {
+  for (int b = 0; b < R.B;) {
+    const int a = R.seq[b], na = R.seq[b + 1] - a;
+    if (na <= 0 || R.pos[a] < 0) {
+      ++b;
+      continue;
+    }
+    const int sl = R.slot[a];
+    int pe = R.pos[a + na - 1], pm = R.pos[a], e = b + 1;
+    const int tp = dec_tpc<Pol>(local, pe);
+    for (; e < R.B; ++e) {
+      const int a2 = R.seq[e], n2 = R.seq[e + 1] - a2;
+      if (n2 <= 0 || R.pos[a2] < 0 || R.slot[a2] != sl) break;
+      const int pe2 = R.pos[a2 + n2 - 1];
+      if (dec_tpc<Pol>(local, pe2) != tp) break;
+      pe = max(pe, pe2), pm = min(pm, R.pos[a2]);
+    }
+    const int ng = R.seq[e] - a, cl = dec_clo<Pol>(local, pm, tp), nc = (pe / Pol::kTile) / tp - cl + 1;
+    const int items = (Pol::kG * ng + RT - 1) / RT * Pol::kKvH * nc;
+    if (rem < items) {
+      c0 = b, r0 = a, n = ng, p0 = pm, tpc = tp, clo = cl, nch = nc;
+      return true;
+    }
+    rem -= items;
+    b = e;
+  }
+  return false;
+}
+
 // a row's two half states (first, second) → the chunk's M, L and each half's o weight (a half without a key: l = 0)
 __device__ __forceinline__ void half_merge(float m0, float l0, float m1, float l1, float& M, float& L, float& w0,
                                            float& w1) {
@@ -229,7 +292,9 @@ __global__ void __launch_bounds__(NW * 32, core_per_sm(NW, PF)) core_k(typename 
   uint32_t* Gs = reinterpret_cast<uint32_t*>(sm + NST * SM::kStage + SM::kConv + warp * SM::kWarp);
   bool waited = true;
   const int pv = A.pv;
-  const bool PRE = PDL && (pv & 1);
+  constexpr bool TREE = !PF && tree_of<Pol>::v;  // decode-kind tree groups (above; no early loads)
+  static_assert(!TREE || (!REL && Pol::kDecPf == 0), "tree groups: no relative bias, no L2 prefetch ahead");
+  const bool PRE = PDL && (pv & 1) && !TREE;
   if (PRE) gk::pdl_launch(), waited = false;
   else if constexpr (PDL) p380::enter();
   const auto& R = A.R;
@@ -240,6 +305,9 @@ __global__ void __launch_bounds__(NW * 32, core_per_sm(NW, PF)) core_k(typename 
     // ---- the item: sequence b, row tile rt, KV head g, chunk c ----
     int b, rem = it, r0 = 0, n = 0, p0 = 0, tpc = 1, clo = 0, nch = 1;
     bool found = false;
+    int tc0 = 0;  // TREE: the group's first chain
+    if constexpr (TREE) found = tree_find<Pol, RT>(R, local, rem, tc0, r0, n, p0, tpc, clo, nch);
+    else
     for (b = 0; b < R.B; ++b) {
       r0 = R.seq[b], n = R.seq[b + 1] - r0;
       if (n <= 0) continue;
@@ -270,14 +338,38 @@ __global__ void __launch_bounds__(NW * 32, core_per_sm(NW, PF)) core_k(typename 
       g = rem % kKvH, c = (rem / kKvH) % nch, rt = rem / kKvH / nch;
     }
     const int RT0 = rt * RT, RTe = min(RT0 + RT, kG * n);
-    const int Pf = p0 + RT0 / kG, Pl = p0 + (RTe - 1) / kG;
+    int Pf = p0 + RT0 / kG, Pl = p0 + (RTe - 1) / kG;
+    int cA = 0, nK = 1;  // TREE: the row tile's chains cA … cA + nK − 1 (its rows' positions: Pf … Pl)
+    if constexpr (TREE) {
+      Pf = INT_MAX, Pl = -1;
+      for (int r = r0 + RT0 / kG; r <= r0 + (RTe - 1) / kG; ++r) Pf = min(Pf, R.pos[r]), Pl = max(Pl, R.pos[r]);
+      cA = chain_from(R, tc0, r0 + RT0 / kG);
+      nK = chain_from(R, cA, r0 + (RTe - 1) / kG) - cA + 1;
+    }
     const int lo = local ? max(0, Pf - (Pol::kWindow - 1)) : 0, hi = Pl;
     int ta = lo / TN, tb = hi / TN;
     if (!PF) {  // chunk ca: keys of 64-key units ca·tpc … (ca + 1)·tpc − 1
       const int ca = clo + c;
       ta = max(ta, ca * tpc * TPU), tb = min(tb, (ca + 1) * tpc * TPU - 1);
     }
-    const int ntl = tb - ta + 1;
+    int ntl = tb - ta + 1;
+    // TREE's virtual tiles: ta … ta + vS − 1 shared, then chain cA + k's tiles vz … vz + vL − 1 (k = 0 … nK − 1)
+    int vS = ntl, vz = 0, vL = 0;
+    if constexpr (TREE) {
+      const int tz = max(p0 / TN, ta);
+      if (tz <= tb) vS = tz - ta, vz = tz, vL = tb - tz + 1, ntl = vS + nK * vL;
+    }
+    // virtual tile i → its tile, its chain − cA in kc (−1: shared)
+    auto vt = [&](int i, int& kc) {
+      if (!TREE || i < vS) {
+        kc = -1;
+        return ta + i;
+      }
+      const int u = i - vS;
+      kc = u / vL;
+      return vz + u - kc * vL;
+    };
+    (void)vt;
     // decode-kind halves (kDecSplit): the second half's first tile (INT_MAX: no halves)
     int t1 = INT_MAX;
     if constexpr (!PF && split_of<Pol>::v != 0) {
@@ -289,20 +381,39 @@ __global__ void __launch_bounds__(NW * 32, core_per_sm(NW, PF)) core_k(typename 
     const int wr0 = RT0 + 16 * warp;
     const bool wact = wr0 < RTe;
     const int wrl = min(wr0 + 15, RTe - 1);
-    const int twf = p0 + wr0 / kG, twl = p0 + wrl / kG;
+    int twf = p0 + wr0 / kG, twl = p0 + wrl / kG;
     const int rowA = wr0 + g8, rowB = rowA + 8;
     const bool vA = wact && rowA < RTe, vB = wact && rowB < RTe;
-    const int tA = vA ? p0 + rowA / kG : twf, tB = vB ? p0 + rowB / kG : twf;
+    int tA = vA ? p0 + rowA / kG : twf, tB = vB ? p0 + rowB / kG : twf;
+    // TREE: the warp's token (its 16 rows), its chain − cA, that chain's chunks; the virtual tile of its second half
+    int wk = 0, wclo = clo, wnch = nch, ih = INT_MAX;
+    if constexpr (TREE) {
+      if (wact) {
+        const int tok = r0 + wr0 / kG, wc = chain_from(R, cA, tok);
+        const int pc = R.pos[R.seq[wc]], pe = R.pos[R.seq[wc + 1] - 1];
+        wk = wc - cA, wclo = dec_clo<Pol>(local, pc, tpc), wnch = (pe / Pol::kTile) / tpc - wclo + 1;
+        twf = twl = tA = tB = R.pos[tok];
+      }
+      if (t1 != INT_MAX && t1 <= tb) ih = vL == 0 || t1 < vz ? t1 - ta : vS + wk * vL + (t1 - vz);
+    }
     float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.f, 0.f}, O[16][4];
 #pragma unroll
     for (int i = 0; i < 16; ++i) O[i][0] = O[i][1] = O[i][2] = O[i][3] = 0.f;
     bool hset = false;  // decode-kind halves: the first half's state in the stash (the second half started)
 
     // ---- tile loads (cp.async; keys outside [lo, hi] zero-filled) ----
-    auto load = [&](int tile, int st) {
+    auto load = [&](int tile, int st, int kc = -1) {
       constexpr int PPK = REC ? 9 : FP8 ? 16 : 32;  // 16-byte pieces of a key (K then V; INT4 / NVFP4: 4 K, 4 V, the scales)
       const int j0 = tile * TN;
       uint8_t* base = stg + st * SM::kStage;
+      // TREE: chain cA + kc's keys (kc ≥ 0) — from its first position pk at kvw row rk + j − pk, none past its last
+      int rk = 0, pk = INT_MAX, hk = hi;
+      if constexpr (TREE) {
+        if (kc >= 0) {
+          rk = R.seq[cA + kc], pk = R.pos[rk], hk = min(hi, R.pos[R.seq[cA + kc + 1] - 1]);
+        }
+      }
+      (void)rk, (void)pk, (void)hk;
       // P2902: the tile's keys lie on page j0 / page_rows and maybe the next one (when TN ≤ page_rows; ratio 1)
       const bool pa = (pv & 8) && !local && A.kv.pages.page_rows >= TN;
       const uint8_t *pg0 = nullptr, *pg1 = nullptr;
@@ -318,11 +429,11 @@ __global__ void __launch_bounds__(NW * 32, core_per_sm(NW, PF)) core_k(typename 
       for (int p = tid; p < TN * PPK; p += NW * 32) {
         const int key = p / PPK, q = p % PPK, isv = REC ? q >= 4 : q >= PPK / 2, c16 = REC ? q & 3 : q % (PPK / 2);
         const int j = j0 + key;
-        const bool ok = j >= lo && j <= hi;
+        const bool ok = j >= lo && j <= (TREE ? hk : hi);
         const uint8_t* src = reinterpret_cast<const uint8_t*>(A.q);
         if (ok) {
           const uint8_t* rp;
-          if (A.kvw && j >= p0) rp = A.kvw + (long)(r0 + j - p0) * RB;
+          if (TREE ? j >= pk : A.kvw && j >= p0) rp = TREE ? A.kvw + (long)(rk + j - pk) * RB : A.kvw + (long)(r0 + j - p0) * RB;
           else if (pa) {
             const int e = off0 + key;
             rp = e < prw ? pg0 + (long)e * RB : pg1 + (long)(e - prw) * RB;
@@ -400,7 +511,11 @@ __global__ void __launch_bounds__(NW * 32, core_per_sm(NW, PF)) core_k(typename 
 #pragma unroll
     for (int i = 0; i < NST - 1; ++i) {
       if (i < issued) continue;
-      if (i < ntl) load(ta + i, i);
+      if (i < ntl) {
+        int kc;
+        const int T = vt(i, kc);
+        load(T, i, kc);
+      }
       gk::cp_commit();
     }
     for (int i = 0; i < ntl; ++i) {
@@ -408,7 +523,7 @@ __global__ void __launch_bounds__(NW * 32, core_per_sm(NW, PF)) core_k(typename 
         // (at the loop's head: no branch inside the tile's body) the second half from (−inf, 0, 0) — tile i − 1's P·V
         // ended the first, tile i's softmax comes below
         // (a warp without rows: nothing to keep — its state stays empty, no row of it is written)
-        if (ta + i == t1 && wact) {
+        if ((TREE ? i == ih : ta + i == t1) && wact) {
           half_put(reinterpret_cast<float4*>(A.px) + size_t(blockIdx.x) * blockDim.x + tid,
                    size_t(gridDim.x) * blockDim.x, m, l, O);
           hset = true;
@@ -463,16 +578,22 @@ __global__ void __launch_bounds__(NW * 32, core_per_sm(NW, PF)) core_k(typename 
       }
       {
         const int nx = i + NST - 1;
-        if (nx < ntl) load(ta + nx, nx % NST);
+        if (nx < ntl) {
+          int kc;
+          const int T = vt(nx, kc);
+          load(T, nx % NST, kc);
+        }
         gk::cp_commit();
         if constexpr (kPf > 0) prefetch(ta + nx + kPf);
       }
       if constexpr (KF != kFmtBf16) __syncthreads();  // the converted rows (bf16: the stage itself, visible already)
       const uint8_t* Kb = KF != kFmtBf16 ? kvb : stg + st * SM::kStage;
       const uint8_t* Vb = Kb + TN * 256;
-      const int j0 = (ta + i) * TN;
-      // a tile where none of the warp's rows sees a key is an exact no-op: skipped
+      int kv_ = -1;
+      const int j0 = vt(i, kv_) * TN;
+      // a tile where none of the warp's rows sees a key is an exact no-op: skipped (TREE: another chain's tile too)
       if (!wact || j0 > twl || (local && j0 + TN - 1 < twf - (Pol::kWindow - 1))) continue;
+      if (TREE && kv_ >= 0 && kv_ != wk) continue;
 
       // S = q · kᵀ (16 rows × TN keys), k-steps in order
       float S[NT][4];
@@ -628,7 +749,9 @@ __global__ void __launch_bounds__(NW * 32, core_per_sm(NW, PF)) core_k(typename 
       if (PF) {
         Pol::pf_out(A, O, m[hr], l[hr], hr, srow, qh, t4);
       } else {
-        const long idx = ((long)c * R.M + srow) * kQH + qh;
+        const int cw = TREE ? clo + c - wclo : c;  // (TREE: the warp's chain's chunk index; only its chunks)
+        if (TREE && (cw < 0 || cw >= wnch)) continue;
+        const long idx = ((long)cw * R.M + srow) * kQH + qh;
         float* op = A.po + idx * kHd;
 #pragma unroll
         for (int dt = 0; dt < 16; ++dt)

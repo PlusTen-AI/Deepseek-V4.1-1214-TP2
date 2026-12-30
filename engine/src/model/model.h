@@ -26,6 +26,7 @@
 #pragma once
 #include <atomic>
 #include <functional>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -82,6 +83,15 @@ struct EngineCfg {
   bool pf_fp8 = false;
 };
 
+// P760 ar_zc: a decode all-reduce of ar_'s rows whose partial its producer op wrote into the zero-copy slot `own` as
+// [M][5120] (one part; model.cc ZarComm, the program's PComm: the plan's all-reduce of `buf` then issues nothing; the
+// reader — attn.y / ffn.y — takes the sum). stage 0 none, 1 produced, 2 its all-reduce reached
+struct ZarState {
+  int stage = 0, M = 0, layer = -1;
+  const float* buf = nullptr;
+  float* own = nullptr;
+};
+
 class Engine {
  public:
   static constexpr int kEngHostSets = 3;  // the Engram's host id / segment sets (see emap_ below)
@@ -123,7 +133,17 @@ class Engine {
   bool ckpt_save(int slot, int id);  // (P4630: a slot left open saves nothing — false, the buffer emptied)
   long ckpt_restore(int slot, int id);
   long ckpt_share(int dst, int id);
-  void ckpt_drop(int id) { cache_->ckpt_drop(id); }
+  void ckpt_drop(int id) { last_.erase(id), cache_->ckpt_drop(id); }
+  // server.checkpoint_resend (the binding's *opt* last_save / last_load): right after a LAST step that ended slot's
+  // prompt at L (its logit row the step's default one, no step since), the slot's state at L — every cache and state
+  // as the step left them, ckpt_save at the history (an odd L too: the open group's record is in the state page it
+  // copies) — into buffer id, and that row's head input (the final norm's output, [5120] bf16) on the host beside it →
+  // false: buffer id empty. last_load: buffer id restored into slot (ckpt_restore) and logit row 0 made again by the
+  // step's head op on that row (head(): the dec chain, a row's bits whatever the step's rows; then head_gather and
+  // the logit_bias / tok_lp tail) — so spec_begin(slot, …, lrow 0) draws the first token and drafts (DSpark: q.last
+  // and the rings, restored) as after the cold read's LAST step → L, or −1 (nothing changed)
+  bool last_save(int slot, int id);
+  long last_load(int slot, int id);
   long ckpt_pos(int id) const { return cache_->ckpt_pos(id); }
   int ckpt_slot(int id) const { return cache_->ckpt_slot(id); }
   size_t ckpt_need(long q) const { return cache_->ckpt_need(q); }
@@ -240,6 +260,7 @@ class Engine {
  private:
   EngineCfg c_;
   std::unique_ptr<Weights> w_;
+  std::unique_ptr<Weights> peer_;  // P4960: the peer rank's table while the layers load (null after)
   std::unique_ptr<Comm> comm_;
   std::unique_ptr<PComm> pc_;
   cudaStream_t s_ = nullptr;
@@ -297,6 +318,11 @@ class Engine {
   idxsel::Cand* blk_ = nullptr;  // layer 20's candidate blocks [R][2048] (read by 24 … 36)
   float2 *cs_win_ = nullptr, *cs_cmp_ = nullptr, *cs_grp_ = nullptr;  // the step's RoPE tables [R][32]
   float *ar_ = nullptr, *sd_ = nullptr;  // fp32 partials [R][5120]: attention out / MoE out (+ shared), the shared w2
+  // P760 ar_zc (decode kinds): the attention's / the MoE's partial rows in zero-copy memory (Comm::zar_*: no staging copy;
+  // the sum taken by attn.y / ffn.y) — two slots [2][dec_rows_][5120] fp32 (consecutive calls alternate: a partial is
+  // rewritten only after a later call); null: not allocated (the patch off at start, or no region)
+  float* arz_ = nullptr;
+  ZarState zar_;                 // the open call (model.cc ZarComm: the plan's all-reduce of ar_ becomes nothing)
   bf16 *sg_ = nullptr, *su_ = nullptr, *sa_ = nullptr;  // the shared expert's g / u / activation [R][1152]
   bf16* hl_ = nullptr;           // the head's rows [LR][5120]
   bf16* mh_ = nullptr;           // the drafter's main_hidden [R][15360] (null: no drafter)
@@ -350,6 +376,13 @@ class Engine {
   std::vector<int> tlb_;         // P4618: the tail's lane bounds this step ({0, M − 640, M}; empty: the step's lanes)
   std::vector<int> pos_, slot_, ss_, lmax_;
   std::vector<long> hist_;
+  // server.checkpoint_resend: the last step's slots by logit row when it was a LAST step with the default rows (each
+  // sequence's last; empty otherwise) — hl_ row b is slot lslot_[b]'s; buffer id → (its position L, that row's head
+  // input on the host), gone when the buffer is saved over or dropped through this class
+  std::vector<int> lslot_;
+  int* agree_buf_ = nullptr;  // P816 (target().agree): [world + 1][slots · logit_rows] ints — gathered, then this rank's
+  long agree_warn_ = 0;       // P816: rounds whose ranks' values differed (the hook's warn lines)
+  std::map<int, std::pair<long, std::vector<bf16>>> last_;
   std::vector<int> vslots_, vp0_, vn_, vr0_;  // the last decode-kind step's sequences (commit)
   std::vector<std::vector<int32_t>> tok_;     // each slot's token history (Engram n-grams; ckpt restore / share)
   std::vector<std::vector<uint8_t>> live_;    // … and its positions' Engram liveness (0: an image position)
@@ -386,9 +419,10 @@ class Engine {
 
   void load();
   void load_layer(int i);
-  Exl3Lin load_exl3(const std::string& key, int in, int out);
+  // (w: another rank's table — P4960's peer slices; null: this rank's w_)
+  Exl3Lin load_exl3(const std::string& key, int in, int out, const Weights* w = nullptr);
   template <class T>
-  T* dev_upload(const std::string& name, size_t expect_bytes);
+  T* dev_upload(const std::string& name, size_t expect_bytes, const Weights* w = nullptr);
   void* dev_alloc(size_t bytes);
   void engram_init();
   void engram_submit(const std::vector<int>& ids, const std::vector<int>& slot, const std::vector<int>& ss);

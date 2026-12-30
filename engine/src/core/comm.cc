@@ -542,10 +542,12 @@ void Comm::ag_flat(const void* send, void* recv, size_t bytes, ncclDataType_t t,
 // P075: a plain collective runs on s unless asynchronous ones of its channel are outstanding (then through that
 // channel's comm stream, s waits). One channel (the default): the channel is 0 for every call — as before
 void Comm::issue(cudaStream_t s, const std::function<void(cudaStream_t)>& f, char kind, size_t bytes, int ch) {
+  zar_free("a collective");  // (P760)
   if (!n_ch_[ch]) return f(s);
   join(issue_async(s, f, kind, bytes, ch), s);
 }
 int Comm::issue_async(cudaStream_t s, const std::function<void(cudaStream_t)>& f, char kind, size_t bytes, int ch) {
+  zar_free("an asynchronous collective");  // (P760)
   if (world_ == 1 || (!n_open_ && !patch::on(patch::ar_lanes))) {  // patch off (world 1: always): the plain call on s
     f(s);
     return -1;
@@ -765,6 +767,42 @@ int Comm::put_async(const ZcPut* p, int np, cudaStream_t s) {
   CT('z', put_bytes(p, np));
   std::vector<ZcPut> v(p, p + np);
   return issue_async(s, [=](cudaStream_t x) { rd_->put(v.data(), np, x); }, 'Z', put_bytes(p, np));
+}
+
+// P760 (comm.h): the transport's calls (kernels/comm/rdma_ar.h) — a call open from its first post to its take
+void Comm::zar_free(const char* what) const {
+  if (zar_parts_) qlog::fail("comm", "P760: %s issued while a zero-copy all-reduce is open (its take first)", what);
+}
+bool Comm::zar_ok(const float* own, int M, int N, int parts) const {
+  const RdmaAR* r = world_ == 2 && use_rdma() ? rdma_ar() : nullptr;
+  return r && r->zar_ok(own, M, N, parts);
+}
+void Comm::zar_post(const float* own, int M, int N, int parts, int part, cudaStream_t s) {
+  CT('Q', size_t(std::max(M, 0)) * size_t(std::max(N, 0)) * 4 / size_t(std::max(parts, 1)));
+  if (part == 0) {
+    zar_free("zar_post part 0");
+    if (n_open_) qlog::fail("comm", "P760: a zero-copy all-reduce begun while %d asynchronous collectives are "
+                                    "outstanding (join them first)", n_open_);
+    zar_parts_ = parts, zar_next_ = 0;
+  }
+  if (!zar_ok(own, M, N, parts) || zar_parts_ != parts || zar_next_ != part || part >= parts - 1)
+    qlog::fail("comm", "P760: zar_post part %d of %d (open: %d parts, next %d)", part, parts, zar_parts_, zar_next_);
+  rdma_ar()->zar_post(own, M, N, parts, part, s);
+  zar_next_ = part + 1;
+}
+void Comm::zar_take(const float* own, int M, int N, int parts, bf16* y, long ldy, float* y32, long ldy32,
+                    cudaStream_t s) {
+  CT('K', size_t(std::max(M, 0)) * size_t(std::max(N, 0)) * 4 / size_t(std::max(parts, 1)));
+  if (parts == 1) {
+    zar_free("zar_take");
+    if (n_open_) qlog::fail("comm", "P760: a zero-copy all-reduce begun while %d asynchronous collectives are "
+                                    "outstanding (join them first)", n_open_);
+  } else if (zar_parts_ != parts || zar_next_ != parts - 1) {
+    qlog::fail("comm", "P760: zar_take of %d parts (open: %d parts, next %d)", parts, zar_parts_, zar_next_);
+  }
+  if (!zar_ok(own, M, N, parts)) qlog::fail("comm", "P760: zar_take of a call zar_ok refuses");
+  rdma_ar()->zar_take(own, M, N, parts, y, ldy, y32, ldy32, s);
+  zar_parts_ = 0, zar_next_ = 0;
 }
 
 void Comm::barrier(cudaStream_t s) {

@@ -70,7 +70,7 @@ SERVE = os.environ.get(names.env("CONTAINER")) or names.CONTAINER  # model-tp<no
 DEV = SERVE.endswith("-dev")
 PASS_ENV = (names.env("RDMA_INIT"), names.env("RDMA_TIMEOUT_S"), names.env("SYNC"), "CUDA_LAUNCH_BLOCKING",
             "NCCL_DEBUG", names.env("RDMA_CPU"), names.env("RING_CPU"), names.env("RING_BOOT_S"),
-            names.env("RING_BLOCKS"))  # if set here
+            names.env("RING_BLOCKS"), names.env("LR_NO_FETCH"))  # if set here (LR_NO_FETCH: server/lrbuild.py)
 SYNC_EXCLUDE = (".git", ".claude", ".venv", "__pycache__", ".DS_Store", "results/raw", "build")
 SCREEN = r"^(.\[36m)?\[[^]]+\]"  # the `[tag] line` screen lines in a container log
 KEEP_DAYS = 7  # a run's saved logs (rank<R>-, timing-, http-, build<R>-<time>.log) are removed after this many days

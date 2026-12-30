@@ -44,7 +44,13 @@ chunk = 8192
 # requests wait, then 503), memory_hard_floor_gib 2 (503 at once, no new step graphs; and the start's post-load check:
 # MemAvailable after the pool − the step graphs up to model.graph_cap − 0.2 rank 0's HTTP process − 0.5 dip ≥ 2, each
 # rank). The steady state then (graphs at the cap 128: (128 − 24) × ~15 MiB ≈ 1.55 GiB; rank 0 + 0.2): A–B ~5.1 / 5.3,
-# C–D ~3.5 / 3.8 GiB — above the admission floor (Mia's shape: admission 3.5, hard 2.0 — ours: 3 / 2)
+# C–D ~3.5 / 3.8 GiB — above the admission floor (Mia's shape: admission 3.5, hard 2.0 — ours: 3 / 2).
+# 12-30, 8 slots (common 1.6.41): the warm-up captures 48 graphs (~14–16 MiB each: 0.65–0.75 GiB a rank, measured C–D
+# 1.0.27 / 1.0.28), the check projects 80 more to the cap — 2.0 + 0.2 + 0.5 + ~1.2 ≈ 3.9 GiB after the pool. On A–B the
+# pool stops at kv_pool_gib with more left; on C–D this reserve sizes it and left ~0.1 GiB over the check (1.0.28's first
+# C–D start: rank 0's warm-up drop 1.04 GiB → refused at 1.95). Since 12-30 the engine takes the ranks' smallest
+# warm-up drop for the graphs and leaves at least the check's own takes + its floor + 0.1 (model.cc kv_pool_init): the
+# pool, not the start, gives way where memory_free_gib is short
 kv_pool_gib = 1.74
 memory_free_gib = 4
 memory_floor_gib = 3
@@ -56,11 +62,16 @@ memory_hard_floor_gib = 2.0
 # 8,192-row chunks otherwise); a reply that finds the pool full pauses and the newest request is preempted and read
 # again (pool_full; a request with images is not preempted — common scheduler). Same output (only the calls change).
 # prompts read together share prefill calls (prefill_pack: the engine gives a row the same bits whatever rows share its
-# step — checked packed vs alone through the server) and on an idle server a new prompt's first read
-# waits until 40 ms after it came (prefill_gather_idle_ms): a burst shares one fill and one
-# LAST step; a lone request waits the 40 ms; nothing while anything decodes. Same output (only the calls change)
+# step — checked packed vs alone through the server). A burst's prompts in one read: the HTTP front makes one prompt
+# after another, so a burst's first is placed before the others' handlers run — prefill_gather_idle_ms 3 holds an
+# idle server's first read that long for them (a lone request waits it too), prefill_gather_ms 30 then holds it while a
+# request the front is making could still join (a lone request does not wait for that); Flash's form. 12-30 C–D (one
+# load each, server first token, ms — results/runs/2026-12-29-dsv41-spd/ttft): idle 40 (before) x1 222 · x2 297 / 297
+# · x4 373 × 4; idle 0 x1 183 · x2 184 / 402 · x4 184 / 561 × 3; idle 3 + gather 30 x1 187 · x2 256 / 256 · x4 326 × 4.
+# Same output (only the calls change)
 prefill_pack = true
-prefill_gather_idle_ms = 40
+prefill_gather_idle_ms = 3
+prefill_gather_ms = 30
 # P146's planned checkpoint 1,024 tokens before a prompt's end is saved inside the prefill step that reads past it
 # (serve.toml server.checkpoint_inside; the binding's fill_ckpt, model.h ckpt_inside: d's replay triangle and the
 # step's in one range, every byte of the checkpoint and of the slot's state after the step the split steps' — checked
@@ -72,6 +83,14 @@ prefill_gather_idle_ms = 40
 # bitwise against fill_ckpt + the 2-row step, engine/tests/ckpt_inside_check.py). Same output
 checkpoint_inside = true
 checkpoint_last = true
+# the same prompt sent again (a retry, a regenerated reply, a client's warm-up — sparkDash's decode bench sends its
+# prompt once before the waves): its state right after its LAST step and that step's logit row are kept in a checkpoint
+# of their own (serve.toml server.checkpoint_resend; the binding's last_save / last_load, model.h: ckpt_save at the
+# prompt's end — an odd end too, its open compressor group's record is in the state page the checkpoint copies — and
+# the row's head input, the head run again on it at the restore); the resent prompt draws its first token and drafts
+# from that row with no prompt step (engine/tests/resend_check.py: logit row, first token, drafts and the next decode
+# step bitwise = the cold read's — 43 / 50 / 4,801 rows, and two prompts of one packed LAST step). Same output
+checkpoint_resend = true
 prefill_shortest = 8
 decode_chunk = 4096
 decode_rounds = 1

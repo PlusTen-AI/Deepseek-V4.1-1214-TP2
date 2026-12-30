@@ -115,6 +115,10 @@ struct Args {
   const uint8_t* pb;          // P013: row bases
   const uint32_t *xo, *xe;    // P013: per tile exception offsets, exceptions
   float mr = 0.f, mg = 0.f;   // kNvMu: the block factor's multiplier / divisor (nv_mr, nv_mg)
+  // P840 cert_head (lin_forward_f32_tiles / _gated; LIST 1 / 2 instances only): the CTA's 16-row tiles from tl[blockIdx.x
+  // · 4 + warp] while blockIdx.x · 4 < *tcnt (LIST 1), or the whole call only if *gate == gval (LIST 2)
+  const int *tl = nullptr, *tcnt = nullptr, *gate = nullptr;
+  int gval = 0;
 };
 
 __device__ __forceinline__ void cp16(void* dst, const void* src) {
@@ -165,24 +169,36 @@ __device__ __forceinline__ void dq4(uint32_t u, float sc, uint32_t& lo, uint32_t
 // the wait, the activation after them by cp.async, every stage's activation its own commit group (the first one also
 // holds all those weights), so each stage's data still lands before its iteration's cp_wait.
 // Either: the same shared-memory contents, the same MMAs — same bits.
-template <int FMT, int NT, bool F32, class C, int CK, int PDL = 0>
+// LIST (P840 cert_head, PDL 0 only): 1 — the CTA's four 16-row tiles are a.tl[blockIdx.x · 4 + i] (a list of tiles of
+// the matrix, each computed exactly as in the plain launch: the same operands, chains and split sums), CTAs past *a.tcnt
+// exit at once; 2 — the plain launch, every CTA exiting at once unless *a.gate == a.gval. Instances LIST 0 unchanged.
+template <int FMT, int NT, bool F32, class C, int CK, int PDL = 0, int LIST = 0>
 __global__ void __launch_bounds__(kThreads) lin_kernel(Args a) {
   constexpr int TB = Fmt<FMT>::TB;
   extern __shared__ __align__(16) uint8_t sm[];
+  if constexpr (LIST == 2)
+    if (*a.gate != a.gval) return;
+  if constexpr (LIST == 1)
+    if (int(blockIdx.x) * kWarps >= *a.tcnt) return;
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
   const int S = gridDim.y, kb0 = blockIdx.y * a.kb_split, nch = a.kb_split / CK;
   const size_t tile0 = size_t(blockIdx.x) * kWarps;
+  // the matrix tile of the CTA's i-th tile slot (LIST 1: from the list)
+  auto tileof = [&](int i) -> size_t {
+    if constexpr (LIST == 1) return size_t(__ldg(a.tl + blockIdx.x * kWarps + i));
+    else return tile0 + size_t(i);
+  };
 
   auto load_w = [&](int c, int buf) {
     uint8_t* st = sm + buf * C::STAGE;
     const int kb = kb0 + c * CK;
 #pragma unroll
     for (int p = tid; p < C::WST / 16; p += kThreads)  // tile p/PT: CK·TB contiguous bytes
-      cp16(st + p * 16, a.w + ((tile0 + p / C::PT) * a.KB + kb) * TB + (p % C::PT) * 16);
+      cp16(st + p * 16, a.w + (tileof(p / C::PT) * a.KB + kb) * TB + (p % C::PT) * 16);
     if (C::SST > 0 && tid < C::SST / 16) {  // PB 16-B pieces per (tile, block): tile tid/(CK·PB), block kb + …
       constexpr int PB = Fmt<FMT>::SB / 16;
       const int tl = tid / (CK * PB), rm = tid % (CK * PB);
-      cp16(st + C::WST + tid * 16, a.s + ((tile0 + tl) * a.KB + kb + rm / PB) * Fmt<FMT>::SB + (rm % PB) * 16);
+      cp16(st + C::WST + tid * 16, a.s + (tileof(tl) * a.KB + kb + rm / PB) * Fmt<FMT>::SB + (rm % PB) * 16);
     }
   };
   // activation pieces of a stage: cp.async (zero-filled past M), or (SYNC) plain loads / stores of the same bytes
@@ -212,7 +228,7 @@ __global__ void __launch_bounds__(kThreads) lin_kernel(Args a) {
   [[maybe_unused]] uint32_t bb0 = 0, bb1 = 0;  // P013: window bases of rows g, g+8 (× 0x01010101)
   [[maybe_unused]] p013::Exc ex;               // P013: this warp's tile's exceptions
   if constexpr (FMT == kPack12) {
-    const int T = int(tile0) + warp;
+    const int T = int(tileof(warp));
     bb0 = a.pb[16 * T + g] * 0x01010101u, bb1 = a.pb[16 * T + g + 8] * 0x01010101u;
     ex.init(a.xo, a.xe, T, kb0, lane);
   }
@@ -367,9 +383,11 @@ __global__ void __launch_bounds__(kThreads) lin_kernel(Args a) {
       v = P[o];
     }
     if constexpr (FMT == WMat::NVFP4) v *= a.gs;
-    if (n0 + rr < a.N) {
-      if constexpr (F32) static_cast<float*>(a.y)[size_t(m) * a.N + n0 + rr] = v;
-      else static_cast<bf16*>(a.y)[size_t(m) * a.N + n0 + rr] = __float2bfloat16_rn(v);
+    int col = n0 + rr;
+    if constexpr (LIST == 1) col = int(tileof(rr >> 4)) * 16 + (rr & 15);
+    if (col < a.N) {
+      if constexpr (F32) static_cast<float*>(a.y)[size_t(m) * a.N + col] = v;
+      else static_cast<bf16*>(a.y)[size_t(m) * a.N + col] = __float2bfloat16_rn(v);
     }
   }
   if (S > 1) cl.sync();  // keep shared memory alive until every rank has read it
@@ -416,13 +434,70 @@ void launch(const Lin& L, const bf16* x, void* y, int M, cudaStream_t s) {
   CUDA_CHECK(cudaLaunchKernelEx(&cfg, lin_kernel<FMT, NT, F32, C, CK>, a));
 }
 
+// P840 cert_head: lin_kernel's LIST instances (fp32 out, PDL 0, the 48 KB budget; chunking is scheduling only) — mode 1
+// a tile list (grid max_tiles / 4), mode 2 the whole matrix gated
+template <int FMT, int NT, int CK, int LIST>
+void launch_sel(const Lin& L, const bf16* x, float* y, int M, const int* tl, const int* tcnt, int max_tiles,
+                const int* gate, int gval, cudaStream_t s) {
+  using C = Cfg<FMT, NT, CK, 48 * 1024>;
+  const uint8_t* w = FMT == kPack12 ? L.pk : static_cast<const uint8_t*>(L.w);
+  const int S = L.split;
+  Args a{w, L.s, x, y, M, L.n, L.k, L.k / 32, L.k / 32 / S, L.gs, L.pk_base, L.pk_xo, L.pk_x, nv_mr(L), nv_mg(L)};
+  a.tl = tl, a.tcnt = tcnt, a.gate = gate, a.gval = gval;
+  cudaLaunchConfig_t cfg = {};
+  cfg.gridDim = dim3(LIST == 1 ? max_tiles / kWarps : L.npad / kRows, S);
+  cfg.blockDim = dim3(kThreads);
+  cfg.dynamicSmemBytes = C::SMEM;
+  cfg.stream = s;
+  cudaLaunchAttribute at[1];
+  int na = 0;
+  if (S > 1) {
+    at[na].id = cudaLaunchAttributeClusterDimension;
+    at[na].val.clusterDim.x = 1, at[na].val.clusterDim.y = S, at[na].val.clusterDim.z = 1;
+    na++;
+  }
+  cfg.attrs = at;
+  cfg.numAttrs = na;
+  CUDA_CHECK(cudaLaunchKernelEx(&cfg, lin_kernel<FMT, NT, true, C, CK, 0, LIST>, a));
+}
+template <int FMT, int LIST>
+void sel_nt(const Lin& L, const bf16* x, float* y, int M, const int* tl, const int* tcnt, int max_tiles, const int* gate,
+            int gval, cudaStream_t s) {
+  constexpr int CK = Fmt<FMT>::CK;
+  const bool two = FMT == kPack12 && (L.k / 32 / L.split) % CK;  // (pick(): the chunk-2 form)
+#define PLUS_SEL(N)                                                                                     \
+  case N:                                                                                               \
+    return two ? launch_sel<FMT, N, 2, LIST>(L, x, y, M, tl, tcnt, max_tiles, gate, gval, s)            \
+               : launch_sel<FMT, N, CK, LIST>(L, x, y, M, tl, tcnt, max_tiles, gate, gval, s);
+  switch ((M + 7) / 8) {
+    PLUS_SEL(1) PLUS_SEL(2) PLUS_SEL(3) PLUS_SEL(4) PLUS_SEL(5) PLUS_SEL(6) PLUS_SEL(7) PLUS_SEL(8)
+  }
+#undef PLUS_SEL
+}
+template <int FMT, int NT, int CK>
+void set_smem_sel() {
+  using C = Cfg<FMT, NT, CK, 48 * 1024>;
+  CUDA_CHECK(cudaFuncSetAttribute(lin_kernel<FMT, NT, true, C, CK, 0, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM));
+  CUDA_CHECK(cudaFuncSetAttribute(lin_kernel<FMT, NT, true, C, CK, 0, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM));
+}
+template <int FMT, int... I>
+void set_smem_sel_fmt(std::integer_sequence<int, I...>) {
+  (set_smem_sel<FMT, I + 1, Fmt<FMT>::CK>(), ...);
+  if constexpr (FMT == kPack12) (set_smem_sel<FMT, I + 1, 2>(), ...);
+}
+
 #include "kernels/linear/linear_prefill.cuh"  // large-M path (big::forward)
 #include "kernels/linear/p004_gemm_tune.cuh"  // P004 gemm_tune: faster large-M path (p004::forward, same bits)
+#ifndef PLUS_LIN_TEST_FORMS  // (tests/bind/linear_tf.cu: P781's timing knockouts)
+#define PLUS_LIN_TEST_FORMS 0
+#endif
+#include "kernels/linear/p781_lin12_ws.cuh"  // P781 lin12_ws: P098's split-1 calls on warp-specialized tiles (same bits)
 #include "kernels/linear/p098_lin12_prefill.cuh"  // P098 lin12_prefill: large-M path over the 12-bit copy (same bits)
 #include "kernels/linear/int8_prefill.cuh"  // the INT8 copy's large-M path (i8p::forward, same bits)
 #include "kernels/linear/p114_lin_pair.cuh"  // P114 lin_pair / P115 lin_small / P772 lin_small64: small decode grids (same bits)
 #include "kernels/linear/p670_lin_parts.cuh"  // P670 lin_split_pf: large-M K-split shapes / same-input parts (same bits)
 #include "kernels/linear/p2924_lin_mid.cuh"  // P2924 lin_mid: NVFP4 at 17 … 256 rows, one balanced wave (same bits)
+#include "kernels/linear/p790_lin_glu_dec.cuh"  // P790 lin12_glu_dec: decode SwiGLU gate ‖ up + silu_mul, one launch (same bits)
 
 // Scheduling per M (measured on GB10): 48 KB per CTA (2 per SM) by default; for M > 16 with 97–144 CTAs, half-size
 // chunks in 32 KB so 3 CTAs fit per SM and the grid is resident in one wave (qkvz, qkv at M = 64: +7–18 %).
@@ -481,6 +556,7 @@ void init_kernels() {
     set_smem_fmt<kNvMu, false>(nts), set_smem_fmt<kNvMu, true>(nts);
     set_smem_fmt<kPack12, false>(nts), set_smem_fmt<kPack12, true>(nts);
     set_smem_fmt<kInt8, false>(nts), set_smem_fmt<kInt8, true>(nts);
+    set_smem_sel_fmt<kPack12>(nts), set_smem_sel_fmt<WMat::BF16>(nts);  // P840
     big::init();
     p004::init();
     p098::init();
@@ -488,6 +564,7 @@ void init_kernels() {
     p114::init();
     p670::init();
     mid::init();
+    p790::init();
     return true;
   }();
   (void)done;
@@ -554,6 +631,11 @@ void forward(const Lin& L, const bf16* x, void* y, int M, cudaStream_t s, LinCop
     const Lin* Ls[1] = {&L};
     void* ys[1] = {y};
     if (p114::takes(Ls, 1, M) && p114::warps_of(Ls, 1, M) < 4) return p114::forward_parts<F32>(Ls, ys, 1, x, M, s);
+  }
+  if (M <= 32 && patch::on(patch::lin_dec_w2) && p114::w2_takes(L)) {  // P791: two-warp CTAs (same bits)
+    const Lin* Ls[1] = {&L};
+    void* ys[1] = {y};
+    if (p114::takes(Ls, 1, M)) return p114::forward_parts<F32>(Ls, ys, 1, x, M, s, 2);
   }
   const bool only12 = L.pk && !L.w;  // P771 / P098: no bf16 copy — every M reads the 12-bit one
   if (M <= kDecodeRows && L.pk && (only12 || patch::on(patch::lin_pack12)))
@@ -875,6 +957,15 @@ void lin_forward_glu(const Lin& G, const Lin& U, const bf16* x, bf16* y, int M, 
                U.k, G.split, U.split, M);
   p098::forward_glu(G, U, x, y, M, s);  // P778
 }
+bool lin_glu_dec_takes(const Lin& G, const Lin& U, int M) { return p790::takes(G, U, M); }
+void lin_forward_glu_dec(const Lin& G, const Lin& U, const bf16* x, bf16* y, int M, cudaStream_t s) {
+  if (M <= 0) return;
+  if (!p790::takes(G, U, M))
+    qlog::fail("linear", "lin_forward_glu_dec: %d×%d / %d×%d split %d / %d at M %d not taken (lin_glu_dec_takes)", G.n,
+               G.k, U.n, U.k, G.split, U.split, M);
+  p790::forward(G, U, x, y, M, s);  // P790
+}
+void lin_glu_dec_warps(int w) { p790::g_warps = w; }
 void lin_forward_add(const Lin& L, const bf16* x, const bf16* add, bf16* y, int M, cudaStream_t s) {
   if (M <= 0) return;
   if (!lin_add_takes(L, M))
@@ -910,6 +1001,36 @@ void lin_forward_parts(const Lin* const* Ls, const bf16* const* xs, bf16* const*
   }
   for (int i = 0; i < n; i++) forward<false>(*Ls[i], xs[i], ys[i], M, s);
 }
+// P840 cert_head: the path lin_forward_f32 takes for the bf16 values at M ≤ 64 (12-bit copy or bf16 copy, the plain
+// decode kernel — not P115's one-warp grids), as a tile list or gated
+namespace {
+int sel_fmt(const Lin& L, int M) {
+  if (M < 1 || M > kDecodeRows || L.fmt != WMat::BF16 || L.nv_dec) return -1;
+  if (M <= p114::max_rows() && patch::on(patch::lin_small)) {
+    const Lin* Ls[1] = {&L};
+    if (p114::takes(Ls, 1, M) && p114::warps_of(Ls, 1, M) < 4) return -1;
+  }
+  if (L.pk && (!L.w || patch::on(patch::lin_pack12))) return kPack12;
+  return L.w ? int(WMat::BF16) : -1;
+}
+}  // namespace
+bool lin_sel_takes(const Lin& L, int M) {
+  init_kernels();
+  return sel_fmt(L, M) >= 0;
+}
+void lin_forward_f32_tiles(const Lin& L, const bf16* x, float* y, int M, const int* tl, const int* tcnt, int max_tiles,
+                           cudaStream_t s) {
+  const int f = sel_fmt(L, M);
+  if (f < 0 || max_tiles < kWarps || max_tiles % kWarps) qlog::fail("linear", "tiles: %d×%d at M %d (%d tiles) not taken", L.n, L.k, M, max_tiles);
+  if (f == kPack12) sel_nt<kPack12, 1>(L, x, y, M, tl, tcnt, max_tiles, nullptr, 0, s);
+  else sel_nt<WMat::BF16, 1>(L, x, y, M, tl, tcnt, max_tiles, nullptr, 0, s);
+}
+void lin_forward_f32_gated(const Lin& L, const bf16* x, float* y, int M, const int* gate, int gval, cudaStream_t s) {
+  const int f = sel_fmt(L, M);
+  if (f < 0) qlog::fail("linear", "gated: %d×%d at M %d not taken", L.n, L.k, M);
+  if (f == kPack12) sel_nt<kPack12, 2>(L, x, y, M, nullptr, nullptr, 0, gate, gval, s);
+  else sel_nt<WMat::BF16, 2>(L, x, y, M, nullptr, nullptr, 0, gate, gval, s);
+}
 void lin_p004_tile(int t) { p004::g_force = t; }
 void lin_mid_force(int c) { mid::g_force = c; }
 std::vector<std::vector<int>> lin_mid_cands(const Lin& L, int M, bool f32) {
@@ -924,6 +1045,8 @@ std::vector<std::vector<int>> lin_mid_cands(const Lin& L, int M, bool f32) {
   return out;
 }
 void lin_p098_tile(int t) { p098::g_force = t; }
+void lin_p781_test(int ko, int gm) { p781::g_ko = ko, p781::g_gm = gm; }
+void lin_p781_force(bool on) { p781::g_force_take = on; }
 void lin_q8_tile(int t) { i8p::g_force = t; }
 void lin_p114_warps(int w) { p114::g_warps = w; }
 

@@ -666,14 +666,15 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0, guide=None, v
     tlog = open("/work/results/serve/timing.log", "a")
 
     def timing(r):
-        """one line per request at its first streamed text: ms between the marks"""
+        """one line per request at its first streamed text: ms between the marks, and when its body began (epoch s: a
+        burst's arrival spread)"""
         th, d = getattr(r, "th", None), lambda a, b: f"{1e3 * (b - a):.0f}" if a and b else "-"
         if not th:
             return
         tlog.write(f"#{r.id} prompt {len(r.prompt):,} (reused {r.cached:,}{' ' + r.reuse if r.cached else ''}) · body {d(th[0], th[1])} · parse {d(th[1], th[2])} · "
                    f"render {d(th[2], th[3])} · tokenize {d(th[3], th[4])} · queued→placed {d(r.t0, r.t_place)} · "
                    f"placed→prefill done {d(r.t_place, r.t_pf)} · prefill done→first token {d(r.t_pf, r.t_first)} · "
-                   f"first token→SSE {d(r.t_first, r.t_sse)} · total {d(th[0], r.t_sse)} ms\n")
+                   f"first token→SSE {d(r.t_first, r.t_sse)} · total {d(th[0], r.t_sse)} ms · at {th[0]:.3f}\n")
         tlog.flush()
 
     def usage(r, n_out):

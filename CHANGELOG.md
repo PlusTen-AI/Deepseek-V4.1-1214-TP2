@@ -2,6 +2,14 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.0.29 — 2026-12-30
+- prompts: prefill experts, attention, indexer and mHC kernels (P4960–P4966, P4970–P4976): an 8,192-token chunk about 2,228 → 2,110 ms at position 0, bitwise.
+- decode: routed experts at 1.00–1.06× their byte floor (P4941–P4944), fused indexer passes (P4950, P4951), zero-copy attention / MoE partial sums (P760), L2 prefetch in the drafter and the attention core (P4994, P4996); bitwise.
+- first token: a resent prompt restores its last step (checkpoint_resend), bursts read in one step (prefill_gather_idle_ms 3, prefill_gather_ms 30): server first token x1 222 → 187 ms, retry 92 → 8, x4 373 → 326.
+- start: the post-load memory check takes the ranks' smaller warm-up drop and reserves its own need; served defaults start on lower-memory pairs (KV pool unchanged).
+- TP2: the ranks agree on each round's verify rows and drafts (common P816 spec_agree, on): a round where the two ranks' draft lengths differed could stop both ranks; replies unchanged when they agree.
+- common: the server clears a request's per-slot settings (logit_bias, log-probs, masks) before the client sees its end.
+
 ## 1.0.28 — 2026-12-30
 - common: Flash: experts beside the mixer, round-3 decode work, short-prompt first-token fixes, P3241 draft factor fetched from the drafter repo; common: A8 decode family and persistent workers (off by default)
 - image `dsv41-plus:7cf8afc4` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)

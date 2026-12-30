@@ -3,12 +3,16 @@
 // entries of 24 … 36: idxsel's two-level kernels k_blk0 / k_selc).
 #include "kernels/attn/indexer.h"
 
+#include <cooperative_groups.h>
+
 #include <algorithm>
 
 #include "core/log.h"
 #include "kernels/attn/csa_dev.cuh"
 #include "kernels/gemm/gemm_prim.cuh"
 #include "kernels/idxsel/idxsel.cuh"
+#include "kernels/idxsel/csel2.cuh"  // (P4963: k_t0x)
+#include "kernels/attn/p4963_idx_csel.cuh"
 #include "kernels/latent/keyfmt.cuh"
 #include "model/patches.h"
 
@@ -32,6 +36,7 @@ struct BlkRule {
 constexpr int kBlk = kCandBlock;                 // 8 entries a block
 constexpr int kCandEnt = kBlk * kCandBlocks;     // 16,384 candidate entries a row at most
 constexpr int kQRow = kIdxHeads * kIdxRowBytes;  // 2,176 B of queries a row
+int g_pfc_form = 0;  // P4964's score kernel (tests: 1 = k_score's grid; 0 = k_score_d)
 constexpr int kSelMinU = 16384;  // P4915 idx_pf_sel: the least entries (highest row) of a pass that takes the sampled bound
 static_assert(kIdxHeads == 32 && kIdxDim == 128 && kIdxRowBytes == 68, "32 index heads × 128, Fp4x32 rows");
 
@@ -233,6 +238,9 @@ void launch_score(const ScoreP& p, int chunks, cudaStream_t s) {
 // P4615 idx_dec: a decode-kind pass's scores (k_score_d) and selection (k_dsel)
 #include "kernels/attn/p4615_idx_dec.cuh"
 
+// P4950 idx_fuse: a decode-kind pass as one cluster launch from the raw query inputs
+#include "kernels/attn/p4950_idx_fused.cuh"
+
 // ---- the call's plan ---------------------------------------------------------------------------------------------------
 struct Plan {
   int U;          // entries of the highest row
@@ -274,6 +282,18 @@ void run(const IdxRun& a, int M, uint8_t* ws, size_t ws_bytes, cudaStream_t s) {
     idxsel::merge_final<R>(nullptr, 1, a.seqs, a.B, M, a.idx, a.cnt, false, s);
     return;
   }
+  // P4950 idx_fuse: the raw query inputs given, a decode-kind call in P4615's bounds — one launch (p4950_idx_fused.cuh)
+  if (a.qi && !a.prefill && M <= 64 && patch::on(patch::idx_dec) && patch::on(patch::idx_fuse)) {
+    const int ce = cand ? std::min(pl.U, kCandEnt) : pl.U;
+    if (ce <= kDselMax) {
+      const p4950::FP fp{a.qi, a.ldqi, a.wp, a.ldwp, a.cs, a.keys, a.key_stride, a.rows, RATIO, a.cand, a.ldc,
+                         a.blocks, a.idx, a.cnt, a.test_L, a.test_ldl};
+      if (cand) p4950::launch<true>(fp, M, ce, s);
+      else p4950::launch<false>(fp, M, ce, s);
+      return;
+    }
+  }
+  if (a.qi) idx_q_prep(a.qi, a.ldqi, a.wp, a.ldwp, a.rows, a.cs, M, a.q, s);  // (the caller left the queries to the pass)
   if (ws_bytes < pl.fixed + pl.per_row) qlog::fail("indexer", "workspace %zu B < one row (%zu B)", ws_bytes, pl.fixed + pl.per_row);
   const int P = int(std::min<size_t>(M, (ws_bytes - pl.fixed) / pl.per_row));
   Cand* cl = reinterpret_cast<Cand*>(ws);  // the rank lists [M][512]
@@ -296,6 +316,12 @@ void run(const IdxRun& a, int M, uint8_t* ws, size_t ws_bytes, cudaStream_t s) {
   // k_score_d, the selection by k_dsel straight into the final lists (no k_sel0 / k_selc, merge tree or merge_final)
   const int ce = cand ? std::min(pl.U, kCandEnt) : pl.U;
   const bool dec = !a.prefill && M <= 64 && ce <= kDselMax && patch::on(patch::idx_dec);
+  // P4964 idx_pf_cand: a prefill-kind candidate pass (layers 24 … 36 past 16K positions: P4916 takes the rest) by P4615's
+  // kernels in passes — its scores (k_score_d: a row group's tiles a CTA, the blocks' g in shared memory once, the next
+  // tile's keys ahead; g_pfc_form 1: k_score's grid) and k_dsel (a CTA a row: the radix over its ≤ 16,384 okeys, the
+  // final list) — the same scores, the same lists (P4615's equivalence), instead of k_score + select_cand + the merge
+  // tree + merge_final
+  const bool pfc = cand && a.prefill && !blocks && ce <= kDselMax && patch::on(patch::idx_pf_cand);
   // P4915 idx_pf_sel: a prefill-kind plain pass (no blocks) of ≥ kSelMinU entries — the sampled bound (HY4.1 P2114 /
   // P2110 / P2113 through idxsel k_t0s / k_csels): the sample's okeys (every st-th 64-entry page), T0 = its 512th key
   // level's lower edge (≤ the row's 512th key64 over all entries), the other entries scored keeping only key64 ≥ T0,
@@ -304,7 +330,7 @@ void run(const IdxRun& a, int M, uint8_t* ws, size_t ws_bytes, cudaStream_t s) {
   if (!cand && !blocks && !dec && a.prefill && pl.U >= kSelMinU && patch::on(patch::idx_pf) && patch::on(patch::idx_pf_sel)) {
     const int st = idxsel::sample_stride(pl.U);
     const int ldk = (idxsel::sample_count(pl.U, st) + 3) & ~3, ld = (pl.U + 3) & ~3;  // (16-byte rows: k_csels' loads)
-    const size_t per_row = size_t(ldk) * 4 + size_t(ld) * 8 + 16;
+    const size_t per_row = size_t(ldk) * 4 + size_t(ld) * 8 + 20;  // (+ P4963's smx)
     if (ws_bytes >= pl.fixed + 4096 + per_row) {
       const int P2 = int(std::min<size_t>(M, (ws_bytes - pl.fixed - 4096) / per_row));
       Cand* cl2 = reinterpret_cast<Cand*>(ws);
@@ -314,17 +340,25 @@ void run(const IdxRun& a, int M, uint8_t* ws, size_t ws_bytes, cudaStream_t s) {
       int* cg = reinterpret_cast<int*>(reinterpret_cast<uint8_t*>(ck) + al(size_t(P2) * ld * 4));
       uint64_t* T0 = reinterpret_cast<uint64_t*>(reinterpret_cast<uint8_t*>(cg) + al(size_t(P2) * ld * 4));
       int* cn = reinterpret_cast<int*>(reinterpret_cast<uint8_t*>(T0) + al(size_t(P2) * 8));
+      uint32_t* smx = reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(cn) + al(size_t(P2) * 4));  // (P4963)
+      const bool c512 = patch::on(patch::idx_pf_csel);  // P4963: k_t0x / k_csel512 (the same T0, candidates, lists)
       for (int r0 = 0; r0 < M; r0 += P2) {
         const int rows = std::min(P2, M - r0);
         ScoreP sp{a.q.q, a.q.w, a.keys, a.key_stride, a.rows, RATIO, nullptr, 0, nullptr, 0, nullptr, 0, nullptr, r0, rows};
         pf4613::SelP q;
         q.st = st, q.Lk = Lk, q.ldk = ldk, q.T0 = T0, q.cnt = cn, q.ck = ck, q.cg = cg, q.ld = ld;
         launch_score_pf<1>(sp, pl.U, s, q);
-        idxsel::k_t0s<R><<<rows, idxsel::kLvThreads, 0, s>>>(Lk, ldk, a.seqs, a.B, r0, 0, 1, st, T0, cn, ck, cg, ld, 1);
+        if (c512) idxsel::k_t0x<R><<<rows, idxsel::kLvThreads, 0, s>>>(Lk, ldk, a.seqs, a.B, r0, 0, 1, st, T0, cn, ck, cg,
+                                                                       ld, 1, smx);
+        else idxsel::k_t0s<R><<<rows, idxsel::kLvThreads, 0, s>>>(Lk, ldk, a.seqs, a.B, r0, 0, 1, st, T0, cn, ck, cg, ld, 1);
         CUDA_CHECK(cudaGetLastError());
         launch_score_pf<3>(sp, pl.U, s, q);
-        idxsel::k_csels<R><<<rows, idxsel::kLvThreads, 0, s>>>(ck, cg, ld, cn, a.seqs, a.B, r0, 0, 1,
-                                                                cl2 + (size_t)r0 * kCsaListLd);
+        if (c512)
+          idxsel::k_csel512<R><<<rows, idxsel::kLvThreads, 0, s>>>(ck, cg, ld, cn, T0, smx, a.seqs, a.B, r0, 0, 1,
+                                                                   cl2 + (size_t)r0 * kCsaListLd);
+        else
+          idxsel::k_csels<R><<<rows, idxsel::kLvThreads, 0, s>>>(ck, cg, ld, cn, a.seqs, a.B, r0, 0, 1,
+                                                                  cl2 + (size_t)r0 * kCsaListLd);
         CUDA_CHECK(cudaGetLastError());
       }
       idxsel::merge_final<R>(cl2, 1, a.seqs, a.B, M, a.idx, a.cnt, false, s);
@@ -334,6 +368,12 @@ void run(const IdxRun& a, int M, uint8_t* ws, size_t ws_bytes, cudaStream_t s) {
   for (int r0 = 0; r0 < M; r0 += P) {
     const int rows = std::min(P, M - r0);
     ScoreP sp{a.q.q, a.q.w, a.keys, a.key_stride, a.rows, RATIO, a.cand, a.ldc, L, pl.ldl, Lb, pl.ldb, nc, r0, rows};
+    if (pfc) {  // P4964
+      if (g_pfc_form == 1) launch_score<true>(sp, cdiv(ce, kKC), s);
+      else launch_score_d<true>(sp, ce, s);
+      launch_dsel<RATIO, true>(L, pl.ldl, a.cand + (size_t)r0 * a.ldc, a.ldc, nc, a.seqs, a.B, r0, rows, a.idx, a.cnt, s);
+      continue;
+    }
     if (dec) {
       if (cand) launch_score_d<true>(sp, ce, s);
       else launch_score_d<false>(sp, ce, s);
@@ -360,7 +400,7 @@ void run(const IdxRun& a, int M, uint8_t* ws, size_t ws_bytes, cudaStream_t s) {
       idxsel::select_blocks<R, BlkRule, kBlk>(Lb, pl.ldb, a.seqs, a.B, r0, rows, pl.nchb, ba, bb,
                                               a.blocks + (size_t)r0 * kCandBlocks, s);
   }
-  if (!dec) idxsel::merge_final<R>(cl, 1, a.seqs, a.B, M, a.idx, a.cnt, false, s);
+  if (!dec && !pfc) idxsel::merge_final<R>(cl, 1, a.seqs, a.B, M, a.idx, a.cnt, false, s);
 }
 
 }  // namespace
@@ -376,6 +416,8 @@ size_t idx_ws_bytes(int ratio, bool blocks, bool cand, int M, int max_pos, int p
   const Plan p = plan(ratio, blocks, cand, M, max_pos);
   return p.fixed + size_t(std::max(1, pass_rows)) * p.per_row + 4096;
 }
+
+void idx_test_pfc(int form) { g_pfc_form = form; }
 
 void idx_run(const IdxRun& a, int M, void* ws, size_t ws_bytes, cudaStream_t s) {
   if (M <= 0) return;

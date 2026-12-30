@@ -2,6 +2,7 @@
 #include "core/spec.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -161,7 +162,10 @@ bool Spec::dist_accept(const SpecTarget& tg, const SpecTarget::Part& pt, int B, 
                        bool trunc, bool anyq, const std::vector<const float*>& qrows, std::vector<int>& nacc,
                        std::vector<int>& next) {
   const int rows = 2 * LR_;  // target rows + draft rows
-  if (!dws_) dws_ = dmalloc<uint8_t>(dist_ws_bytes(rows, S_, W_));
+  // units (B): a round's sequences, or with P813 tree rounds its chains — at most one a target row, so ≤ max(S_, LR_)
+  // (the workspace's sequence capacity; the exchanges move d.B units, not the capacity)
+  const int su = std::max(S_, LR_);
+  if (!dws_) dws_ = dmalloc<uint8_t>(dist_ws_bytes(rows, su, W_));
   if (!dqp_on_) dqp_.init({size_t(LR_) * sizeof(void*)}), dqp_on_ = true;
   if (ND) {
     const StepInputs::Up up[] = {{dqp_.at(0), qrows.data(), size_t(ND) * sizeof(void*)}};
@@ -173,7 +177,7 @@ bool Spec::dist_accept(const SpecTarget& tg, const SpecTarget::Part& pt, int B, 
   d.p_start = a_pst_, d.q_start = a_qst_, d.drafts = a_dr_, d.temp = a_temp_, d.min_p = a_minp_;
   d.q_min_p = anyq ? a_qminp_ : nullptr, d.seed = a_seed_, d.ctr = a_ctr_, d.sampled = sampled;
   d.top_k = a_topk_, d.top_p = a_topp_, d.trunc = trunc;
-  d.ws = dws_, d.rows = rows, d.seqs = S_, d.n_acc = a_nacc_, d.next = a_next_;
+  d.ws = dws_, d.rows = rows, d.seqs = su, d.n_acc = a_nacc_, d.next = a_next_;
   const int np = dist_phases(d);
   for (int ph = 0; ph < np; ph++) {  // each phase's kernels, then its exchange (every rank alike)
     const DistX x = spec_accept_dist(ph, d, s_);
@@ -232,6 +236,34 @@ int Spec::first(SpecSeq& q, float* row) {
   return tok;
 }
 
+// P816 spec_agree: rank 0's verify count k and its k verified drafts on every rank — per sequence [k, d_0 … d_{LR−2}]
+// ints, one exchange (SpecTarget::agree; the same B and width on every rank: the round's sequences are the server's).
+// A sequence whose values were not rank 0's takes them (its drafts past them stay: no row reads them this round)
+void Spec::agree_round(const SpecTarget& tg, const std::vector<SpecSeq*>& seqs, std::vector<int>& kk) {
+  const auto t0 = std::chrono::steady_clock::now();
+  const int B = int(seqs.size()), W = LR_;  // (k ≤ LR_ − 1: a sequence's rows fit the logit rows)
+  std::vector<int> v(size_t(B) * W, -1);
+  for (int b = 0; b < B; b++) {
+    const SpecSeq& q = *seqs[b];
+    v[size_t(b) * W] = kk[b];
+    for (int j = 0; j < kk[b] && j < W - 1; j++) v[size_t(b) * W + 1 + j] = q.drafts[j];
+  }
+  tg.agree(v.data(), int(v.size()));
+  for (int b = 0; b < B; b++) {
+    SpecSeq& q = *seqs[b];
+    const int* r = v.data() + size_t(b) * W;
+    const int k = std::max(0, std::min(r[0], W - 1));
+    if (k != kk[b]) stats.agree_k++;
+    if (int(q.drafts.size()) < k) q.drafts.resize(size_t(k), -1);
+    bool d = false;
+    for (int j = 0; j < k; j++)
+      if (q.drafts[j] != r[1 + j]) q.drafts[j] = r[1 + j], d = true;
+    stats.agree_d += d;
+    kk[b] = k;
+  }
+  stats.ms_agree += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+}
+
 std::vector<std::vector<int>> Spec::round(const SpecTarget& tg, const std::vector<SpecSeq*>& seqs, bool draft_next,
                                           bool gon, float gate) {
   const int B = int(seqs.size()), V = V_;
@@ -262,6 +294,9 @@ std::vector<std::vector<int>> Spec::round(const SpecTarget& tg, const std::vecto
   std::vector<char> tree(B, 0);
   std::vector<int> rdep;  // every row's depth (P811's draw positions; a chain row: its index)
   bool tr = false;
+  // each sequence's verified drafts k — the rows of the step below — first, for all of them: P816 then makes them rank
+  // 0's on every rank (and the drafts those rows hold) before any row is built
+  std::vector<int> kk(B);
   for (int b = 0; b < B; b++) {
     const SpecSeq& q = *seqs[b];
     int k = q.src_ok ? int(q.drafts.size()) : 0;
@@ -288,6 +323,13 @@ std::vector<std::vector<int>> Spec::round(const SpecTarget& tg, const std::vecto
       while (g < k && (pr *= 1.f / (1.f + std::exp(-q.conf[g]))) >= gate) g++;
       k = g;
     }
+    kk[b] = k;
+  }
+  if (agree && tg.agree && W_ > 1) agree_round(tg, seqs, kk);
+  for (int b = 0; b < B; b++) {
+    const SpecSeq& q = *seqs[b];
+    const QDraw& w = qd[q.slot];
+    const int k = kk[b];
     kv[b] = k, p0[b] = q.pos, nr[b] = k + 1, lasts[b] = q.last;
     const bool gmb = std::find(gsl.begin(), gsl.end(), q.slot) != gsl.end();
     if (tg.tree_verify && tg.tree_commit && q.src_ok && (!q.side.tok.empty() || q.spine_walk > 0) && !q.penal() && !gmb) {
@@ -408,6 +450,15 @@ std::vector<std::vector<int>> Spec::round(const SpecTarget& tg, const std::vecto
     CUDA_CHECK(cudaMemcpyAsync(a_qtopk_, uqtk.data(), BU * 4, cudaMemcpyHostToDevice, s_));
   }
   if (sany) strict_send(smd);
+  if (cert) {  // P840: each row's window (spec.h)
+    cert_w.assign(size_t(M), -1.f);
+    for (int b = 0; b < B; b++) {
+      const SpecSeq& q = *seqs[b];
+      const bool gmb = std::find(gsl.begin(), gsl.end(), q.slot) != gsl.end();
+      const float w = q.penal() || gmb || coupled ? -1.f : cert_win(q.temp, q.min_p);
+      for (int r = ss[b]; r < ss[b + 1]; r++) cert_w[size_t(r)] = sany && smd[size_t(r)] ? -1.f : w;
+    }
+  }
   sparse = sp, pen_on = penal && tg.cands, pen_B_ = BU, strict_live = sany && tg.cands, part_only = dp;
   float* lg;
   if (tr) {  // P813: every row's parent and the rows it sees (chain sequences as chains)
@@ -424,6 +475,7 @@ std::vector<std::vector<int>> Spec::round(const SpecTarget& tg, const std::vecto
     lg = const_cast<float*>(tg.verify(ids, pos, slot, ss, false));
   }
   sparse = false, pen_on = false, strict_live = false, part_only = false;
+  cert_w.clear();
   const SparseCand* pc = sp ? tg.cands() : nullptr;  // (null: the verify gathered full rows)
   CUDA_CHECK(cudaEventRecord(ev_[1], s_));
   SpecTarget::Part pt{};
@@ -634,8 +686,16 @@ std::vector<int> Spec::copy(const SpecTarget& tg, SpecSeq& q, const std::vector<
     if (sany) strict_send(smd);
   }
   sparse = sp, pen_on = pen && tg.cands, pen_B_ = 1, strict_live = sany && tg.cands;
+  if (cert) {  // P840: each row's window (spec.h)
+    const float w = pen || gd ? -1.f : cert_win(q.temp, q.min_p);
+    cert_w.assign(size_t(M), w);
+    if (sany)
+      for (int r = 0; r < M; r++)
+        if (smd[size_t(r)]) cert_w[size_t(r)] = -1.f;
+  }
   float* lg = const_cast<float*>(tg.verify(ids, pos, {q.slot}, {0, M}, true));
   sparse = false, pen_on = false, strict_live = false;
+  cert_w.clear();
   const SparseCand* pc = sp ? tg.cands() : nullptr;
   CUDA_CHECK(cudaEventRecord(ev_[1], s_));
   if (pen && !tg.cands) penalize_rows(lg, V, 0, V, V, M, a_pst_, a_qst_, a_dr_, 1, a_pen_, s_);

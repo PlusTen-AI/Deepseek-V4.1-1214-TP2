@@ -18,6 +18,7 @@
 #pragma once
 #include <cuda_runtime.h>
 
+#include <cmath>
 #include <functional>
 #include <vector>
 
@@ -182,7 +183,9 @@ struct SpecPick {
 // spec_accept, commit = history / rollback / draft source, draft = the drafter for the next round
 struct SpecStats {
   double ms_verify = 0, ms_accept = 0, ms_commit = 0, ms_draft = 0;
+  double ms_agree = 0;  // P816: the rounds' exchanges (host wall, the stream synchronized)
   long rounds = 0, seqs = 0, rows = 0, verified = 0, accepted = 0, emitted = 0;
+  long agree_k = 0, agree_d = 0;  // P816: sequence-rounds whose verify count / a verified draft was rank 0's, not ours
   long tree_seqs = 0, side_rows = 0, side_kept = 0;  // P813: sequence-rounds with side rows, their side rows, kept ones
 };
 
@@ -201,6 +204,14 @@ struct SpecTarget {
   // the drafts each sequence's round verifies (optional; null: round()'s rule — the cap, then the gate): the model's
   // own rule in place of it, a stopping time of the drafts (from the drafts' confidences, the caps, its cost tables)
   std::function<std::vector<int>(const std::vector<SpecSeq*>&)> lengths;
+  // P816 spec_agree (optional; null: none — each rank's own values): v [n] ints of this rank → rank 0's in place, every
+  // rank at the same call with the same n (an all-gather on the engine stream, then synchronized). round() passes
+  // through it each sequence's verify count and the drafts it verifies, before it builds the verify step: the rows
+  // every rank runs, so drafter values that differ in their bits between the ranks (confidences, a stopping rule's
+  // probabilities, a drafted token) cannot give the ranks different steps — whose collectives would never meet (12-30,
+  // DSV4.1 TP2: a first round of 4 rows on rank 0 and 5 on rank 1, both ranks stuck). When the ranks agree, rank 0's
+  // values are each rank's own: the same rows, the same tokens (bitwise the round without it)
+  std::function<void(int* v, int n)> agree;
   // P019 sparse_logits (optional; null: every verify gives full rows). A verify run while Spec::sparse is true may
   // leave each rank's vocab-part top candidates instead of all-gathering the full rows: cands() after it → the records
   // [world][M][kSparseRec] (kernels/sample), or null when it gathered the full rows after all. full(): that verify's
@@ -301,6 +312,9 @@ class Spec {
   // qd[slot].prob false; no q rows. Rounds of greedy sequences only keep the base path (its greedy accept is the same
   // rule, P019 records included). The binding's own plain draws (spb::Samp::gumbel) must follow the same switch.
   bool gumbel = false;
+  // P816 spec_agree (SpecTarget::agree, world > 1): rank 0's verify counts and verified drafts on every rank, one
+  // exchange a round (on by default — a correctness guard; the binding sets it from the patch)
+  bool agree = true;
   // P019 (SpecTarget::cands): true while a verify may leave records; pen_on while it applies the round's penalties
   // itself — pen_rows on its logit rows (x [R][ld], this rank's vocabulary part [off, off + Vb))
   bool sparse = false, pen_on = false;
@@ -315,6 +329,22 @@ class Spec {
   // drafts a round at most — the stride of a slot's q rows in qs / qc (a drafter with fewer drafts writes at this
   // stride: a model with two drafters sizes the loop by the longer one)
   int ndraft() const { return ND_; }
+
+  // P840 cert_head (MODEL: the model's switch, set by its binding from its patch; off = nothing below runs): while a
+  // round's (or copy round's) verify runs, cert_w holds each of its rows' screening window for a certified head
+  // (kernels/cert cert.h): T·ln(1 / min_p) for a row drawn at T > 0 with min_p > 0 (0 with min_p ≥ 1), 0 for a greedy
+  // row, −1 (the full head) for a row whose logits something else reads or moves — penalties, P808 masks, P807's
+  // masked rows, P811's Gumbel draws, a T > 0 draw without min_p. Empty outside a verify (and with cert off). The target
+  // may serve a row with any window ≥ the one given or with the full head; anything it reads beyond the draws
+  // (logit_bias, logprobs) it checks itself.
+  bool cert = false;
+  std::vector<float> cert_w;
+  static float cert_win(float t, float mp) {
+    if (!(t > 0.f)) return 0.f;  // greedy (T ≤ 0 or NaN: the argmax)
+    if (!(mp > 0.f) || !std::isfinite(1.4426950408889634f / t)) return -1.f;  // min_p off, or a T the weights ignore
+    if (mp >= 1.f) return 0.f;
+    return float(double(t) * -std::log(double(mp)) * (1.0 + 1e-6));
+  }
 
   // P807 strict_think: the model's rule — open / close ids and its special set (close among them or not); off until
   // set (an engine that never calls it: nothing here runs). Every rank calls it alike (the binding, after it made Spec).
@@ -344,6 +374,7 @@ class Spec {
   bool gm_on(int slot) const { return slot >= 0 && size_t(slot) < gm_.size() && !gm_[size_t(slot)].empty(); }
 
  private:
+  void agree_round(const SpecTarget& tg, const std::vector<SpecSeq*>& seqs, std::vector<int>& kk);  // P816
   int S_, LR_, ND_, V_, W_;
   cudaStream_t s_;
   float *q_, *a_temp_, *a_topp_, *a_minp_, *a_qminp_, *a_qtopp_, *s_prob_;

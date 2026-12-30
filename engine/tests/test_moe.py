@@ -33,7 +33,8 @@ all-reduce as an fp32 add, rank order).
   dec checks itself
   --pf-ab 'a;b;a+b': after the checks (no section 7), each arm (patches joined by +) off vs on at prompt chunk 8192
   (TP rank 0, EP rank 0): dq and out fp32 / bf16 bitwise, experts ms (graph, L2 flushed, median of 7) and the stage
-  split (moe_test_stages: rot | up | down) of the base and of each arm; the base's empty up grids alone
+  split (moe_test_stages: rot | up | down) of the base and of each arm; the base's empty up grids alone. An arm written
+  '=a' is checked for bits only (8192 TP / EP; no ms, no --pf-t: an arm a log already timed)
   --route-tc: P4754 moe_route_tc (prefill rule): the logits vs fp64 (2048 rows; random rows and rows with outlier
   channels) for the base chain and the tensor-core chain in fp32 ulps of Σ|x·w|, the top-6 vs the fp64 choice and
   base vs tc (8192 rows), rows alone / 2 × 4096 == 8192 (bitwise), route ms base vs tc"""
@@ -72,6 +73,14 @@ ap.add_argument("--route-tc", action="store_true", help="P4754 moe_route_tc: pre
 ap.add_argument("--dec", action="store_true", help="with --routes: P4900 moe_t8, P4902 moe_rot_ld and P2711 + P4904 from "
                 "1 row — bits vs the base (every arm, TP / EP / drafter slots, random T 1 … 8, real routing M 1 / 2 / 4 / "
                 "6, a graph replayed twice), then experts µs (real routing M 1 / 2 / 4 / 6; the drafter 5 / 20)")
+ap.add_argument("--moe2", action="store_true", help="with --routes: the wave-2 decode patches P4941 moe_q_rot, P4942 "
+                "moe_ef, P4943 moe_q_all, P4944 moe_q_comb (P4940 / P4945 / P4946 / P4947 retired) — bits vs the 12-29 "
+                "merged defaults (TP / EP / drafter slots, random T 1 … 48, real routing M 1 … 24, poisoned, graphs "
+                "replayed twice), then µs: experts on real routing M 1 … 24 (each arm), experts + combine vs the fold, the "
+                "drafter T 5 / 20, the chain old vs all new T 1 … 48")
+ap.add_argument("--fold2", action="store_true", help="with --moe2: P4944 moe_q_comb (combine units at the queue's end) on "
+                "the current defaults — bits vs the separate combine, then the fold's µs (real routing M 1 … 24; experts + "
+                "combine separate: moe2-r2-u1) and the drafter's T 20 with it (separate: moe2-r2-u3)")
 ap.add_argument("--time-only", action="store_true", help="--router2 / --qt8 / --dec: their µs only (the bit checks "
                 "passed in an earlier run of the same code: say which in the log)")
 ap.add_argument("--pat", action="store_true", help="with --routes: the decode kernels' weight loads alone vs floors")
@@ -86,7 +95,17 @@ ap.add_argument("--diag", action="store_true", help="with --routes: the decode k
                 "and the route's router | plan alone at T 1 / 6 / 24")
 ap.add_argument("--ko", default="", help="'up:1,2;dn:8': the base prompt-kind up / down (TP rank 0, 8192 rows) vs its "
                 "knockout forms (moe.cu PLUS_KO_LIST; a PLUS_MOE_KO build), each stage alone, alternated (ms only)")
+ap.add_argument("--pf-base", default="", help="'+a,+b': with --pf-ab / --route-ab, patches on for both sides of every arm "
+                "(an arm then measures itself on top of them)")
 ap.add_argument("--stages-on", action="store_true", help="with --pf-ab: the stage split (rot | up | down) of each arm on")
+ap.add_argument("--ab-rounds", type=int, default=3, help="with --pf-ab: alternation rounds of 7 replays each side (default 3: "
+                "medians of 21)")
+ap.add_argument("--route-ab", default="", help="'a;b': prompt-kind route arms (router + top-6 + plan, TP rank 0) off vs on "
+                "at 8192 / 4096 rows and the --pf-t row counts: logits / ids / w / plan bitwise, ms (graph, L2 flushed, "
+                "alternated, median of 21) vs the router's FMA floor")
+ap.add_argument("--pf-t", default="", help="with --pf-ab: also these prompt-chunk row counts (TP rank 0, e.g. the final "
+                "chunk's layers 20 … 39: 128,509,1144,1779,2414) — each arm's bits (dq, out) and experts ms off vs on, "
+                "vs the weight-byte floor of the distinct experts, the all-bytes floor and the MMA floor")
 a = ap.parse_args()
 if a.ko:
     ext.FLAGS = ext.FLAGS + ["-DPLUS_MOE_KO"]
@@ -250,7 +269,7 @@ flush = torch.ones(64 << 20, dtype=torch.int32, device=dev)  # 256 MiB, read-onl
 fsink = torch.empty((), dtype=torch.int32, device=dev)
 
 
-def timed(fn, n=15):
+def timed(fn, n=15, pre=None):  # pre: after the flush, before the timed replay (e.g. a weight read into L2)
     torch.cuda.synchronize()
     s = torch.cuda.Stream()
     s.wait_stream(torch.cuda.current_stream())
@@ -263,6 +282,8 @@ def timed(fn, n=15):
     ts = []
     for _ in range(n):
         torch.amax(flush, dim=0, out=fsink)
+        if pre is not None:
+            pre()
         e0, e1 = torch.cuda.Event(True), torch.cuda.Event(True)
         e0.record()
         g.replay()
@@ -901,6 +922,224 @@ if a.dec:  # P4900 moe_t8, P4902 moe_rot_ld (+ P4904 under P2711): bits vs the b
     print(f"[moe] {'all ok' if not fails else 'FAILED: ' + '; '.join(fails)} ({time.time() - t0:.0f} s)")
     sys.exit(1 if fails else 0)
 
+if a.moe2:  # wave 2 (stream moe2): P4941 … P4944 — bits vs the merged defaults, then µs (each arm, the chain)
+    t1 = time.time()
+    # (P4940 moe_route3 / P4946 / P4947 retired: moe2-r2-u2; P4945 moe_dn_fit retired: moe2-r2-u1)
+    NEW = ("moe_q_rot", "moe_ef", "moe_q_all", "moe_q_comb")
+    # --fold2: only P4944 toggled, every other patch at its default (P4941 / P4942 / P4943 on since u1)
+    TST = ("moe_q_comb",) if a.fold2 else NEW
+
+    def setp(on):  # the given patches under test on, the others off
+        for n_ in TST:
+            m.patch(n_, n_ in on)
+
+    win = torch.frombuffer(bytearray(open(a.routes, "rb").read()), dtype=torch.int16).view(-1, 6, 6).to(torch.int32)
+
+    def wins(M, j):
+        nwin = (M + 5) // 6
+        return torch.cat([win[(5 * j + q) * 7 % win.shape[0]] for q in range(nwin)])[:M].to(dev).contiguous()
+
+    def cap(fn):  # fn captured once, replayed twice (the counters back at 0 each time)
+        torch.cuda.synchronize()
+        s_ = torch.cuda.Stream()
+        s_.wait_stream(torch.cuda.current_stream())
+        g_ = torch.cuda.CUDAGraph()
+        with torch.cuda.stream(s_):
+            with torch.cuda.graph(g_, stream=s_):
+                fn()
+        torch.cuda.current_stream().wait_stream(s_)
+        g_.replay()
+        g_.replay()
+        torch.cuda.synchronize()
+
+    # ---- bits 2: the experts arms — out fp32 (+ fp32 add) / bf16 (+ bf16 add) / fp32 (no add), xd, dq, members ------
+    def e_out(slot, T, y, on, fold=False, ids_in=None, graph=False):
+        L = LAY[slot]
+        ids = torch.empty(T, L.K, dtype=torch.int32, device=dev)
+        wts = torch.empty(T, L.K, device=dev)
+        setp(())
+        m.route_into(slot, y, img_of(slot, T), True, ids, wts)
+        if ids_in is not None:
+            ids.copy_(ids_in)
+            m.plan_ids(slot, ids, wts, True)
+        setp(on)
+        a16 = (Y[T:2 * T] * 0.5).contiguous()
+        a32 = (Y[2 * T:3 * T].float() * 0.25).contiguous()
+        o = [torch.full((T, H), float("nan"), device=dev), torch.full((T, H), float("nan"), device=dev).bfloat16(),
+             torch.full((T, H), float("nan"), device=dev)]
+
+        def chain():
+            if fold:
+                m.experts_comb_into(slot, y, ids, wts, True, a32, o[0])
+                m.experts_comb_into(slot, y, ids, wts, True, a16, o[1])
+                m.experts_comb_into(slot, y, ids, wts, True, EMPTY, o[2])
+            else:
+                m.experts(slot, y, ids, wts, True)
+                m.combine_into(slot, ids, a32, o[0])
+                m.combine_into(slot, ids, a16, o[1])
+                m.combine_into(slot, ids, EMPTY, o[2])
+        m.poison(slot)
+        cap(chain) if graph else chain()
+        torch.cuda.synchronize()
+        info = m.info(slot)
+        mem = m.members(slot, info[2])
+        r = o + [m.xd(slot, info[2]), m.dq(slot, T * L.K)[mem.long()], mem]
+        setp(())
+        return r
+
+    EARMS = ((("rot", ("moe_q_rot",), False), ("ef", ("moe_ef",), False), ("all", ("moe_q_all",), False),
+              ("all+rot+ef", ("moe_q_all", "moe_q_rot", "moe_ef"), False), ("comb", ("moe_q_comb",), True),
+              ("all+comb", ("moe_q_all", "moe_q_comb"), True), ("every", NEW, True)) if not a.fold2 else
+             (("comb", ("moe_q_comb",), True),))
+    GARM = NEW if not a.fold2 else ("moe_q_comb",)
+
+    def e_same(slot, T, y, ids_in=None):
+        b = e_out(slot, T, y, (), ids_in=ids_in)
+        return [nm_ for nm_, on, fold in EARMS
+                if not all(bits_eq(x, z) for x, z in zip(b, e_out(slot, T, y, on, fold, ids_in=ids_in)))]
+
+    for slot, tag, Ts in ((2, "TP r0", (1, 2, 3, 4, 5, 6, 8, 12, 16, 24, 47, 48)), (3, "TP r1", (1, 6, 24)),
+                          (0, "EP r0", (1, 3, 6, 24, 48)), (1, "EP r1", (1, 6, 24)), (4, "drafter r0", (1, 3, 5, 8, 20, 40)),
+                          (5, "drafter r1", (5, 20))):
+        bad = {T: d for T in Ts if (d := e_same(slot, T, Y[:T].contiguous()))}
+        ok(not bad, f"{'+'.join(x for x, _, _ in EARMS)} {tag} random routing T {Ts}: out (fp32 + fp32 add, bf16 + bf16 "
+           f"add, fp32 alone), xd, dq, members == the base (every arm, poisoned) — differing: {bad}")
+    bad = {(M, j): d for M in (1, 2, 3, 4, 6, 12, 24) for j in range(5)
+           if (d := e_same(2, M, Y[:M].contiguous(), ids_in=wins(M, j)))}
+    ok(not bad, f"the same, TP r0 real routing M 1 / 2 / 3 / 4 / 6 / 12 / 24 (5 windows) — differing: {bad}")
+    gb = {(slot, T): all(bits_eq(x, z) for x, z in zip(e_out(slot, T, Y[:T].contiguous(), ()),
+                                                       e_out(slot, T, Y[:T].contiguous(), GARM, True, graph=True)))
+          for slot, T in ((2, 1), (2, 6), (2, 24), (2, 48), (0, 6), (1, 24), (4, 5), (4, 20))}
+    ok(all(gb.values()), f"{'+'.join(GARM)} (the fold) in a graph replayed twice == the base — {gb}")
+    print(f"[moe] moe2 bits {'ok' if not fails else 'FAILED'} ({time.time() - t1:.0f} s)", flush=True)
+    if a.no_time or fails:
+        print(f"[moe] {'all ok' if not fails else 'FAILED: ' + '; '.join(fails)} ({time.time() - t0:.0f} s)")
+        sys.exit(1 if fails else 0)
+    if a.fold2:  # P4944's fold µs (experts + combine separate on these defaults: moe2-r2-u1 "best + combine")
+        for M in (1, 2, 3, 4, 6, 12, 24):
+            acc = []
+            for j in range(5):
+                setp(())
+                y = Y[:M].contiguous()
+                ids = torch.empty(M, 6, dtype=torch.int32, device=dev)
+                wts = torch.empty(M, 6, device=dev)
+                m.route_into(2, y, img_of(2, M), True, ids, wts)
+                ids.copy_(wins(M, j))
+                m.plan_ids(2, ids, wts, True)
+                o32 = torch.empty(M, H, device=dev)
+                a32 = (Y[M:2 * M].float() * 0.25).contiguous()
+                setp(("moe_q_comb",))
+                acc.append(timed(lambda: m.experts_comb_into(2, y, ids, wts, True, a32, o32)))
+                setp(())
+            print(f"[moe] moe2 fold2 TP M {M:2d} real routing: experts + combine in the queue (P4944, combine units) "
+                  f"{statistics.mean(acc):.1f} µs (incl. a ~4.1 µs graph launch; separate: moe2-r2-u1 'best + combine')",
+                  flush=True)
+        for T in (20,):  # the drafter's queue (T ≥ 8) with the fold (its defaults, separate: moe2-r2-u3 1626.9)
+            L = LAY[4]
+            y = Y[:T].contiguous()
+            ids = torch.empty(T, L.K, dtype=torch.int32, device=dev)
+            wts = torch.empty(T, L.K, device=dev)
+            o32 = torch.empty(T, H, device=dev)
+            a32 = (Y[T:2 * T].float() * 0.25).contiguous()
+            setp(("moe_q_comb",))
+
+            def all_():
+                m.route_into(4, y, img_of(4, T), True, ids, wts)
+                m.experts_comb_into(4, y, ids, wts, True, a32, o32)
+            us = timed(all_)
+            setp(())
+            print(f"[moe] moe2 fold2 drafter EP r0 T {T:2d} random routing: route + experts + combine with the fold "
+                  f"{us:.1f} µs (separate: moe2-r2-u3 1626.9)", flush=True)
+        print(f"[moe] {'all ok' if not fails else 'FAILED: ' + '; '.join(fails)} ({time.time() - t0:.0f} s)")
+        sys.exit(1 if fails else 0)
+
+    # ---- µs 2: the experts on real routing (TP r0, 5 windows a width), each arm; experts + combine vs the fold --------
+    S2 = LAY[2].slots[2]
+    ni2 = S2["ni"]
+    SMALL = (("base", ()), ("ef", ("moe_ef",)), ("all", ("moe_q_all",)), ("all+rot", ("moe_q_all", "moe_q_rot")),
+             ("all+ef", ("moe_q_all", "moe_ef")), ("all+rot+ef", ("moe_q_all", "moe_q_rot", "moe_ef")))
+    BIG = (("base", ()), ("rot", ("moe_q_rot",)), ("ef", ("moe_ef",)), ("rot+ef", ("moe_q_rot", "moe_ef")))
+    for M in (1, 2, 3, 4, 6, 12, 24):
+        arms = SMALL if M <= 3 else BIG
+        best = ("moe_q_all", "moe_q_rot", "moe_ef") if M <= 3 else ("moe_q_rot", "moe_ef")
+        acc = {}
+        for j in range(5):
+            setp(())
+            y = Y[:M].contiguous()
+            ids = torch.empty(M, 6, dtype=torch.int32, device=dev)
+            wts = torch.empty(M, 6, device=dev)
+            m.route_into(2, y, img_of(2, M), True, ids, wts)
+            ids.copy_(wins(M, j))
+            m.plan_ids(2, ids, wts, True)
+            torch.cuda.synchronize()
+            info = m.info(2)
+            les = torch.unique(m.lid(2, M * 6)[m.members(2, info[2]).long()]).to(torch.int32).contiguous()
+            row = dict(fl=local_bytes(2, les.tolist()) / GBS * 1e6, ne=len(les))
+            row["rd"] = timed(lambda: m.read_experts(2, les))
+            for nm_, on in arms:
+                setp(on)
+                row[nm_] = timed(lambda: m.experts(2, y, ids, wts, True))
+            o32 = torch.empty(M, H, device=dev)
+            a32 = (Y[M:2 * M].float() * 0.25).contiguous()
+
+            def sep():
+                m.experts(2, y, ids, wts, True)
+                m.combine_into(2, ids, a32, o32)
+            setp(best)
+            row["ex+comb"] = timed(sep)
+            setp(best + ("moe_q_comb",))
+            row["fold"] = timed(lambda: m.experts_comb_into(2, y, ids, wts, True, a32, o32))
+            setp(())
+            for k_, v_ in row.items():
+                acc.setdefault(k_, []).append(v_)
+        r = {k_: statistics.mean(v_) for k_, v_ in acc.items()}
+        print(f"[moe] moe2 experts TP M {M:2d} real routing: {r['ne']:.1f} experts · floor {r['fl']:.1f} · plain read "
+              f"{r['rd']:.1f} µs · " + " · ".join(f"{nm_} {r[nm_]:.1f}" for nm_, _ in arms) +
+              f" · best ({'+'.join(x[4:] for x in best)}) + combine {r['ex+comb']:.1f} → fold {r['fold']:.1f} "
+              f"({r['fold'] - r['ex+comb']:+.1f}) (incl. a ~4.1 µs graph launch each)", flush=True)
+
+    # ---- µs 3: the drafter (EP r0, random routing): route + experts + combine, each form ------------------------------
+    def chain_us(slot, T, on):
+        L = LAY[slot]
+        y = Y[:T].contiguous()
+        ids = torch.empty(T, L.K, dtype=torch.int32, device=dev)
+        wts = torch.empty(T, L.K, device=dev)
+        o32 = torch.empty(T, H, device=dev)
+        a32 = (Y[T:2 * T].float() * 0.25).contiguous()
+        setp(on)
+
+        def all_():
+            m.route_into(slot, y, img_of(slot, T), True, ids, wts)
+            m.experts_comb_into(slot, y, ids, wts, True, a32, o32)  # (= experts + combine unless P4944 folds)
+        r = timed(all_)
+        setp(())
+        return r
+    DR = (("base", ()), ("ef", ("moe_ef",)),
+          ("all+rot+ef", ("moe_q_all", "moe_q_rot", "moe_ef")), ("all+rot+ef+comb", ("moe_q_all", "moe_q_rot", "moe_ef", "moe_q_comb")),
+          ("every", NEW))
+    for T in (5, 20):
+        r = {nm_: chain_us(4, T, on) for nm_, on in DR}
+        print(f"[moe] moe2 drafter EP r0 T {T:2d} random routing: route + experts + combine " +
+              " · ".join(f"{nm_} {r[nm_]:.1f}" for nm_, _ in DR) + " µs", flush=True)
+    # ---- µs 4: the chain old (merged defaults) vs every wave-2 patch on, TP r0 random routing --------------------------
+    for T in (1, 2, 3, 4, 6, 12, 24, 48):
+        old, new = chain_us(2, T, ()), chain_us(2, T, NEW)
+        y = Y[:T].contiguous()
+        ids = torch.empty(T, 6, dtype=torch.int32, device=dev)
+        wts = torch.empty(T, 6, device=dev)
+        o32 = torch.empty(T, H, device=dev)
+        a32 = (Y[T:2 * T].float() * 0.25).contiguous()
+        setp(NEW)  # the parts alone (the launch boundary between the route and the experts: chain − parts + one launch)
+        m.route_into(2, y, img_of(2, T), True, ids, wts)
+        p_rt = timed(lambda: m.route_into(2, y, img_of(2, T), True, ids, wts))
+        p_ex = timed(lambda: m.experts_comb_into(2, y, ids, wts, True, a32, o32))
+        setp(())
+        print(f"[moe] moe2 chain TP r0 T {T:2d} random routing: route + experts + combine old {old:.1f} → every new "
+              f"{new:.1f} µs ({new - old:+.1f}); new parts alone route {p_rt:.1f} + experts {p_ex:.1f} (chain − parts "
+              f"+ 4.1 = {new - p_rt - p_ex + 4.1:+.1f}: the boundary)", flush=True)
+    print(f"[moe] {'all ok' if not fails else 'FAILED: ' + '; '.join(fails)} ({time.time() - t0:.0f} s)")
+    sys.exit(1 if fails else 0)
+
 if a.q8:  # its checks, then ms prefill 8192 A16 (as served by default) vs q8, then the end
     q8_checks(2, "TP rank 0")
     q8_checks(0, "EP rank 0")
@@ -1175,20 +1414,30 @@ ok(all(bits_eq(forward(4, y20[t:t + 1].contiguous(), True)[2], o20[t:t + 1]) for
 
 
 # ---- --pf-ab / --route-tc: the prompt-chunk patches (P4750 …) ---------------------------------------------------------
+XHF = []  # P4970's full-size xh (the "xhfull" arm: one range, its own buffer of every pair; tests only)
+
+
 def set_arm(arm, on):
     for nm_ in arm.split("+"):
-        m.patch(nm_, on)
+        if nm_ == "xhfull":
+            if on and not XHF:
+                XHF.append(torch.empty(8192 * 6, 2 * H, dtype=torch.float16, device=dev))
+            m.xh_ext(XHF[0] if on else EMPTY, 8192 * 6 if on else 0)
+        else:
+            m.patch(nm_, on)
 
 
-def pf_out(slot, ids, wts):  # experts + combine fp32 / bf16 at 8192 rows, dq
+def pf_out(slot, ids, wts, y=None):  # experts + combine fp32 / bf16 at 8192 rows (or y's), dq
     T = ids.shape[0]
+    y = Y if y is None else y
     m.poison(slot)
-    m.experts(slot, Y, ids, wts, False)
+    m.experts(slot, y, ids, wts, False)
     of = torch.empty(T, H, device=dev)
     ob = torch.empty(T, H, dtype=torch.bfloat16, device=dev)
     m.combine_into(slot, ids, EMPTY, of)
     m.combine_into(slot, ids, EMPTY, ob)
-    return of, ob, m.dq(slot, T * LAY[slot].K)
+    loc = m.lid(slot, T * LAY[slot].K) >= 0  # dq: this rank's pairs only (moe.h: another rank's rows are not written)
+    return of, ob, m.dq(slot, T * LAY[slot].K)[loc]
 
 
 def stage_ms(slot, ids, wts):  # rot | up | down of one call (cumulative launch sets)
@@ -1232,10 +1481,14 @@ def timed_ab(fn, arm, rounds=3, n=7, setter=None):
     return statistics.median(ts[0]) * 1e3, statistics.median(ts[1]) * 1e3
 
 
-if a.pf_ab or a.route_tc or a.ko:
+if a.pf_ab or a.route_tc or a.ko or a.route_ab:
     for _p in filter(None, a.patches.split(",")):
         m.patch(_p.lstrip("+-"), _p.startswith("-"))  # back to the defaults for the arms
-    arms = [x for x in a.pf_ab.split(";") if x]
+    for _p in filter(None, a.pf_base.split(",")):
+        m.patch(_p.lstrip("+-"), not _p.startswith("-"))
+        print(f"[moe] pf-base {_p} on both sides of every arm", flush=True)
+    arms = [x.lstrip("=") for x in a.pf_ab.split(";") if x]
+    bits_only = {x[1:] for x in a.pf_ab.split(";") if x.startswith("=")}  # '=a': bits only (timed in a log already)
     for slot, tag in ((2, "TP"), (0, "EP")):
         if not arms:
             break
@@ -1256,11 +1509,13 @@ if a.pf_ab or a.route_tc or a.ko:
         if slot != 2:
             continue  # ms: TP rank 0 (the engine's split)
         for arm in arms:  # experts off vs on alternated (3 rounds × 7), and the down alone the same way
-            t_off, t_on = timed_ab(lambda: m.experts(slot, Y, ids, wts, False), arm)
+            if arm in bits_only:
+                continue
+            t_off, t_on = timed_ab(lambda: m.experts(slot, Y, ids, wts, False), arm, rounds=a.ab_rounds)
             m.stages(8)
-            d_off, d_on = timed_ab(lambda: m.experts(slot, Y, ids, wts, False), arm)
+            d_off, d_on = timed_ab(lambda: m.experts(slot, Y, ids, wts, False), arm, rounds=a.ab_rounds)
             m.stages(31)
-            print(f"[moe] pf-ab {tag} +{arm} (alternated, median of 21 each): experts {t_off / 1e3:.2f} → {t_on / 1e3:.2f} ms "
+            print(f"[moe] pf-ab {tag} +{arm} (alternated, median of {7 * a.ab_rounds} each): experts {t_off / 1e3:.2f} → {t_on / 1e3:.2f} ms "
                   f"({(t_on - t_off) / 1e3:+.2f}; FLOP floor {tf / TFS * 1e3:.2f}) · the down alone {d_off / 1e3:.2f} → "
                   f"{d_on / 1e3:.2f} ms ({(d_on - d_off) / 1e3:+.2f})", flush=True)
             if a.stages_on:
@@ -1269,7 +1524,54 @@ if a.pf_ab or a.route_tc or a.ko:
                 set_arm(arm, False)
                 print(f"[moe] pf-ab {tag} +{arm} stages (on): rot {st['rot'] / 1e3:.2f} | up {st['up'] / 1e3:.2f} | down "
                       f"{st['down'] / 1e3:.2f} ms", flush=True)
+        if slot == 2 and a.pf_t:  # the final chunk's row counts (layers 20 … 39), TP rank 0
+            ni_ = LAY[slot].slots[slot]["ni"]
+            for T2 in [int(x) for x in a.pf_t.split(",") if x]:
+                y2 = Y[:T2].contiguous()
+                ids2, wts2 = route(slot, y2, False)
+                torch.cuda.synchronize()
+                info2 = m.info(slot)
+                les2 = torch.unique(m.lid(slot, T2 * K)[m.members(slot, info2[2]).long()]).to(torch.int32)
+                wb = local_bytes(slot, les2.tolist())
+                ab = wb + info2[2] * (2 * 4 * H + 2 * 2 * ni_ + 2 * H) + T2 * 2 * H  # + xh w/r, xd w/r, dq w, y once
+                tf2 = info2[2] * 3 * 2 * H * ni_ / 1e12
+                b2 = pf_out(slot, ids2, wts2, y2)
+                for arm in arms:
+                    if arm in bits_only:
+                        continue
+                    set_arm(arm, True)
+                    g2 = pf_out(slot, ids2, wts2, y2)
+                    set_arm(arm, False)
+                    eq = [bits_eq(x, y) for x, y in zip(b2, g2)]
+                    ok(all(eq), f"{arm} TP prompt {T2}: out fp32 / out bf16 / dq == off, bitwise {eq}")
+                    t_off, t_on = timed_ab(lambda: m.experts(slot, y2, ids2, wts2, False), arm, rounds=a.ab_rounds)
+                    print(f"[moe] pf-t TP {T2} rows ({info2[2]} pairs, {len(les2)} experts, {info2[0]} items) +{arm}: "
+                          f"experts {t_off / 1e3:.2f} → {t_on / 1e3:.2f} ms ({(t_on - t_off) / 1e3:+.2f}) · weight-byte "
+                          f"floor {wb / GBS * 1e3:.2f} · all-bytes floor {ab / GBS * 1e3:.2f} · MMA floor "
+                          f"{tf2 / TFS * 1e3:.2f} ms ({t_off / 1e3 / (max(ab / GBS, tf2 / TFS) * 1e3):.2f}× → "
+                          f"{t_on / 1e3 / (max(ab / GBS, tf2 / TFS) * 1e3):.2f}× the larger)", flush=True)
+                del b2
         del base
+    for arm in [x for x in a.route_ab.split(";") if x]:  # prompt-kind route arms (TP rank 0)
+        slot = 2
+        for T2 in [8192, 4096] + [int(x) for x in a.pf_t.split(",") if x]:
+            y2 = Y[:T2].contiguous()
+            img2 = img_of(slot, T2)
+            outs = []
+            for on in (False, True):
+                set_arm(arm, on)
+                ii, ww = route(slot, y2, False)
+                torch.cuda.synchronize()
+                inf = m.info(slot)
+                outs.append((m.logits(slot, T2).clone(), ii, ww, m.members(slot, inf[2]).clone(), m.items(slot, inf[0]).clone()))
+            set_arm(arm, False)
+            eq = [bits_eq(x, y) for x, y in zip(*outs)]
+            ok(all(eq), f"route {arm} TP prompt {T2}: logits / ids / w / members / items == off, bitwise {eq}")
+            ids3, wts3 = torch.empty(T2, 6, dtype=torch.int32, device=dev), torch.empty(T2, 6, device=dev)
+            r_off, r_on = timed_ab(lambda: m.route_into(slot, y2, img2, False, ids3, wts3), arm)
+            print(f"[moe] route-ab TP {T2} rows +{arm} (alternated, median of 21 each): route (router + top-6 + plan) "
+                  f"{r_off / 1e3:.3f} → {r_on / 1e3:.3f} ms ({(r_on - r_off) / 1e3:+.3f}; the router's FMA floor "
+                  f"{T2 * 384 * H / 12.8e12 * 1e3:.3f} ms at 128 FMA / clk / SM × 48 × 2.09 GHz)", flush=True)
     if a.ko:  # the base up / down vs knockout forms, each stage alone (TP rank 0, 8192 rows; moe.cu PLUS_KO_LIST)
         slot = 2
         ids, wts = route(slot, Y, False)

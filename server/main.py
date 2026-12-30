@@ -142,7 +142,10 @@ except settings.SettingsError as e:
     qlog.fail("serve", str(e))
 if model.ENGINE_GIB <= 0 or TOKEN_BYTES <= 0:
     qlog.fail("serve", "MODEL: server/model.py ENGINE_GIB / TOKEN_BYTES (/ SLOT_BYTES) not filled in")
-ENGINE_GIB = settings.engine_gib(model, sv["chunk"], 0, WORLD)
+# MODEL: server/model.py CHUNK_LAST (default 0): a prompt's last piece may read this many rows past server.chunk (with
+# server.checkpoint_inside and the engine's optional last_ckpts: scheduler.py) — the engine's steps sized for them
+CHUNK_LAST = max(0, int(getattr(model, "CHUNK_LAST", 0)))
+ENGINE_GIB = settings.engine_gib(model, sv["chunk"] + CHUNK_LAST, 0, WORLD)
 if S.get("prefix", {}).get("enabled"):  # [prefix]: its pinned buffers (core/disk_io.h kWorkers × kPiece = 16 MiB, taken
     ENGINE_GIB += 16 / 1024             # before the pool, out of its budget)
 MEM_FIELD = getattr(model, "MEM_FIELD", "MemAvailable")
@@ -281,7 +284,7 @@ def digest():
 def init_engine(eng, rank):
     """iface 1 init (D: every rank with its own rank) → the engine's facts, checked against this server's interface."""
     cfg = iface.cfg(a.model, a.table, rank, WORLD, head, cl["nccl_port"], sv["slots"], sv["context"],
-                    max(sv["chunk"], LOGIT_ROWS), LOGIT_ROWS, KV_POOL, DRAFT, os.environ.get(names.env("LINKS"), ""),
+                    max(sv["chunk"] + CHUNK_LAST, LOGIT_ROWS), LOGIT_ROWS, KV_POOL, DRAFT, os.environ.get(names.env("LINKS"), ""),
                     {**model.init_extra(S), "prefill_8bit": P8, "prefill_attn_fp8": PA8, "fitq_act": FA, "memory_hard_floor_gib": HARD,
                      "memory_rank0_gib": RANK0_GIB if HARD > 0 else 0.0, "memory_dip_gib": DIP_GIB if HARD > 0 else 0.0})
     facts = eng.init(cfg)
@@ -465,7 +468,8 @@ sched = Scheduler(m, chat.eos, sv["slots"], sv["context"], sv["chunk"], think_en
                   ck_last=bool(sv["checkpoint_last"]), ck_resend=bool(sv["checkpoint_resend"]),
                   pack_pos=getattr(model, "PACK_MAX_POS", 0),
                   pack_rows=int(sv["prefill_pack_rows"]), gather_idle_ms=float(sv["prefill_gather_idle_ms"]),
-                  decode_rounds=int(sv["decode_rounds"]), prediction=PRED, vocab=int(facts["vocab"]))
+                  decode_rounds=int(sv["decode_rounds"]), first_first=bool(sv["first_round_first"]), prediction=PRED, vocab=int(facts["vocab"]),
+                  chunk_last=CHUNK_LAST)
 if DISK:  # [prefix]: rank 0's books of the saved points (every rank's leftovers reconciled with them)
     sched.disk = diskcache.DiskCache(m, eng, DISK_ROOT, VKEY, WORLD, bool(getattr(model, "CKPT_AT_LCP", False)),
                                      float(PX["disk_gib"]), float(PX["resident_gib"]),

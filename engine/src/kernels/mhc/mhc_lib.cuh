@@ -50,6 +50,9 @@
 //             rows at a time: 64 threads doing 4 base threads' work each, the base's reduction)
 // pf2         pf's work with a 9th warp taking the tickets (named barriers: the block loop never waits on the fence /
 //             atomic), NB 2 / 4 (GLM P2407); disc: a finished full aligned block's partial lines discarded from L2 (P2408)
+// pf3         (kPrePrev + kNormRounded policies only: DSV4.1 P4965) pf2 with the collapse in the units: bf16(ol) of the
+//             previous mixer's pre stored in inp by the unit that makes R', the finish's collapse → the norm on it in
+//             place (H bf16 a row read back instead of R' 4H) — PLUS_MHCLIB_PF3 (the bindings: a library without it)
 // cpa         (chunk_rows / pf / pf2's last argument, default false = the forms above; P2417 mhc_fn_cpa at an engine's
 //             dispatch): the chunk's fn brought by warp 0 as 16-byte cp.async pieces (lane l: pieces l, l + 32, …) whose
 //             copies arrive on the fn mbarrier (count 32) instead of thread 0's one bulk copy — the same bytes in the
@@ -1140,6 +1143,252 @@ __global__ void __launch_bounds__(kNT, 2) k_pf2(Args a) {
     if (pend >> (b - b0) & 1) pf_finish<P, MODE, DISC>(a, s, b);
 }
 
+// ---- pf3: pf2 with the collapse in the units (kPrePrev + kNormRounded policies: DeepSeek-V4.1) ---------------------------
+// A kPrePrev boundary's collapse weights the stored R' with the PREVIOUS mixer's pre (pre_in: known before the call, MODE
+// 2 the identity), and under kNormRounded its norm statistic is a sum over bf16(ol)² — so nothing of the collapse waits
+// for this mixer's chains except the norm's one factor. A unit (row, 8 dims of a chunk) makes ol = col1(pre_in, the
+// stored R'_0 … R'_3) of its dims where it makes R' (pf2's unit: the same post, R' and x) and stores bf16(ol) in the
+// row's inp; the finish of a block keeps pf2's partial sums, discard, coefficients and pre_out, and its collapse (R', 4H
+// bf16 a row, read back from L2) becomes the norm on the stored bf16(ol) (H bf16 a row): per base thread its 16 dims'
+// sequential fmaf(q, q) from 0 with q = the stored bf16(ol) (= stat1's rbf(ol)), the same warp butterflies and the same
+// butterfly over the 8 (10) warp sums, then inp = bf16((bf16(ol) · rs) · w) in place — the base's expressions on the
+// same values in the same order: the base's bits (test_mhc.py check 2). pre_in is read by the units (before their
+// block's ticket) and pre_out written by the finish (after every ticket): pre_in = pre_out may be one buffer.
+#define PLUS_MHCLIB_PF3 1
+
+template <class P, int MODE>
+__device__ __forceinline__ void unit_pre3(const Args& a, int m, float4& q) {  // the collapse's pre of row m
+  if constexpr (MODE == 2) q = make_float4(1.f, 0.f, 0.f, 0.f);
+  else q = __ldcg(reinterpret_cast<const float4*>(a.pre_in + (size_t)m * 4));
+}
+// unit_make's R' / x (the same expressions) and the unit's bf16(ol) into inp
+template <class P, int MODE>
+__device__ __forceinline__ void unit_make3(const Args& a, int m, int h0, int hl, const Unit& d, const float4& q, float* xr) {
+  bf16* r = a.R + (size_t)m * Shp<P>::kHcDim;
+  float xc[4][8];  // the stored values the collapse reads: bf16 R' (MODE 1 / 3), R (0), e (2)
+  if constexpr (MODE == 2) {  // R = [e, e, e, e] (not kEmbedFromR), x = e
+    if constexpr (!P::kEmbedFromR) {
+#pragma unroll
+      for (int j = 0; j < 4; j++) *reinterpret_cast<uint4*>(r + j * Shp<P>::kHidden + h0) = d.r[0];
+    }
+    float v[8];
+    unpack8(d.r[0], v);
+    *reinterpret_cast<float4*>(xr + hl) = make_float4(v[0], v[1], v[2], v[3]);
+    *reinterpret_cast<float4*>(xr + hl + 4) = make_float4(v[4], v[5], v[6], v[7]);
+#pragma unroll
+    for (int k = 0; k < 8; k++) xc[0][k] = xc[1][k] = xc[2][k] = xc[3][k] = v[k];
+  } else {
+    float v[32], xi[4][8];
+#pragma unroll
+    for (int j = 0; j < 4; j++) unpack8(d.r[j], xi[j]);
+    if constexpr (MODE == 0) {
+#pragma unroll
+      for (int k = 0; k < 8; k++) v[4 * k] = xi[0][k], v[4 * k + 1] = xi[1][k], v[4 * k + 2] = xi[2][k], v[4 * k + 3] = xi[3][k];
+#pragma unroll
+      for (int j = 0; j < 4; j++)
+#pragma unroll
+        for (int k = 0; k < 8; k++) xc[j][k] = xi[j][k];
+    } else {
+      float cm[16], p[4], o[8];
+#pragma unroll
+      for (int i = 0; i < 4; i++) cm[4 * i] = d.cm[i].x, cm[4 * i + 1] = d.cm[i].y, cm[4 * i + 2] = d.cm[i].z, cm[4 * i + 3] = d.cm[i].w;
+      p[0] = d.p.x, p[1] = d.p.y, p[2] = d.p.z, p[3] = d.p.w;
+      unpack8(d.o, o);
+#pragma unroll
+      for (int j = 0; j < 4; j++) {
+        uint32_t wv[4];
+#pragma unroll
+        for (int k = 0; k < 8; k += 2) {
+          const float v0 = post1(cm, p, j, xi[0][k], xi[1][k], xi[2][k], xi[3][k], o[k]);
+          const float v1 = post1(cm, p, j, xi[0][k + 1], xi[1][k + 1], xi[2][k + 1], xi[3][k + 1], o[k + 1]);
+          wv[k / 2] = pack2(v0, v1);
+          v[4 * k + j] = MODE == 3 ? lo16(wv[k / 2]) : v0;
+          v[4 * (k + 1) + j] = MODE == 3 ? hi16(wv[k / 2]) : v1;
+          xc[j][k] = lo16(wv[k / 2]), xc[j][k + 1] = hi16(wv[k / 2]);
+        }
+        *reinterpret_cast<uint4*>(r + j * Shp<P>::kHidden + h0) = make_uint4(wv[0], wv[1], wv[2], wv[3]);
+      }
+    }
+#pragma unroll
+    for (int k = 0; k < 8; k++)
+      *reinterpret_cast<float4*>(xr + xsw(4 * hl + 4 * k)) = make_float4(v[4 * k], v[4 * k + 1], v[4 * k + 2], v[4 * k + 3]);
+  }
+  const float pre[4] = {q.x, q.y, q.z, q.w};
+  uint32_t ow[4];
+#pragma unroll
+  for (int k = 0; k < 8; k += 2)
+    ow[k / 2] = pack2(col1<P>(pre, xc[0][k], xc[1][k], xc[2][k], xc[3][k]),
+                      col1<P>(pre, xc[0][k + 1], xc[1][k + 1], xc[2][k + 1], xc[3][k + 1]));
+  *reinterpret_cast<uint4*>(a.inp + (size_t)m * Shp<P>::kHidden + h0) = make_uint4(ow[0], ow[1], ow[2], ow[3]);
+}
+// the norm of row mg's stored bf16(ol) by group g (64 threads: warps 2g, 2g + 1): collapse4's threads, dims, chains and
+// reductions with q = the stored value
+template <class P>
+__device__ __forceinline__ void norm4(const Args& a, int mg, float* red, int t, int g, const bf16* nws) {
+  using S = Shp<P>;
+  constexpr int KB = S::kColW / 2;  // base warps a warp of the group
+  const int rw = t >> 5, l = t & 31;
+  bf16* row = a.inp + (size_t)mg * S::kHidden;
+  uint4 u[KB][2];
+#pragma unroll
+  for (int k = 0; k < KB; k++) {
+    const int e = 32 * (2 * k + rw) + l;
+#pragma unroll
+    for (int c8 = 0; c8 < 2; c8++) u[k][c8] = __ldcg(reinterpret_cast<const uint4*>(row + e * 16 + c8 * 8));
+  }
+  float s[KB];
+#pragma unroll
+  for (int k = 0; k < KB; k++) {
+    const uint32_t wd[8] = {u[k][0].x, u[k][0].y, u[k][0].z, u[k][0].w, u[k][1].x, u[k][1].y, u[k][1].z, u[k][1].w};
+    float s2 = 0.f;
+#pragma unroll
+    for (int i = 0; i < 8; i++) {
+      const float q0 = lo16(wd[i]), q1 = hi16(wd[i]);
+      s2 = __fmaf_rn(q0, q0, s2);
+      s2 = __fmaf_rn(q1, q1, s2);
+    }
+    s[k] = s2;
+  }
+#pragma unroll
+  for (int k = 0; k < KB; k++) s[k] = warp_sum(s[k]);  // base warp 2k + rw
+  if (l == 0) {
+#pragma unroll
+    for (int k = 0; k < KB; k++) red[2 * k + rw] = s[k];
+  }
+  asm volatile("bar.sync %0, 64;\n" ::"r"(1 + g) : "memory");
+  float v = l < S::kColW ? red[l] : 0.f;  // the base's warp 0 over the 8 (10) warp sums
+  v = warp_sum(v);
+  const float rs = norm_rs<P>(v);
+#pragma unroll
+  for (int k = 0; k < KB; k++) {
+    const int e = 32 * (2 * k + rw) + l;
+    const uint32_t wd[8] = {u[k][0].x, u[k][0].y, u[k][0].z, u[k][0].w, u[k][1].x, u[k][1].y, u[k][1].z, u[k][1].w};
+    float w[16];
+    unpack8(*reinterpret_cast<const uint4*>(nws + e * 16), w);
+    unpack8(*reinterpret_cast<const uint4*>(nws + e * 16 + 8), w + 8);
+    uint32_t o[8];
+#pragma unroll
+    for (int i = 0; i < 8; i++) o[i] = pack2(norm_out(lo16(wd[i]), rs, w[2 * i]), norm_out(hi16(wd[i]), rs, w[2 * i + 1]));
+    uint4* d = reinterpret_cast<uint4*>(row + e * 16);
+    d[0] = make_uint4(o[0], o[1], o[2], o[3]);
+    d[1] = make_uint4(o[4], o[5], o[6], o[7]);
+  }
+}
+// pf_finish's partial sums, discard, coefficients and pre_out; the collapse → norm4 on the stored bf16(ol)
+template <class P, int MODE, bool DISC>
+__device__ __noinline__ void pf_finish3(const Args& a, PfSmem<P>& s, int b) {
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const bool w8 = tid < kPfNT;
+  const int m0 = b * kPfRB, M = min(kPfRB, a.M - m0);
+  bf16* nws = reinterpret_cast<bf16*>(&s.xs[0][0]);
+  if (w8) {
+    for (int i = tid; i < Shp<P>::kHidden / 8; i += kPfNT) reinterpret_cast<uint4*>(nws)[i] = reinterpret_cast<const uint4*>(a.nw)[i];
+    for (int i = tid; i < M * kOut; i += kPfNT) {  // y = P_0, y += P_c in chunk order; the loads in flight
+      const int m = i / kOut, n = i % kOut;
+      const float* src = a.ws + ws_off<P>(0, a.wr0 + m0 + m) + n;  // chunk k at + k · kWsReg
+      float pv[Shp<P>::kChunks];
+#pragma unroll
+      for (int k = 0; k < Shp<P>::kChunks; k++) pv[k] = __ldcg(src + (size_t)k * kWsReg);
+      float y = pv[0];
+#pragma unroll
+      for (int k = 1; k < Shp<P>::kChunks; k++) y = __fadd_rn(y, pv[k]);
+      s.vmix[i] = y;
+    }
+  }
+  __syncthreads();
+  if constexpr (DISC) {
+    if (M == kPfRB && ((a.wr0 + m0) & (kPfRB - 1)) == 0) {
+      const char* base = reinterpret_cast<const char*>(a.ws + ws_off<P>(0, a.wr0 + m0));
+      for (int l = tid; l < Shp<P>::kChunks * (kWsReg * 4 / 128); l += blockDim.x)
+        asm volatile("discard.global.L2 [%0], 128;\n" ::"l"(base + (size_t)l * 128) : "memory");
+    }
+  }
+  if (w8) {  // coefficients: warp w → rows 2w (lanes 0–15), 2w + 1 (lanes 16–31); pre_out for every row
+    const int hb = lane & 16, m = 2 * warp + (hb >> 4);
+    const float* vm = s.vmix + min(m, M - 1) * kOut;
+    float po, cm;
+    coeffs<P>(vm, mix_factor<P, MODE>(vm[24]), a.sb, hb, po, cm);
+    if (m < M) {
+      if ((lane & 15) < 4) a.post[(size_t)(m0 + m) * 4 + (lane & 3)] = po;
+      a.comb[(size_t)(m0 + m) * 16 + (lane & 15)] = cm;
+    }
+    if (tid < M * 4) {
+      const float* v2 = s.vmix + (tid >> 2) * kOut;
+      a.pre_out[size_t(m0) * 4 + tid] = pre_of<P>(v2[tid & 3], mix_factor<P, MODE>(v2[24]), a.sb[24], a.sb[tid & 3]);
+    }
+    // the norm: group g (warps 2g, 2g + 1) → rows g, g + 4, g + 8, g + 12 (nws written before the barrier above)
+    const int g = tid >> 6, t = tid & 63;
+#pragma unroll 1
+    for (int m2 = g, it = 0; m2 < M; m2 += 4, it++) norm4<P>(a, m0 + m2, s.red[g][it & 1], t, g, nws);
+  }
+  if (tid == 0) a.cnt[a.wr0 + m0] = 0u;
+  __syncthreads();  // xs / vmix / red reused by the next finish
+}
+
+// k_pf2's loop and tickets with unit_make3 (and each unit's pre) and pf_finish3
+template <class P, int MODE, int NB, bool DISC, bool CPA = false>
+__global__ void __launch_bounds__(kNT, 2) k_pf3(Args a) {
+  __shared__ __align__(128) PfSmem<P> s;
+  const int c = blockIdx.x, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int nblk = (a.M + kPfRB - 1) / kPfRB, b0 = blockIdx.y * NB, b1 = min(b0 + NB, nblk);
+  constexpr uint32_t wb = MODE == 2 ? kWBytesB : wbytes<P>();
+  if constexpr (CPA) {
+    if (tid < 32) {
+      if (tid == 0) mbar_init32(&s.bar);
+      __syncwarp();
+      cpa_load<wb>(s.W, reinterpret_cast<const uint8_t*>(a.w) + (size_t)c * wb, tid, &s.bar);
+    }
+  } else if (tid == 0) {
+    mbar_init(&s.bar);
+    tma_load(s.W, reinterpret_cast<const uint8_t*>(a.w) + (size_t)c * wb, wb, &s.bar);
+  }
+  griddep_wait();
+  if (warp == 8) {  // the ticket warp
+    unsigned pend = 0;
+    nb_arrive(kBarA, kNT);
+#pragma unroll 1
+    for (int b = b0; b < b1; b++) {
+      nb_sync(kBarTK, 160);
+      if (b + 1 < b1) nb_arrive(kBarA, kNT);
+      if (lane == 0) {
+        __threadfence();
+        if (atom_add_acq_rel(a.cnt + a.wr0 + b * kPfRB, 1u) == Shp<P>::kChunks - 1) pend |= 1u << (b - b0);
+      }
+    }
+    if (lane == 0) s.ticket = pend;
+  } else {
+    const int um = tid >> 3, hl = (tid & 7) * 8, h0 = c * kCh + hl;  // warps 0–3: unit (row um, dims h0 …)
+    Unit d;
+    float4 q;
+    if (tid < 128 && b0 * kPfRB + um < a.M) unit_load<P, MODE>(a, b0 * kPfRB + um, h0, d), unit_pre3<P, MODE>(a, b0 * kPfRB + um, q);
+#pragma unroll 1
+    for (int b = b0; b < b1; b++) {
+      const int m0 = b * kPfRB, M = min(kPfRB, a.M - m0);
+      if (tid < 128 && um < M) unit_make3<P, MODE>(a, m0 + um, h0, hl, d, q, s.xs[um]);
+      nb_sync(kBarA, kNT);  // [A] xs ready (and the ticket warp done with the previous block's TK)
+      if (tid < 128) {
+        if (b + 1 < b1 && m0 + kPfRB + um < a.M)  // the next block
+          unit_load<P, MODE>(a, m0 + kPfRB + um, h0, d), unit_pre3<P, MODE>(a, m0 + kPfRB + um, q);
+      } else {
+        if (lane < kOut && 4 * (warp - 4) < M) {  // warp 4 + k → rows 4k … 4k + 3
+          if (b == b0) mbar_wait(&s.bar, 0);
+          pf_chains<P, MODE>(a, s, c, m0, 4 * (warp - 4), M);
+        }
+        nb_arrive(kBarTK, 160);  // this block's partials stored (for the ticket warp)
+      }
+      nb_sync(kBarB, kPfNT);  // [B] xs free
+    }
+  }
+  __syncthreads();
+  const unsigned pend = s.ticket;
+  griddep_launch();
+  if (!pend) return;
+  __threadfence();
+#pragma unroll 1
+  for (int b = b0; b < b1; b++)
+    if (pend >> (b - b0) & 1) pf_finish3<P, MODE, DISC>(a, s, b);
+}
+
 // ---- tail: the post alone, and / or the collapse with the previous mixer's pre (kPrePrev models) --------------------------
 // One CTA (H / 16 threads, 16 dims a thread: the base's collapse threads) a row, programmatic launch. in: the post
 // (R'_j = bf16(post1(…)), the expression of make_unit, stored in place; nullptr: R as stored). pre: the collapse of the
@@ -1370,6 +1619,20 @@ void pf2(const Args& a, int nb, bool disc, cudaStream_t s, bool cpa = false) {  
                           : (disc ? k_pf2<P, MODE, 2, true, true> : k_pf2<P, MODE, 2, false, true>))
                : (nb == 4 ? (disc ? k_pf2<P, MODE, 4, true, false> : k_pf2<P, MODE, 4, false, false>)
                           : (disc ? k_pf2<P, MODE, 2, true, false> : k_pf2<P, MODE, 2, false, false>));
+  launch_pdl(k, g, kNT, 0, s, a);
+}
+
+// pf3 (kPrePrev + kNormRounded policies): pf2's grid, NB and discard with the collapse in the units — the base's bits
+template <class P, int MODE>
+void pf3(const Args& a, int nb, bool disc, cudaStream_t s, bool cpa = false) {  // nb 2 | 4
+  static_assert(Shp<P>::kPrePrev && Shp<P>::kNormRounded, "pf3: the collapse of the previous mixer's pre, the norm of bf16(ol)");
+  if (a.M <= 0) return;
+  pre_check<P, MODE>(a);
+  const dim3 g(Shp<P>::kChunks, (a.M + kPfRB * nb - 1) / (kPfRB * nb));
+  auto k = cpa ? (nb == 4 ? (disc ? k_pf3<P, MODE, 4, true, true> : k_pf3<P, MODE, 4, false, true>)
+                          : (disc ? k_pf3<P, MODE, 2, true, true> : k_pf3<P, MODE, 2, false, true>))
+               : (nb == 4 ? (disc ? k_pf3<P, MODE, 4, true, false> : k_pf3<P, MODE, 4, false, false>)
+                          : (disc ? k_pf3<P, MODE, 2, true, false> : k_pf3<P, MODE, 2, false, false>));
   launch_pdl(k, g, kNT, 0, s, a);
 }
 

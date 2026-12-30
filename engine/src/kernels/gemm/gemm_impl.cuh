@@ -50,6 +50,9 @@
 #ifndef PLUS_GEMM_PFMX4_TEST_FORMS  // (the test TU: k_pfmx4's timing knockouts, prefill tile configs 16 / 26 / 46)
 #define PLUS_GEMM_PFMX4_TEST_FORMS 0
 #endif
+#ifndef PLUS_GEMM_PFMXW  // mxfp8_a8 prefill on k_pfmx4's tile with the epilogue a consumer warp's own (gemm_pfmxw.cuh,
+#define PLUS_GEMM_PFMXW 0  // gemm_model().pf_mxw: P1065): built only where a model asks
+#endif
 #if PLUS_GEMM_E8
 #include "kernels/gemm/gemm_e8.cuh"
 #endif
@@ -58,6 +61,9 @@
 #endif
 #if PLUS_GEMM_PFMX4 && PLUS_GEMM_FB
 #include "kernels/gemm/gemm_pfmx4.cuh"
+#endif
+#if PLUS_GEMM_PFMXW && PLUS_GEMM_FB
+#include "kernels/gemm/gemm_pfmxw.cuh"
 #endif
 
 namespace PLUS_NS {
@@ -303,6 +309,25 @@ void pf_mx4_launch(const gpf::Args& a, cudaStream_t s) {  // P2941 pf_mx4 (form 
   launch_cfg(reinterpret_cast<const void*>(fn), dim3(ntot), dim3(gpf::pmx4::NTH), gpf::pmx4::SMEM, s, 1, args);
 }
 #endif
+#if PLUS_GEMM_PFMXW
+template <bool LATE>
+void pf_mxw_launch(const gpf::Args& a, bool persist, cudaStream_t s) {  // P1065 pf_mxw (form 7; 17: persistent)
+  auto* fn = gpf::k_pfmxw<LATE>;
+  static bool init = (opt_in(fn, gpf::pmxw::SMEM), true);
+  (void)init;
+  static const int nsm = [] {
+    int d = 0, n = 0;
+    CUDA_CHECK(cudaGetDevice(&d));
+    CUDA_CHECK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, d));
+    return n;
+  }();
+  gpf::Args aa = a;
+  void* args[] = {&aa};
+  const int ntot = a.mtiles * a.ntiles;
+  launch_cfg(reinterpret_cast<const void*>(fn), dim3(persist ? std::min(ntot, nsm) : ntot), dim3(gpf::pmxw::NTH),
+             gpf::pmxw::SMEM, s, 1, args);
+}
+#endif
 template <bool B, bool LATE>
 void pf_fb2_launch(const gpf::Args& a, cudaStream_t s) {  // pf_fb2 (GLM P1016)
   auto* fn = B ? gpf::k_pffb<LATE> : gpf::k_pffa<LATE>;
@@ -331,16 +356,33 @@ void pf_fb2_launch(const gpf::Args& a, cudaStream_t s) {  // pf_fb2 (GLM P1016)
 // knockouts 6 + 10 · KO: 16 no MMA, 26 no staging, 46 no epilogue. The rule (glim-u9, C 12-19 — measured on Glimmer's
 // two k only, the threshold between them): P2941 at k ≥ 4096 (fc2 k 8960, M 4096: ×1.29–1.36 → ×1.22–1.32 of the MMA
 // floor over three runs; at k 1536 the tile's epilogue is not hidden with one CTA an SM: qkv ×1.49–1.57 → ×1.73–1.76).
+// mxfp8_a8 with PLUS_GEMM_PFMXW (gemm_pfmxw.cuh): 7 = P1065 pf_mxw, form 6's tile and copies with each consumer warp's
+// epilogue through its own staging (no CTA barrier, the ring not aliased), one tile a CTA; 17 = the same persistent (one
+// CTA an SM over the tiles, the next tile's stages under the epilogue). The rule (pf_mxw on): a plain weight's kEpiBf16 /
+// kEpiRelu2 / kEpiAdd at M > 512, k % 128 == 0 — form kPfMxwForm (17 with pf_mxw_p, P1066); kEpiRelu2Q (theirs alone)
+// at any M.
 // (e8b: its own schedules, gemm_e8.cuh.)
+constexpr int kPfMxwForm = 7;
 int g_pf_force = -1;  // tests
 int pf_cfg(int fmt, const GemmOut& o, int M, const GemmModel& md) {
+  if (o.epi == kEpiRelu2Q) {  // (P1065's forms only, any M; a test's forced form if it is one of them)
+    if (!PLUS_GEMM_PFMXW || !md.pf_mxw || !md.mx_bc || fmt != kGemmMxfp8A8 || o.L->glu || o.L->k % 128 || o.L->n % 32 ||
+        !o.q || o.ldq % 16)
+      qlog::fail("gemm", "kEpiRelu2Q: P1065 pf_mxw (built, on), mx_bc, a plain mxfp8_a8 weight (k %% 128, n %% 32), q / ldq");
+    return g_pf_force == 7 || g_pf_force == 17 ? g_pf_force : md.pf_mxw_p ? 17 : kPfMxwForm;
+  }
   if (g_pf_force >= 0) return g_pf_force;
   // P900: the model's table, among the forms whose switches are on
   const int t = tune::pick(tune::kGemmPf, fmt, o.L->n, o.L->k, o.epi, M, md.tune);
   if (t >= 0 && (t == 5 ? md.pf_mx2 : t == 8 || t == 9 ? md.pf_fb : t == 10 || t == 12 ? md.pf_fb2
-                 : t == 6 ? md.pf_mx4 && PLUS_GEMM_PFMX4 : true))
+                 : t == 6 ? md.pf_mx4 && PLUS_GEMM_PFMX4 : t == 7 || t == 17 ? md.pf_mxw && PLUS_GEMM_PFMXW : true))
     return t;
   const bool glq = o.epi == kEpiGluQ;
+  if (M > 512 && fmt == kGemmMxfp8A8 && md.pf_mxw && !o.L->glu && o.L->k % 128 == 0 &&
+      (o.epi == kEpiBf16 || o.epi == kEpiRelu2 || o.epi == kEpiAdd)) {
+    if (!PLUS_GEMM_PFMXW) qlog::fail("gemm", "pf_mxw: not built (PLUS_GEMM_PFMXW)");
+    return md.pf_mxw_p ? 17 : kPfMxwForm;
+  }
   if (M > 512 && fmt == kGemmMxfp8A8 && md.pf_mx4 && o.L->k >= 4096) {
     if (!PLUS_GEMM_PFMX4) qlog::fail("gemm", "pf_mx4: not built (PLUS_GEMM_PFMX4)");
     return 6;
@@ -352,7 +394,7 @@ int pf_cfg(int fmt, const GemmOut& o, int M, const GemmModel& md) {
   return glq_fb ? 2 : M > 512 ? 0 : 1;
 }
 void pf_tile(int fmt, int cfg, int& BN, int& BM) {
-  BN = cfg == 2 || cfg == 8 || cfg == 6 || cfg == 16 || cfg == 26 || cfg == 46 ? 256 : 128;
+  BN = cfg == 2 || cfg == 8 || cfg == 6 || cfg == 16 || cfg == 26 || cfg == 46 || cfg == 7 || cfg == 17 ? 256 : 128;
   BM = fmt == kGemmMxfp8A8 ? (cfg == 1 ? 64 : 128) : (cfg == 3 || cfg == 12 ? 128 : 64);  // (the staged formats: 64)
 }
 template <class P, bool LATE>
@@ -382,6 +424,9 @@ void pf_dispatch(int cfg, const gpf::Args& a, cudaStream_t s) {
         if (cfg == 46) return pf_mx4_launch<false, 4>(a, s);
       }
 #endif
+#endif
+#if PLUS_GEMM_PFMXW
+      if (cfg == 7 || cfg == 17) return pf_mxw_launch<LATE>(a, cfg == 17, s);
 #endif
     }
   }
@@ -1059,6 +1104,8 @@ void gemm(int kind, const GemmOut* outs, int n, const GemmAct& act, int M, GemmW
   }
   int ids[kGemmMaxParts];
   if (kind == kGemmDec) {
+    for (int i = 0; i < n; i++)
+      if (outs[i].epi == kEpiRelu2Q) qlog::fail("gemm", "kEpiRelu2Q: the prefill kind only (P1065's forms)");
     // one launch for all where every split divides the largest; else one each
     int smax = 1;
     for (int i = 0; i < n; i++) smax = std::max(smax, outs[i].L->split);

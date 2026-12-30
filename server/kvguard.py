@@ -265,8 +265,8 @@ class KvGuard:
         """a running reply the pool has no room for ends with "length\""""
         self.full_ends += 1
         qlog.warn("req", f"#{r.id}: the cache memory is full — reply ends at {r.n_out:,} tokens", key=("kv full", r.id))
-        sched._push(r, [], "length")
         sched._finish(r, "length")
+        sched._push(r, [], "length")
 
     def call(self, sched, fn, *a):
         """fn(*a); the engine's "KV pool full" (thrown before the call changed anything, on every rank) ends that slot's
@@ -285,8 +285,8 @@ class KvGuard:
             if r is not None:
                 fin = "length" if r.n_out else "error"
                 r.error = "the server's cache memory is full" if full else msg.split(": ", 1)[-1]
-                sched._push(r, [], fin)
                 sched._finish(r, fin)
+                sched._push(r, [], fin)
             sched._reset(sched.slots[i])
             return None
 

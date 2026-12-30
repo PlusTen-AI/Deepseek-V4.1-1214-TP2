@@ -629,6 +629,7 @@ void launch_glu(const Lin& G, const Lin& U, const bf16* x, bf16* y, int M, cudaS
   CUDA_CHECK(cudaLaunchKernelEx(&cfg, kernel<C, false, CLU, false, true, SEQ, CS>, a));
 }
 void forward_glu(const Lin& G, const Lin& U, const bf16* x, bf16* y, int M, cudaStream_t s) {
+  if (p781::glu_takes(G, U, M, y)) return p781::forward_glu(G, U, x, y, M, s);  // P781 (a K-split pair)
   if (G.split == 1) return launch_glu<Small, false>(G, U, x, y, M, s);
   if (seq(G)) return launch_glu<Row8, false, true>(G, U, x, y, M, s);  // P780
   const int tp = g_force >= 0 ? g_force : tune::pick(tune::kLinPf, kPack12, G.n, G.k, 0, M, patch::on(patch::tune));
@@ -641,6 +642,8 @@ void forward_glu(const Lin& G, const Lin& U, const bf16* x, bf16* y, int M, cuda
 
 template <bool F32>
 void forward(const Lin& L, const bf16* x, void* y, int M, cudaStream_t s) {
+  if constexpr (!F32)
+    if (p781::takes(L, M, y)) return p781::forward(L, x, static_cast<bf16*>(y), M, s);  // P781 (split 1, bf16 out)
   if (seq(L)) return launch<Row8, F32, false, true>(L, x, y, M, s);  // P780 (takes(): P775 on or fp32)
   if (L.split > 1 && split_cl(L)) {  // P775 (fp32 outputs too: y not read back)
     // the tile: a P900 row, else Row at split 2 (bf16 outputs; the cluster caps residency at 2 CTAs an SM: 48 clusters of

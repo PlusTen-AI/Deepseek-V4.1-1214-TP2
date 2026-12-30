@@ -193,21 +193,63 @@ void launch_score_d(const ScoreP& p, int ce, cudaStream_t s) {
 }
 
 // ---- P4615 idx_dec: a decode-kind pass's selection in one launch ------------------------------------------------------
+constexpr int kDselNT = 1024, kDselMax = 16384;
+
+// ---- P4951 idx_dsel16 / P4950 idx_fuse: the selection over 16-bit keys ----------------------------------------------
+// A decode pass's scores are bf16 values (k_score's rbf), so the high 16 bits of their okey order them exactly as the
+// whole okey does (the low 16 bits follow from the high: 0 for a positive value, 0xFFFF for a negative one; ±0 is +0):
+// the top K by key64 = (okey, ~entry) is the set of keys16 > T16 plus the first `need` keys16 == T16 in entry order,
+// where T16 is found by two 8-bit radix passes over the keys16 (k_dsel's radix_kth walks okey's 32 bits and then the
+// entry bits — up to 8 passes — to the same set). Compact order is entry order (plain: i; candidate mode: the blocks
+// sorted by g), so the ties are taken by their compact index: the same lists, bit for bit.
+//   bin_find: every thread of the block calls it; threads 0 … 255 hold h = the count of bin 255 − tid (the others 0):
+//             out[0] = the bin b with Σ_{bins > b} < need ≤ Σ_{bins ≥ b}, out[1] = need − Σ_{bins > b}
+//   blk_excl: the block's exclusive prefix of v (ws: NT / 32 ints), *tot the total
+template <int NT>
+__device__ __forceinline__ int blk_excl(int v, int* ws, int* tot) {
+  const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
+  int x = v;
+#pragma unroll
+  for (int o = 1; o < 32; o <<= 1) {
+    const int u = __shfl_up_sync(0xffffffffu, x, o);
+    if (lane >= o) x += u;
+  }
+  if (lane == 31) ws[w] = x;
+  __syncthreads();
+  int base = 0, all = 0;
+#pragma unroll
+  for (int j = 0; j < NT / 32; j++) {
+    const int y = ws[j];
+    base += j < w ? y : 0, all += y;
+  }
+  __syncthreads();
+  *tot = all;
+  return base + x - v;
+}
+template <int NT>
+__device__ __forceinline__ void bin_find(int h, int need, int* ws, int* out) {
+  int tot;
+  const int ex = blk_excl<NT>(threadIdx.x < 256 ? h : 0, ws, &tot);
+  const int tid = threadIdx.x;
+  if (tid < 256 && ex + h >= need && ex < need) out[0] = 255 - tid, out[1] = need - ex;
+  __syncthreads();
+}
+
 // A CTA a row of the pass (1024 threads), writing the row's final list (idx, cnt) as idxsel's k_sel0 / k_selc + merge
 // tree + merge_final do, from the same rule: a row with U ≤ 512 entries (and a padding row: U = 0) — every entry 0 … U − 1
 // and count U (merge_final's dense_row); else its n compact scores (plain: n = U, entry i; candidate mode: n = nc, entry
 // 8·cand[i / 8].g + i % 8 — the blocks sorted, so compact order is entry order) as okeys in shared memory, the threshold
-// T of the top 512 by key64(okey, entry) from idxsel's radix_kth, and the selected entries in compact order (= ascending
-// entry: the lists' order) → idx[0 … 512), count 512. Keys are unique, so the set is the one the chunked path takes.
-// n ≤ kDselMax (shared memory); larger passes keep the base path.
-constexpr int kDselNT = 1024, kDselMax = 16384;
-template <int RATIO, bool CAND>
+// T of the top 512 by key64(okey, entry) from idxsel's radix_kth (P4951 D16: the 16-bit form above), and the selected
+// entries in compact order (= ascending entry: the lists' order) → idx[0 … 512), count 512. Keys are unique, so the set
+// is the one the chunked path takes. n ≤ kDselMax (shared memory); larger passes keep the base path.
+template <int RATIO, bool CAND, bool D16>
 __global__ void __launch_bounds__(kDselNT) k_dsel(const float* __restrict__ L, int ldl, const Cand* __restrict__ cand,
                                                   int ldc, const int* __restrict__ nc, const Seq* __restrict__ seqs, int B,
                                                   int r0, int* __restrict__ idx, int* __restrict__ cntout) {
   extern __shared__ __align__(16) uint32_t dsk[];
   __shared__ idxsel::RadixSh sh;
   __shared__ int wt[kDselNT / 32];
+  __shared__ int sel[4];
   __shared__ int sbg[CAND ? kCandBlocks : 1];  // candidate mode: the row's blocks (their g)
   const int rp = blockIdx.x, r = r0 + rp, tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
   int* orow = idx + (size_t)r * kCsaListLd;
@@ -224,27 +266,62 @@ __global__ void __launch_bounds__(kDselNT) k_dsel(const float* __restrict__ L, i
   for (int i = tid; i < n; i += kDselNT) dsk[i] = idxsel::okey(Lr[i]);
   if constexpr (CAND)
     for (int b = tid; b < (n + kBlk - 1) / kBlk; b += kDselNT) sbg[b] = cand[(size_t)rp * ldc + b].g;
+  if constexpr (D16)
+    if (tid < 256) sh.hist[tid] = 0;
   __syncthreads();
   auto gof = [&](int i) { return CAND ? kBlk * sbg[i / kBlk] + i % kBlk : i; };
-  auto kof = [&](int i) { return dsk[i]; };
-  const uint64_t T = n > K ? idxsel::radix_kth(kof, n, gof, K, sh) : 0;
   // compaction in compact order: thread t takes entries [t·E, t·E + E)
   const int E = (n + kDselNT - 1) / kDselNT, i0 = tid * E, i1 = min(n, i0 + E);
-  int cn = 0;
-  for (int i = i0; i < i1; i++) cn += idxsel::key64(dsk[i], gof(i)) >= T;
-  int x = cn;
+  if constexpr (D16) {
+    for (int i = tid; i < n; i += kDselNT) atomicAdd(&sh.hist[dsk[i] >> 24], 1);
+    __syncthreads();
+    bin_find<kDselNT>(tid < 256 ? sh.hist[255 - tid] : 0, K, wt, sel);
+    const uint32_t b1 = uint32_t(sel[0]);
+    if (tid < 256) sh.hist[tid] = 0;
+    __syncthreads();
+    for (int i = tid; i < n; i += kDselNT)
+      if ((dsk[i] >> 24) == b1) atomicAdd(&sh.hist[(dsk[i] >> 16) & 255], 1);
+    __syncthreads();
+    bin_find<kDselNT>(tid < 256 ? sh.hist[255 - tid] : 0, sel[1], wt, sel + 2);
+    const uint32_t T16 = b1 << 8 | uint32_t(sel[2]);
+    const int need = sel[3];
+    int gt = 0, eq = 0;
+    for (int i = i0; i < i1; i++) {
+      const uint32_t k = dsk[i] >> 16;
+      gt += k > T16, eq += k == T16;
+    }
+    int tot;
+    const int pre = blk_excl<kDselNT>(gt << 16 | eq, wt, &tot);
+    int gr = pre >> 16, er = pre & 0xFFFF;
+    for (int i = i0; i < i1; i++) {
+      const uint32_t k = dsk[i] >> 16;
+      if (k > T16) {
+        orow[gr + min(er, need)] = gof(i);
+        gr++;
+      } else if (k == T16) {
+        if (er < need) orow[gr + er] = gof(i);
+        er++;
+      }
+    }
+  } else {
+    auto kof = [&](int i) { return dsk[i]; };
+    const uint64_t T = n > K ? idxsel::radix_kth(kof, n, gof, K, sh) : 0;
+    int cn = 0;
+    for (int i = i0; i < i1; i++) cn += idxsel::key64(dsk[i], gof(i)) >= T;
+    int x = cn;
 #pragma unroll
-  for (int o = 1; o < 32; o <<= 1) {
-    const int u = __shfl_up_sync(0xffffffffu, x, o);
-    if (lane >= o) x += u;
-  }
-  if (lane == 31) wt[w] = x;
-  __syncthreads();
-  int pos = x - cn;
-  for (int v = 0; v < w; v++) pos += wt[v];
-  for (int i = i0; i < i1; i++) {
-    const int g = gof(i);
-    if (idxsel::key64(dsk[i], g) >= T) orow[pos++] = g;
+    for (int o = 1; o < 32; o <<= 1) {
+      const int u = __shfl_up_sync(0xffffffffu, x, o);
+      if (lane >= o) x += u;
+    }
+    if (lane == 31) wt[w] = x;
+    __syncthreads();
+    int pos = x - cn;
+    for (int v = 0; v < w; v++) pos += wt[v];
+    for (int i = i0; i < i1; i++) {
+      const int g = gof(i);
+      if (idxsel::key64(dsk[i], g) >= T) orow[pos++] = g;
+    }
   }
   for (int i = K + tid; i < kCsaListLd; i += kDselNT) orow[i] = -1;  // (none: n > 512 on every scored row)
   if (tid == 0) cntout[r] = K;
@@ -254,11 +331,15 @@ void launch_dsel(const float* L, int ldl, const Cand* cand, int ldc, const int* 
                  int rows, int* idx, int* cnt, cudaStream_t s) {
   const size_t smem = size_t(std::min(ldl, kDselMax)) * 4;
   static const bool init = [] {
-    CUDA_CHECK(cudaFuncSetAttribute(k_dsel<RATIO, CAND>, cudaFuncAttributeMaxDynamicSharedMemorySize, kDselMax * 4));
+    CUDA_CHECK(cudaFuncSetAttribute(k_dsel<RATIO, CAND, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, kDselMax * 4));
+    CUDA_CHECK(cudaFuncSetAttribute(k_dsel<RATIO, CAND, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kDselMax * 4));
     return true;
   }();
   (void)init;
-  k_dsel<RATIO, CAND><<<rows, kDselNT, smem, s>>>(L, ldl, cand, ldc, nc, seqs, B, r0, idx, cnt);
+  if (patch::on(patch::idx_dsel16))
+    k_dsel<RATIO, CAND, true><<<rows, kDselNT, smem, s>>>(L, ldl, cand, ldc, nc, seqs, B, r0, idx, cnt);
+  else
+    k_dsel<RATIO, CAND, false><<<rows, kDselNT, smem, s>>>(L, ldl, cand, ldc, nc, seqs, B, r0, idx, cnt);
   CUDA_CHECK(cudaGetLastError());
 }
 static_assert(kCsaListLd == kIdxTop, "the final list holds the 512 selected entries");

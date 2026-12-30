@@ -129,6 +129,8 @@ def main():
     ap.add_argument("--relu2c", action="store_true", help="P1413 at Mistral 5 Flash's shared / dense w1 only (bits, ms)")
     ap.add_argument("--a8d", action="store_true", help="P1440 gemm8d only: == the A8 contract (host int8 GEMM, exact) "
                     "at M 1 … 64, every piece size, xr / xh, fp32 / bf16 / acc out, and the a8d rule (decode kind)")
+    ap.add_argument("--r8", default="", help="gemm8r_k's forms at Muse Glimmer's A8 prompt sets (only this section): "
+                    "'diag' — run 1's knockouts and phase cycles; 'all' — the forms V 0 … 3 (bits vs V 0, ms)")
     a = ap.parse_args()
     sys.path.insert(0, a.fitq2)
     import fitq2 as F2
@@ -156,6 +158,10 @@ def main():
         sys.exit(1 if bad else 0)
     if a.glim:
         glim(X, bad)
+        print("PASS" if not bad else "FAIL:\n  " + "\n  ".join(bad))
+        sys.exit(1 if bad else 0)
+    if a.r8:
+        r8_test(X, bad, a.r8)
         print("PASS" if not bad else "FAIL:\n  " + "\n  ".join(bad))
         sys.exit(1 if bad else 0)
     shapes = [("fq3p5", 1536, 256, 128), ("fq3p5", 3072, 128, 128), ("fq5", 5632, 384, 128), ("fq6", 5632, 128, 128),
@@ -766,6 +772,159 @@ def glim(X, bad):
                   flush=True)
         del x6
         torch.cuda.empty_cache()
+    X.set_model(True, False)
+
+
+def r8_test(X, bad, mode):
+    """gemm8r_k (P1410 / P1412, the decode cache warm) in its forms — V bits 1 (the sums from 1.5 · 2^23) and 2 (the
+    stage released in parts), P1427 both — each y == the base form's (V 0, today's path; bit for bit),
+    ms a call vs the int8 floor 2·M·K·N / 206 TOPS. Muse Glimmer's A8 prompt sets at TP2 rank widths and TP1 widths:
+    q ‖ k ‖ v ‖ gate (fq5p5, bf16, a given operand), gate ‖ up with the SwiGLU (fq4, fitq_glu_n, a given operand), gate ‖
+    up fp32 halves (fitq_linear_n yf), down (fq4p5, its quant_k inside), o (fq6, the same); force 11 at M 200 (rows past
+    M, through the cache at any M): the GLU, down, and a rot_out 1 linear with a short last block (bf16 / fp32 out);
+    Mistral 5 Flash's (a8_xr off): the GDP input group, DSA q ‖ k ‖ v, dense w1 with P1413's relu2c, dense w2 (fp32 acc
+    out is not a prompt form). mode 'diag': run 1's knockouts (TP2 M 2048, TP1 M 8192 only); 'all': the forms."""
+    X.set_model(True, True)
+    X.set_pf8n(True)
+    X.dcache(640 << 20)
+
+    def mk(code, K, N, si=None, ro=128):
+        cv, W, c, unit, wide = CODES[code]
+        st = torch.randint(-2**31, 2**31 - 1, (K // 16, N // 16, W), dtype=torch.int32, device="cuda")
+        sr = torch.rand(N, device="cuda") * 0.02 + 0.005
+        si = si if si is not None else (torch.randint(0, 2, (K,), device="cuda") * 2 - 1).half()
+        so = (torch.randint(0, 2, (N,), device="cuda") * 2 - 1).half() if ro > 1 else torch.empty(0, dtype=torch.half,
+                                                                                                    device="cuda")
+        return st, sr, si, so, cv, unit
+
+    def packed(L, x):  # the boundary's operand form (glim's)
+        M, K = x.shape
+        a8_, s8_, S8_ = X.quant8(L[0], L[1], L[2], L[3], L[4], L[5], 128, x)
+        nkb = K // 128
+        opb = torch.zeros(M, 2 * K, dtype=torch.uint8, device="cuda")
+        opb[:, :K] = a8_.view(torch.uint8)
+        opb[:, K:K + 4 * nkb] = s8_.contiguous().view(torch.uint8).reshape(M, 4 * nkb)
+        opb[:, K + 4 * nkb:K + 4 * nkb + 4] = S8_.contiguous().view(torch.uint8).reshape(M, 4)
+        return opb
+
+    if mode == "diag":
+        arms = [("base", 0, 0), ("P1427", 1, 0), ("ko1-noMMA", 0, 1), ("ko2-nocopy", 0, 2), ("ko4-noepi", 0, 4)]
+        sets = ((2, (2048,)), (1, (8192,)))
+    else:
+        arms = [("V0", 0, 0), ("V1", 1, 0), ("V2", 2, 0), ("V3", 3, 0)]
+        sets = ((2, (2048, 4096, 8192)), (1, (2048, 4096, 8192)))
+
+    def run_arms(name, K, N, M, run, tm, tag, profv=(0, 3)):
+        it = max(3, int(40 * 2048 / M)) if tm else 0
+        fl = 2 * M * K * N / 206e12 * 1e3
+        ref, line = None, []
+        for an, v, ko in arms:
+            X.test_r8(v, ko)
+            y = [t.cpu() for t in run()]
+            ms = tm(it) if tm else float("nan")
+            if ko == 0:
+                if ref is None:
+                    ref = y
+                elif not (len(y) == len(ref) and len(y) > 0 and all(torch.equal(p, q) for p, q in zip(ref, y))):
+                    bad.append(f"r8 {tag} {name} M {M} {an}: y != V0")
+                    an += " DIFFERS"
+            line.append(f"{an} {ms:.4f} ({ms / fl:.2f}×)" if tm else an + " ==" * ("DIFFERS" not in an))
+        prof = []
+        if tm:
+            for v in profv:
+                X.test_r8(v, 8)
+                X.r8prof()
+                tm(it)
+                c = X.r8prof()
+                prof.append(f"V{v}: cons full-wait {c[0] / max(c[1], 1):.1%} of loop, epi/handover {c[2] / max(c[1] + c[2], 1):.1%};"
+                            f" prod empty-wait {c[4] / max(c[5], 1):.1%}")
+        X.test_r8(-1, 0)
+        print(f"r8 {tag} {name:10s} {K:5d}→{N:5d} M {M}: floor {fl:.4f} · " + " · ".join(line), flush=True)
+        if prof:
+            print(f"r8 {tag} {name:10s} phases " + " | ".join(prof), flush=True)
+
+    for world, Ms in sets:
+        H, F, Q = 6656, 19968 // world, 4096 // world
+        sig = lambda: (torch.randint(0, 2, (H,), device="cuda") * 2 - 1).half()  # noqa: E731
+        si_a, si_f = sig(), sig()
+        qkvg = [mk("fq5p5", H, n, si_a) for n in (Q, 256 // world, 256 // world, Q)]
+        gu = [mk("fq4", H, F, si_f) for _ in range(2)]
+        down, o = mk("fq4p5", F, H), mk("fq6", Q, H)
+        for M in Ms:
+            x6 = (torch.randn(M, H, device="cuda") * 2).bfloat16()
+            cases = []
+            L = qkvg
+            aq = ([l[0] for l in L], [l[1] for l in L], [l[2] for l in L], [l[3] for l in L], L[0][4], L[0][5], 128)
+            opq = packed(L[0], x6)
+            cases.append(("q|k|v|gate", H, sum(l[0].shape[1] * 16 for l in L),
+                          lambda: X.linear_n(*aq, [x6] * 4, 1, False, opq),
+                          lambda it: X.bench_op(*aq, x6, False, opq, it)))
+            L = gu
+            ag = ([l[0] for l in L], [l[1] for l in L], [l[2] for l in L], [l[3] for l in L], L[0][4], L[0][5], 128)
+            opg = packed(L[0], x6)
+            cases.append(("gate|up", H, 2 * F, lambda: X.glu(*ag, x6, opg, 0),
+                          lambda it: X.glu(*ag, x6, opg, it)[1].item()))
+            if mode != "diag" and M == 2048:
+                cases.append(("gu fp32", H, 2 * F, lambda: X.linear_n(*ag, [x6, x6], 1, True, opg), None))
+            for name, L, K in (("down", down, F), ("o", o, Q)):
+                x = (torch.randn(M, K, device="cuda") * 2).bfloat16()
+                cases.append((name, K, H, lambda L=L, x=x: [X.linear(*L, 128, x, 1, None, 1, True, 0)],
+                              lambda it, L=L, x=x: X.bench(*L, 128, x, 1, 1, it)))
+            X.dcache_clear()
+            for name, K, N, run, tm in cases:
+                run_arms(name, K, N, M, run, tm, f"TP{world}")
+            del cases, x6, opq, opg
+            X.dcache_clear()
+            torch.cuda.empty_cache()
+        if mode != "diag" and world == 2:  # force 11 at M 200: rows past M, any M through the cache
+            X.force(11)
+            M = 200
+            x6 = (torch.randn(M, H, device="cuda") * 2).bfloat16()
+            opg = packed(gu[0], x6)
+            ag = ([l[0] for l in gu], [l[1] for l in gu], [l[2] for l in gu], [l[3] for l in gu], gu[0][4], gu[0][5], 128)
+            h1 = mk("fq6", 2048, 1040, ro=1)
+            x2 = (torch.randn(M, 2048, device="cuda") * 2).bfloat16()
+            xd = (torch.randn(M, F, device="cuda") * 2).bfloat16()
+            for name, run in (("glu f11", lambda: X.glu(*ag, x6, opg, 0)),
+                              ("down f11", lambda: [X.linear(*down, 128, xd, 1, None, 1, True, 0)]),
+                              ("ro1 bf16", lambda: [X.linear(*h1, 1, x2, 1, None, 1, True, 0)]),
+                              ("ro1 fp32", lambda: [X.linear(*h1, 1, x2, 0, None, 1, True, 0)])):
+                X.dcache_clear()
+                run_arms(name, 0, 0, M, run, None, "f11")
+            X.force(0)
+            del x6, opg, x2, xd, h1
+        del qkvg, gu, down, o
+        X.dcache_clear()
+        torch.cuda.empty_cache()
+    if mode != "diag":  # Mistral 5 Flash's prompt calls (its form: a8_xr off)
+        X.set_a8_xr(False)
+        sig = (torch.randint(0, 2, (5632,), device="cuda") * 2 - 1).half()
+        gdp = [mk("fq5", 5632, n, sig) for n in (2560, 7680, 3840, 1280)]
+        qkv = [mk("fq5", 5632, n, sig) for n in (8192, 256, 256)]
+        w1, w2 = mk("fq5", 5632, 11264), mk("fq5", 11264, 5632)
+        for M in (2048, 8192):
+            x = (torch.randn(M, 5632, device="cuda") * 2).bfloat16()
+            xw = (torch.randn(M, 11264, device="cuda") * 2).bfloat16()
+            x4 = (torch.randn(M, 5632, device="cuda") * 4).bfloat16()
+            cases = []
+            for name, L in (("gdp.in", gdp), ("dsa.qkv", qkv)):
+                a_ = ([l[0] for l in L], [l[1] for l in L], [l[2] for l in L], [l[3] for l in L], L[0][4], L[0][5], 128)
+                cases.append((name, 5632, sum(l[0].shape[1] * 16 for l in L),
+                              lambda a_=a_, n=len(L): X.linear_n(*a_, [x] * n, 1, False),
+                              lambda it, a_=a_, n=len(L): X.bench_n(*a_[:4], n, *a_[4:], x, True, 1, it)))
+            cases.append(("w1 relu2c", 5632, 11264, lambda: X.relu2c(*w1, 128, x4, 16.0, 0),
+                          lambda it: X.relu2c(*w1, 128, x4, 16.0, it)[1].item()))
+            cases.append(("dense.w2", 11264, 5632, lambda: [X.linear(*w2, 128, xw, 1, None, 1, True, 0)],
+                          lambda it: X.bench(*w2, 128, xw, 1, 1, it)))
+            X.dcache_clear()
+            for name, K, N, run, tm in cases:
+                run_arms(name, K, N, M, run, tm, "m5f", profv=())
+            del cases, x, xw, x4
+            X.dcache_clear()
+            torch.cuda.empty_cache()
+        X.set_a8_xr(True)
+    X.set_pf8(False, False)
+    X.set_pf8n(False)
     X.set_model(True, False)
 
 

@@ -88,6 +88,8 @@ template <class Pol, int KF, bool PDL, int NS, int CL>
 __global__ void __launch_bounds__(NW * 32, 1) dturns_k(typename Pol::Args A) {
   static_assert(!Pol::kRel, "the turns kernel has no relative bias");
   static_assert(CL == 1 || (CL == 2 && split_of<Pol>::v == 2), "the cluster form: a policy with halves");
+  constexpr bool TREE = tree_of<Pol>::v;  // core.cuh's decode-kind tree groups (virtual tiles, NS-aligned)
+  static_assert(!TREE || CL == 1, "tree groups: the in-turn form only");
   using SM = Smem<KF, NS>;
   constexpr bool SL = SM::SL, NV = SM::NV;
   constexpr int TB = SM::TB;
@@ -116,6 +118,11 @@ __global__ void __launch_bounds__(NW * 32, 1) dturns_k(typename Pol::Args A) {
     // cluster form: jobs — a chunk with halves, or chunks 2j, 2j + 1 without) ----
     int b, rem = it, r0 = 0, n = 0, p0 = 0, tpc = 1, clo = 0, nch = 1, h = 0, nj = 1;
     bool found = false;
+    int tc0 = 0;  // TREE: the group's first chain
+    if constexpr (TREE) {
+      found = tree_find<Pol, RT>(R, local, rem, tc0, r0, n, p0, tpc, clo, nch);
+      h = dec_half<Pol>(local, tpc), nj = nch;
+    } else
     for (b = 0; b < R.B; ++b) {
       r0 = R.seq[b], n = R.seq[b + 1] - r0;
       if (n <= 0) continue;
@@ -147,15 +154,22 @@ __global__ void __launch_bounds__(NW * 32, 1) dturns_k(typename Pol::Args A) {
     }
     const bool xch = CL == 2 && h;  // a halves job of the cluster form: this CTA runs half cr, then the exchange
     const int RT0 = rt * RT, RTe = min(RT0 + RT, kG * n);
-    const int Pf = p0 + RT0 / kG, Pl = p0 + (RTe - 1) / kG;
+    int Pf = p0 + RT0 / kG, Pl = p0 + (RTe - 1) / kG;
+    int cA = 0, nK = 1;  // TREE: the row tile's chains cA … cA + nK − 1 (its rows' positions: Pf … Pl)
+    if constexpr (TREE) {
+      Pf = INT_MAX, Pl = -1;
+      for (int r = r0 + RT0 / kG; r <= r0 + (RTe - 1) / kG; ++r) Pf = min(Pf, R.pos[r]), Pl = max(Pl, R.pos[r]);
+      cA = chain_from(R, tc0, r0 + RT0 / kG);
+      nK = chain_from(R, cA, r0 + (RTe - 1) / kG) - cA + 1;
+    }
     const int lo = local ? max(0, Pf - (Pol::kWindow - 1)) : 0, hi = Pl;
     const int ca = clo + c;  // chunk ca: keys of 64-key units ca·tpc … (ca + 1)·tpc − 1
     int ta = max(lo / TN, ca * tpc * TPU), tb = min(hi / TN, (ca + 1) * tpc * TPU - 1);
     // halves: the second half's first tile; the cluster form cuts the tiles to this CTA's half, CL 1 sets the first
     // half aside at the turn that ends it (block vh: whole units a half, so a block never straddles)
-    int vh = INT_MAX;
+    int vh = INT_MAX, t1 = INT_MAX;
     if (h) {
-      const int t1 = (ca * tpc + h) * TPU;
+      t1 = (ca * tpc + h) * TPU;
       if (CL == 2) {
         if (cr == 0) tb = min(tb, t1 - 1);
         else ta = max(ta, t1);
@@ -163,17 +177,46 @@ __global__ void __launch_bounds__(NW * 32, 1) dturns_k(typename Pol::Args A) {
         vh = (t1 - ta) / NS;  // (ta: the chunk's first tile — non-local, lo 0)
       }
     }
-    const int ntl = max(0, tb - ta + 1);  // (0: no key of the chunk for these rows — core_k writes the empty partial)
+    int ntl = max(0, tb - ta + 1);  // (0: no key of the chunk for these rows — core_k writes the empty partial)
+    // TREE's virtual tiles (core.cuh): ta … ta + vS − 1 shared, then chain cA + k's tiles vz … vz + vL − 1 (vS, vL whole
+    // blocks: a block is NS consecutive tiles of one chain or shared; tiles past tb empty)
+    int vS = ntl, vz = 0, vL = 0;
+    if constexpr (TREE) {
+      const int tz = max(p0 / TN, ta), z2 = ta + (tz - ta) / NS * NS;
+      if (z2 <= tb) vS = z2 - ta, vz = z2, vL = (tb - z2 + NS) / NS * NS, ntl = vS + nK * vL;
+    }
+    auto vt = [&](int i, int& kc) {  // virtual tile i → its tile, its chain − cA in kc (−1: shared)
+      if (!TREE || i < vS) {
+        kc = -1;
+        return ta + i;
+      }
+      const int u = i - vS;
+      kc = u / vL;
+      return vz + u - kc * vL;
+    };
+    (void)vt;
     const int nv = (ntl + NS - 1) / NS;   // turn blocks: tiles ta + NS·v … ta + NS·v + NS − 1
 
     // ---- this warp's rows (core_k's) ----
     const int wr0 = RT0 + 16 * warp;
     const bool wact = wr0 < RTe;
     const int wrl = min(wr0 + 15, RTe - 1);
-    const int twf = p0 + wr0 / kG, twl = p0 + wrl / kG;
+    int twf = p0 + wr0 / kG, twl = p0 + wrl / kG;
     const int rowA = wr0 + g8, rowB = rowA + 8;
     const bool vA = wact && rowA < RTe, vB = wact && rowB < RTe;
-    const int tA = vA ? p0 + rowA / kG : twf, tB = vB ? p0 + rowB / kG : twf;
+    int tA = vA ? p0 + rowA / kG : twf, tB = vB ? p0 + rowB / kG : twf;
+    // TREE: the warp's token, its chain − cA, that chain's chunks; its second half's first block (t1 past tb: none —
+    // INT_MAX − 1, the merge with an empty half at the end as the base)
+    int wk = 0, wclo = clo, wnch = nch;
+    if constexpr (TREE) {
+      if (wact) {
+        const int tok = r0 + wr0 / kG, wc = chain_from(R, cA, tok);
+        const int pc = R.pos[R.seq[wc]], pe = R.pos[R.seq[wc + 1] - 1];
+        wk = wc - cA, wclo = dec_clo<Pol>(local, pc, tpc), wnch = (pe / Pol::kTile) / tpc - wclo + 1;
+        twf = twl = tA = tB = R.pos[tok];
+      }
+      if (h) vh = t1 > tb ? INT_MAX - 1 : (vL == 0 || t1 < vz ? t1 - ta : vS + wk * vL + (t1 - vz)) / NS;
+    }
     float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.f, 0.f}, O[16][4];
 #pragma unroll
     for (int i = 0; i < 16; ++i) O[i][0] = O[i][1] = O[i][2] = O[i][3] = 0.f;
@@ -196,7 +239,14 @@ __global__ void __launch_bounds__(NW * 32, 1) dturns_k(typename Pol::Args A) {
     // addresses and zero fill for keys outside [lo, hi]); this thread's 16-B pieces p = gt + 128k (HB / 16 a key)
     auto load = [&](int isv, int i) {
       if (i >= nv) return;
-      const int j0 = (ta + NS * i) * TN;
+      int kc;
+      const int j0 = vt(NS * i, kc) * TN;
+      // TREE: chain cA + kc's keys (kc ≥ 0) — from its first position pk at kvw row rk + j − pk, none past its last
+      int rk = 0, pk = INT_MAX, hk = hi;
+      if constexpr (TREE) {
+        if (kc >= 0) rk = R.seq[cA + kc], pk = R.pos[rk], hk = min(hi, R.pos[R.seq[cA + kc + 1] - 1]);
+      }
+      (void)rk, (void)pk, (void)hk;
       uint8_t* base = raw(isv, i);
       const PageView& P = A.kv.pages;
       const int hoff = (isv ? kKvH * HB : 0) + g * HB;
@@ -212,7 +262,8 @@ __global__ void __launch_bounds__(NW * 32, 1) dturns_k(typename Pol::Args A) {
       }
       auto rowp = [&](int key) {  // key j0 + key's row (in [lo, hi])
         const int j = j0 + key;
-        if (A.kvw && j >= p0) return A.kvw + (long)(r0 + j - p0) * RB;
+        if (TREE ? j >= pk : A.kvw && j >= p0)
+          return TREE ? A.kvw + (long)(rk + j - pk) * RB : A.kvw + (long)(r0 + j - p0) * RB;
         if (pa) {
           const int e = off0 + key;
           return e < prw ? pg0 + (long)e * RB : pg1 + (long)(e - prw) * RB;
@@ -223,7 +274,7 @@ __global__ void __launch_bounds__(NW * 32, 1) dturns_k(typename Pol::Args A) {
 #pragma unroll
       for (int k = 0; k < TB * PPH / 128; ++k) {
         const int p = gt + 128 * k, key = p / PPH, c16 = p % PPH, j = j0 + key;
-        const bool ok = j >= lo && j <= hi;
+        const bool ok = j >= lo && j <= (TREE ? hk : hi);
         const uint8_t* rp = ok ? rowp(key) : nullptr;
         gk::cp16(dst(base, key, c16), ok ? rp + hoff + c16 * 16 : reinterpret_cast<const uint8_t*>(A.q), ok);
         if constexpr (NV)
@@ -256,7 +307,9 @@ __global__ void __launch_bounds__(NW * 32, 1) dturns_k(typename Pol::Args A) {
       }
     };
     auto act_of = [&](int i) {  // a tile where none of the warp's rows sees a key is an exact no-op (core_k skips it)
-      const int j0 = (ta + i) * TN;
+      int kc;
+      const int T = vt(i, kc), j0 = T * TN;
+      if (TREE && (T > tb || (kc >= 0 && kc != wk))) return false;  // (an empty tile / another chain's)
       return wact && j0 <= twl && (!local || j0 + TN - 1 >= twf - (Pol::kWindow - 1));
     };
 
@@ -361,7 +414,8 @@ __global__ void __launch_bounds__(NW * 32, 1) dturns_k(typename Pol::Args A) {
 #pragma unroll
       for (int t = 0; t < NS; ++t) {
         if (!act[t]) continue;
-        const int j0 = (ta + NS * v + t) * TN;
+        int kc_;
+        const int j0 = vt(NS * v + t, kc_) * TN;
         float mt[2] = {-INFINITY, -INFINITY};
         const bool inner = wrl - wr0 == 15 && j0 + TN - 1 <= twf && (!local || j0 >= twl - (Pol::kWindow - 1));
         if (inner) {
@@ -516,7 +570,9 @@ __global__ void __launch_bounds__(NW * 32, 1) dturns_k(typename Pol::Args A) {
       const bool v = hr ? vB : vA;
       if (!v) continue;
       const int row = hr ? rowB : rowA, srow = r0 + row / kG, qh = g * kG + row % kG;
-      const long idx = ((long)c * R.M + srow) * kQH + qh;
+      const int cw = TREE ? clo + c - wclo : c;  // (TREE: the warp's chain's chunk index; only its chunks)
+      if (TREE && (cw < 0 || cw >= wnch)) continue;
+      const long idx = ((long)cw * R.M + srow) * kQH + qh;
       float* op = A.po + idx * kHd;
 #pragma unroll
       for (int dt = 0; dt < 16; ++dt)

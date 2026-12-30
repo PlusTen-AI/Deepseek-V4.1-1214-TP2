@@ -84,7 +84,14 @@ tower: qkv 4608 × 1536, proj 1536 × 1536, fc2 1536 × 8960 with a bias row; wi
       the tower's shapes — qkv / proj M 16384 (the 128 × 128-patch image) and 1024 (32 × 32), fc2 M 4096 (an MLP pass)
       and 1024 — beside the floor (FLOPs ÷ 206 TFLOPS, the MXFP8 MMA rate measured on GB10); --mx8pf-ko: at M 16384 /
       4096 also form 6's knockouts 16 (no MMA), 26 (no staging), 46 (no epilogue)
---mx8pf-cases: a comma list of p1, p2 (default both)"""
+  p3. ms at Mistral 5 Nano's prefill calls (its TP2 / TP1 rank shapes, lanes of 2048 rows, TP2 dsa.wo SP 1024; ActMxBc,
+      relu2 c 16; cold weights) of forms 5 / 6 / 6 without the epilogue / 7 / 17 (P1065 k_pfmxw) on the input the engine
+      gives (pre-quantized or bf16: the call's own quantization, timed beside on form 5) — with the floor (÷ 206 TFLOPS)
+  p4. forms 7 / 17 (P1065 k_pfmxw: one tile a CTA / persistent) == form 5 (k_pfmx), bitwise, on a pre-quantized
+      activation (ActMxBc, relu2 c 16): bf16 / relu2 / add / add with lde 0 at Nano shapes (dsa.qkv M 2048 / 1000 / 129,
+      sh.w2 M 2048 / 777, dense.w2 M 2048, dsa.iq M 2048 / 129), an odd shape (832 × 640: a partial 256-row tile) at
+      M 1000 / 200 / 129, three weights in one call (1024 each, k 2048) at M 1000 / 129; the rule's path with P1065
+--mx8pf-cases: a comma list of p1 … p4 (default p1, p2)"""
 import argparse
 import os
 import sys
@@ -107,8 +114,12 @@ ap.add_argument("--nv4-dump", default="", help="--nv4-model: s1's reference dump
 ap.add_argument("--nv4-dump-names", default="short,doc_long", help="--nv4-dump: the prompts")
 ap.add_argument("--nv4-cases", default="n1,n2,n3,n4,n5,n6,n7,n8,n9,n10", help="--nv4: the cases to run")
 ap.add_argument("--mx8pf", action="store_true", help="the mxfp8_a8 prefill form cases (p1–p2 below; with --fmt '' these alone)")
-ap.add_argument("--mx8pf-cases", default="p1,p2", help="--mx8pf: the cases to run")
+ap.add_argument("--mx8pf-cases", default="p1,p2", help="--mx8pf: the cases to run (p1 … p4)")
 ap.add_argument("--mx8pf-ko", action="store_true", help="--mx8pf p2: form 6's knockouts too")
+ap.add_argument("--e8ws", action="store_true", help="P1030 e8_ws cases (w1–w2 below; with --fmt '' these alone)")
+ap.add_argument("--e8ws-cases", default="w1,w2", help="--e8ws: the cases to run")
+ap.add_argument("--e8ws-shapes", default="", help="--e8ws w2: the shapes timed (default all), e.g. o.swa,o.dsa")
+ap.add_argument("--e8ws-forms", default="", help="--e8ws w2: the forms timed (default all), e.g. ws per")
 ap.add_argument("--nv4-g-rms", type=float, default=0.0,
                 help="n8: only the gate‖up timing, with α scaled so the gate values' rms is this (0: n8 as described)")
 a = ap.parse_args()
@@ -121,7 +132,7 @@ DEC, PF = 0, 1
 BF16, F32, ADD, GLU, GLUQ = 0, 1, 2, 3, 4
 E4 = torch.float8_e4m3fn
 
-m = ext.load("gemmlib", ["tests/bind/gemmlib_inst.cu", "src/core/weights.cc"])
+m = ext.load("gemmlib", ["tests/bind/gemmlib_inst.cu", "src/core/weights.cc"], log="/tmp/build-gemmlib.log")
 m.set_model(10.0, True, True, True, True)
 
 # (name, weights of one call as [rows a part …], k, epilogue)
@@ -1067,6 +1078,23 @@ if a.mx8pf:
     def act8(M, k):
         return m.act_quant(torch.randn(M, k, device="cuda", generator=g8).bfloat16(), A8)
 
+    def mxw_ok():  # P1065's kernels without a stack frame or local memory (cuobjdump on this module), else not launched
+        import subprocess
+        try:
+            r = subprocess.run(["cuobjdump", "-res-usage", m.__file__], capture_output=True, text=True, timeout=120).stdout
+        except Exception as ex:  # noqa: BLE001
+            print(f"  (cuobjdump: {ex})")
+            return False
+        ls = r.splitlines()
+        res = [ls[i + 1].strip() for i, x in enumerate(ls[:-1]) if "k_pfmxw" in x]
+        bad = [x for x in res if " STACK:0 " not in f" {x} " or " LOCAL:0 " not in f" {x} "]
+        print("  k_pfmxw resources: " + " | ".join(x.split(" CONSTANT")[0] for x in res))
+        return bool(res) and not bad
+
+    MXW = ("p3" in PC or "p4" in PC) and mxw_ok()
+    if "p3" in PC or "p4" in PC:
+        check(MXW, "k_pfmxw (P1065) built without spills (STACK 0, LOCAL 0) — else forms 7 / 17 are not run")
+
     if "p1" in PC:
         print("mx8pf p1. form 6 (P2941 k_pfmx4) == form 5 (k_pfmx), bitwise")
         FORMS = (6,)
@@ -1146,7 +1174,197 @@ if a.mx8pf:
                 print(f"  {name} [{n} × {k}] prefill M {M} (floor {fl:.4f} ms at 206 TFLOPS): " + " · ".join(row))
             m.release(h)
             del q, qs
+
+    if "p3" in PC and not a.no_time:
+        print("mx8pf p3. ms at Mistral 5 Nano's prefill calls (lanes of 2048 rows, TP2 dsa.wo SP 1024; ActMxBc, relu2 c 16; "
+              "cold weights): forms 5 / 6 / 6 no epilogue on the call's input as the engine gives it (q: pre-quantized; "
+              "bf16: the call quantizes first — its ms beside, form 5)")
+        PEAK8 = 206e12
+        m.set_mx(True, 16.0)
+        NPF = [  # (name, n, k, epi, M, bf16 input)
+            ("tp2 dsa.qkv", 4608, 3072, BF16, 2048, False), ("tp2 dsa.wo", 3072, 4096, BF16, 1024, True),
+            ("tp2 dsa.iq", 512, 3072, BF16, 2048, True), ("tp2 dense.w1", 6144, 3072, RELU2, 2048, False),
+            ("tp2 dense.w2", 3072, 6144, BF16, 2048, True), ("tp2 sh.w1", 2048, 3072, RELU2, 2048, False),
+            ("tp2 sh.w2", 3072, 2048, BF16, 2048, True), ("tp1 dsa.wo", 3072, 4096, BF16, 2048, True),
+            ("tp1 dense.w1", 12288, 3072, RELU2, 2048, False), ("tp1 dense.w2", 3072, 12288, BF16, 2048, True),
+            ("tp1 sh.w1", 4096, 3072, RELU2, 2048, False), ("tp1 sh.w2", 3072, 4096, BF16, 2048, True)]
+        for name, n, k, epi, M, b16 in NPF:
+            h = make_w(A8, [n], k, 0)[0]
+            xb = torch.randn(M, k, device="cuda", generator=g8).bfloat16()
+            q, qs = m.act_quant(xb, A8)
+            fl = 2.0 * M * n * k / PEAK8 * 1e3
+            row = []
+            for f in (5, 6, 46) + ((7, 17) if MXW else ()):
+                m.test_pf_cfg(f)
+                ms = m.bench(PF, [h], [epi], xdum, M, 50, True, q, qs, None, -1)
+                tag = {46: "6 no epi"}.get(f, str(f))
+                row.append(f"{tag} {ms:.4f} (×{ms / fl:.2f}, {2.0 * M * n * k / ms / 1e9:.0f} TF)")
+            if epi == RELU2 and MXW:  # P1065's kEpiRelu2Q: the next GEMM's MXFP8 input written here (no act quant there)
+                m.set_pf_mxw(True)
+                for f in (7, 17):
+                    m.test_pf_cfg(f)
+                    ms = m.bench(PF, [h], [10], xdum, M, 50, True, q, qs, None, -1)
+                    row.append(f"{f} relu2q {ms:.4f}")
+                m.set_pf_mxw(False)
+            if b16:
+                m.test_pf_cfg(5)
+                ms = m.bench(PF, [h], [epi], xb, M, 50, True, None, None, None, -1)
+                row.append(f"bf16 in, form 5 {ms:.4f}")
+            m.test_pf_cfg(-1)
+            print(f"  {name} [{n} × {k}] M {M} (floor {fl:.4f} ms): " + " · ".join(row))
+            m.release(h)
+            del xb, q, qs
+
+    if "p4" in PC and MXW:
+        print("mx8pf p4. forms 7 / 17 (P1065 k_pfmxw: one tile a CTA / persistent) == form 5 (k_pfmx), bitwise "
+              "(ActMxBc, relu2 c 16, pre-quantized activation)")
+        m.set_mx(True, 16.0)
+        hq, hg = make_w(A8, [4608], 3072, 0)[0], make_w(A8, [2048], 3072, 1)[0]
+        m.set_pf_mxw(True)
+        on_ = [m.path(PF, hq, 2048, BF16), m.path(PF, hq, 2048, RELU2), m.path(PF, hq, 2048, ADD),
+               m.path(PF, hq, 512, BF16), m.path(PF, hg, 2048, GLU), m.path(PF, hq, 2048, F32)]
+        m.set_pf_mxw(False)
+        off_ = m.path(PF, hq, 2048, BF16)
+        check(all(x.startswith("prefill cfg 7 ") for x in on_[:3]) and not any(x.startswith("prefill cfg 7 ")
+                                                                                for x in on_[3:])
+              and off_.startswith("prefill cfg 5 "), "the rule (P1065 on: bf16 / relu2 / add M 2048 → 7; M 512, glu, "
+              "f32 not; off → 5): " + " · ".join(on_) + " · off " + off_)
+        m.release(hq), m.release(hg)
+        CASES = [  # (name, [rows a weight], k, prefill Ms)
+            ("nano dsa.qkv 4608 x 3072", [4608], 3072, (2048, 1000, 129)),
+            ("nano sh.w2 3072 x 2048", [3072], 2048, (2048, 777)),
+            ("nano dense.w2 3072 x 6144", [3072], 6144, (2048,)),
+            ("nano dsa.iq 512 x 3072", [512], 3072, (2048, 129)),
+            ("odd 832 x 640", [832], 640, (1000, 200, 129)),
+            ("3 weights 1024 x 2048", [1024, 1024, 1024], 2048, (1000, 129)),
+        ]
+        for name, rows, k, Ms in CASES:
+            hs = [make_w(A8, [n], k, 0)[0] for n in rows]
+            n0 = rows[0]
+            q, qs = act8(Ms[0], k)
+            e = torch.randn(Ms[0], n0, device="cuda", generator=g8).bfloat16()
+            epis = [("bf16", BF16, None, -1), ("relu2", RELU2, None, -1), ("add", ADD, e, -1), ("add bias", ADD, e, 0)]
+            bad = {7: [], 17: []}
+            for M in Ms:
+                for lab, epi, ee, lde in epis:
+                    def run_f(f):
+                        m.test_pf_cfg(f)
+                        return m.run(PF, hs, [epi] * len(hs), xdum, M, q[:M].contiguous(), qs[:M].contiguous(),
+                                     ee[:M].contiguous() if ee is not None else None, lde)
+                    ref = run_f(5)
+                    for f in (7, 17):
+                        out = run_f(f)
+                        if not eq(out, ref):
+                            bad[f].append(f"M {M} {lab}")
+                        del out
+                    del ref
+            m.test_pf_cfg(-1)
+            for f in (7, 17):
+                check(not bad[f], f"{name}: form {f} == form 5 bitwise (prefill M {' / '.join(map(str, Ms))}; "
+                      f"{', '.join(x[0] for x in epis)})" + (" — differs: " + ", ".join(bad[f]) if bad[f] else ""))
+            if all(n % 32 == 0 for n in rows):  # kEpiRelu2Q (P1065's own) == act_quant(form 5's relu2 rows), bitwise
+                badq = {7: [], 17: []}
+                m.set_pf_mxw(True)
+                for M in Ms:
+                    m.test_pf_cfg(5)
+                    ys = m.run(PF, hs, [RELU2] * len(hs), xdum, M, q[:M].contiguous(), qs[:M].contiguous(), None, -1)
+                    refq = [m.act_quant(y, A8) for y in ys]
+                    for f in (7, 17):
+                        m.test_pf_cfg(f)
+                        outs = m.run(PF, hs, [10] * len(hs), xdum, M, q[:M].contiguous(), qs[:M].contiguous(), None, -1)
+                        for (rq, rs), o_, n in zip(refq, outs, rows):
+                            if not (torch.equal(o_[:, :n], rq) and torch.equal(o_[:, n:n + n // 32], rs)):
+                                badq[f].append(f"M {M}")
+                        del outs
+                    del ys, refq
+                m.set_pf_mxw(False)
+                m.test_pf_cfg(-1)
+                for f in (7, 17):
+                    check(not badq[f], f"{name}: form {f} kEpiRelu2Q == gemm_act_quant(form 5 relu2) bitwise (M "
+                          f"{' / '.join(map(str, Ms))})" + (" — differs: " + ", ".join(badq[f]) if badq[f] else ""))
+            for h in hs:
+                m.release(h)
+            del q, qs, e
     m.set_mx(False, 0.0)
+
+if a.e8ws:
+    # P1030 e8_ws (gemm_e8_ws2.cuh): the e8b prefill GEMM on warp-specialized 256 × 128 tiles at Hy4.1's attention gate /
+    # o_proj rank shapes (FP8 block, the upload's split rule: gate.swa split 1, the others 2) and an odd shape (1008 rows:
+    # a partial 256-row tile, 15 of 16 m16 tiles; k 4096 → split 8: seven running-sum folds)
+    #   w1. every output == the rule's kernel (P1007 tile / P1010 seq / …), bitwise: M 300 / 2048 / 8192 (P1030 forced
+    #       where its round rule refuses the shape); the path the rule names with the switch on
+    #   w2. ms (pre-quantized activation, cold weights, as test_fp8lin's probe): the rule's kernel, P1030, raster groups
+    #       16 / all, and the knockouts (1 no MMA, 2 no copies, 4 no store) at M 2048 / 8192
+    PC = set(a.e8ws_cases.split(","))
+    ge = torch.Generator().manual_seed(1030)
+    xdum = torch.zeros(16, 16, device="cuda").bfloat16()
+
+    def e8w(n, k):  # random e4m3 codes (no NaN), power-of-two block scales — any bit pattern (test_fp8lin's e8_weight)
+        w = torch.randint(0, 256, (n, k), generator=ge, dtype=torch.uint8)
+        w[(w & 0x7F) == 0x7F] = 0x38
+        sc = torch.pow(2.0, torch.randint(-10, -5, ((n + 127) // 128, k // 128), generator=ge).float()).contiguous()
+        return m.make(E8, w, [sc], [n], 0, 0)
+
+    def ws_set(on, ko=0, gm=0, all_=0):
+        m.set_e8("ws", on), m.set_e8_ws(ko, gm, all_)
+
+    WS = [("gate.swa", 8192, 3072), ("gate.dsa", 4096, 3072), ("o.swa", 3072, 8192), ("o.dsa", 3072, 4096)]
+    if "w1" in PC:
+        print("e8ws w1. P1030 == the rule's kernel, bitwise")
+        for name, n, k, Ms in [(nm, n_, k_, (300, 2048, 8192)) for nm, n_, k_ in WS] + [("odd", 1008, 4096, (300, 1000))]:
+            h = e8w(n, k)
+            S = m.info(h)[4]
+            bad = []
+            for M in Ms:
+                x = torch.randn(M, k, device="cuda").bfloat16()
+                q, qs = m.act_quant(x, E8)
+                ws_set(False)
+                p0 = m.path(PF, h, M, BF16)
+                ref = m.run(PF, [h], [BF16], xdum, M, q, qs, None, -1)
+                ws_set(True, 0, 0, 1)  # (every shape: the round rule's refusals too)
+                p1 = m.path(PF, h, M, BF16)
+                out = m.run(PF, [h], [BF16], xdum, M, q, qs, None, -1)
+                if p1 != "P1030" or not eq(out, ref):
+                    bad.append(f"M {M} ({p1}{'' if eq(out, ref) else ' differs'})")
+                del out
+                del ref, q, qs, x
+            ws_set(False)
+            check(not bad, f"{name} {n} x {k} split {S}: P1030 == {p0} bitwise (M {' / '.join(map(str, Ms))})" +
+                  (" — " + ", ".join(bad) if bad else ""))
+            m.release(h)
+
+    if "w2" in PC and not a.no_time:
+        print("e8ws w2. ms (pre-quantized activation, cold weights): the rule's kernel vs P1030 forms; floor = FLOPs / 206 T")
+        TS = set(a.e8ws_shapes.split(",")) - {""}
+        TF = set(a.e8ws_forms.split(",")) - {""}
+        for name, n, k in WS:
+            if TS and name not in TS:
+                continue
+            h = e8w(n, k)
+            S = m.info(h)[4]
+            for M in (2048, 8192):
+                x = torch.randn(M, k, device="cuda").bfloat16()
+                q, qs = m.act_quant(x, E8)
+                it = 20 if M == 8192 else 50
+                fl = 2.0 * M * n * k / 206e12 * 1e3
+                forms = [("rule", False, 0, 0), ("ws", True, 0, 0)]
+                if name == "gate.swa":
+                    forms += [("ws gm 16", True, 0, 16), ("ws gm all", True, 0, 64)]
+                if name in ("gate.swa", "o.swa"):
+                    forms += [("ko1 no MMA", True, 1, 0), ("ko2 no copies", True, 2, 0), ("ko4 no store", True, 4, 0)]
+                row = []
+                for lab, on, ko, gm in forms:
+                    if TF and lab not in TF:
+                        continue
+                    ws_set(on, ko, gm)
+                    tag = m.path(PF, h, M, BF16) if lab in ("rule", "ws") else ""
+                    t_ = min(m.bench(PF, [h], [BF16], xdum, M, it, True, q, qs, None, -1) for _ in range(2))
+                    row.append(f"{lab}{' ' + tag if tag else ''} {t_:.4f} (x{t_ / fl:.2f})")
+                ws_set(False)
+                print(f"  {name} [{n} x {k}] split {S} M {M} (floor {fl:.4f} ms): " + " | ".join(row), flush=True)
+                del q, qs, x
+            m.release(h)
+    ws_set(False)
 
 print("all passed" if not fails else f"{len(fails)} FAILED: " + "; ".join(fails))
 sys.exit(1 if fails else 0)

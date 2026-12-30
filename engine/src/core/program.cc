@@ -3,6 +3,7 @@
 #include "core/program.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
@@ -63,6 +64,8 @@ bool issued(const PColl& c) {
 }
 // … in a lanes plan (PColl::dec_only: never)
 bool lane_issued(const PColl& c) { return issued(c) && !c.dec_only; }
+// the op is a prefetch point in this patch state (POp::pf_at, POp::pf_gate)
+bool pf_point(const POp& o) { return o.pf_at >= 0 && !(o.pf_gate && !patch::on(patch::Id(o.pf_gate))); }
 void uniq(std::vector<int>& v) {
   std::sort(v.begin(), v.end());
   v.erase(std::unique(v.begin(), v.end()), v.end());
@@ -409,7 +412,7 @@ std::unique_ptr<Program::Plan> Program::build_dec(int M, const PMode& m) {
       if (sid[pos]) continue;
       const Inst& in = insts_[pos];
       if (in.layer != layer) it.push_back(It{It::kLayer, pos, 0, 0, -1, 0, in.layer}), layer = in.layer;
-      if (m.l2pf && in.op->pf_at >= 0) {  // POp::pf_at: a prefetch point before the call (the scan below, points too)
+      if (m.l2pf && pf_point(*in.op)) {  // POp::pf_at: a prefetch point before the call (the scan below, points too)
         std::vector<L2Range> r, w;
         int seen = 0;
         for (int j = pos + 1; j < ps[p + 1] && seen < 2 && int(r.size()) < kL2pfMax; j++) {
@@ -420,7 +423,7 @@ std::unique_ptr<Program::Plan> Program::build_dec(int M, const PMode& m) {
             for (const L2Range& x : w)
               if (x.p && x.bytes && int(r.size()) < kL2pfMax) r.push_back(x);
           }
-          if (con[j] || insts_[j].op->pf_at >= 0) seen++;
+          if (con[j] || pf_point(*insts_[j].op)) seen++;
         }
         if (!r.empty()) {
           P->pf.push_back(std::move(r));
@@ -461,6 +464,23 @@ std::unique_ptr<Program::Plan> Program::build_dec(int M, const PMode& m) {
 // Lanes plan (one prefill sequence): SP analysis, segments, then lane by lane with tickets joined where touched.
 std::unique_ptr<Program::Plan> Program::build_lanes(int M, const PMode& m) {
   using It = Plan::Item;
+  // POp::prompt_none: those ops' reads and writes left out while this plan is built (put back after it)
+  struct NoKeys {
+    std::vector<Inst>& v;
+    std::vector<std::array<std::vector<int>, 3>> kept;
+    explicit NoKeys(std::vector<Inst>& x) : v(x) {
+      for (Inst& in : v)
+        if (in.op->prompt_none) {
+          kept.push_back({std::move(in.rk), std::move(in.wk), std::move(in.dk)});
+          in.rk.clear(), in.wk.clear(), in.dk.clear();
+        }
+    }
+    ~NoKeys() {
+      size_t j = 0;
+      for (Inst& in : v)
+        if (in.op->prompt_none) in.rk = std::move(kept[j][0]), in.wk = std::move(kept[j][1]), in.dk = std::move(kept[j][2]), j++;
+    }
+  } no_keys(insts_);
   auto P = std::make_unique<Plan>();
   P->M = M, P->lanes = true;
   P->parts.resize(1);
@@ -479,12 +499,16 @@ std::unique_ptr<Program::Plan> Program::build_lanes(int M, const PMode& m) {
     const int wr = o.whole_rows_at ? o.whole_rows_at() : o.whole_rows;
     return o.rows == Rows::kWhole && (wr <= 0 || M <= wr) && !(o.by_lane && patch::on(patch::Id(o.by_lane)));
   };
-  // which ops run sequence parallel
+  // which ops run sequence parallel (POp::sp_own: a kHeads / kCols op row-owned while its patch is on — its partials'
+  // all-reduce then not issued; POp::sp_causal: a causal op while its patch is on — its causal_reads gathered before it)
+  auto own_on = [](const POp& o) { return o.sp_own && patch::on(patch::Id(o.sp_own)); };
   std::vector<char> spon(N, 0);
   for (int i = 0; i < N && sp; i++) {
     const POp& o = *insts_[i].op;
-    bool ok = o.rows == Rows::kRep && o.sp && (!o.sp_gate || patch::on(patch::Id(o.sp_gate))) && !o.causal && o.run &&
-              !lane_issued(o.coll);
+    const bool own = own_on(o);
+    bool ok = (o.rows == Rows::kRep || own) && o.sp && (!o.sp_gate || patch::on(patch::Id(o.sp_gate))) &&
+              (!o.causal || (o.sp_causal && patch::on(patch::Id(o.sp_causal)))) && o.run &&
+              (!lane_issued(o.coll) || (own && o.coll.kind == PColl::kAllReduce));
     for (int k : insts_[i].wk) {
       const Buf& b = bufs_[k / K];
       if (b.persist || b.row <= 0 || b.per_layer) ok = false;
@@ -495,22 +519,25 @@ std::unique_ptr<Program::Plan> Program::build_lanes(int M, const PMode& m) {
   std::map<int, int> half, lastw;
   std::vector<std::vector<int>> gat(N);
   std::vector<char> rs(N, 0), xch(N, 0);
+  // the collective a plan issues after instance i (none for a row-owned SP op: POp::sp_own)
+  auto iss = [&](int i) { return lane_issued(insts_[i].op->coll) && !(spon[i] && own_on(*insts_[i].op)); };
   for (int i = 0; i < N && sp; i++) {
     const Inst& in = insts_[i];
-    if (!spon[i])
-      for (int k : in.dk)
-        if (half[k]) {
-          int q = lastw[k];
-          if (!spon[q]) qlog::fail("program", "%s: a half buffer from a non-SP op", in.op->name.c_str());
-          while (q + 1 < i && spon[q + 1] && !insts_[q + 1].op->defer) q++;  // (a deferred op's lanes run later)
-          if (!has(gat[q], k / K)) gat[q].push_back(k / K);
-          half[k] = 0;
-        }
+    for (int k : in.dk) {
+      // (a non-SP op reads every row; an SP op its own rows — a causal SP op also the rows before them of the buffers
+      // it names causal_reads)
+      if (!half[k] || (spon[i] && !(in.op->causal && has(in.op->causal_reads, k / K)))) continue;
+      int q = lastw[k];
+      if (!spon[q]) qlog::fail("program", "%s: a half buffer from a non-SP op", in.op->name.c_str());
+      while (q + 1 < i && spon[q + 1] && !insts_[q + 1].op->defer) q++;  // (a deferred op's lanes run later)
+      if (!has(gat[q], k / K)) gat[q].push_back(k / K);
+      half[k] = 0;
+    }
     for (int k : in.wk) half[k] = spon[i], lastw[k] = i;
     // (P905: an fp32 all-reduce too while its PColl::rs32 patch is on)
     const PColl& ac = in.op->coll;
     const bool rs_ok = !ac.f32 || (ac.rs32 && patch::on(patch::Id(ac.rs32)));
-    if (lane_issued(ac) && ac.kind == PColl::kAllReduce && rs_ok && (!whole(i) || whole_lanes)) {
+    if (iss(i) && ac.kind == PColl::kAllReduce && rs_ok && (!whole(i) || whole_lanes)) {
       const int k = bkey(in.op->coll.buf, in.layer);
       bool ok = true, any = false;
       for (int j = i + 1; j < N && ok; j++) {  // (a later all-reduce of the same buffer: its run writes it first)
@@ -523,7 +550,7 @@ std::unique_ptr<Program::Plan> Program::build_lanes(int M, const PMode& m) {
     // PColl::xchg: a gather issued lane by lane whose written buffers (row buffers) only SP ops read before they are
     // written again — the same scan: an exchange, each rank holding the other ranks' pieces of its own SP rows only
     const PColl& gc = in.op->coll;
-    if (lane_issued(gc) && gc.kind == PColl::kGather && gc.xchg && patch::on(patch::Id(gc.xchg)) && !gc.writes.empty() &&
+    if (iss(i) && gc.kind == PColl::kGather && gc.xchg && patch::on(patch::Id(gc.xchg)) && !gc.writes.empty() &&
         (!whole(i) || (whole_lanes && in.op->coll_lanes))) {
       bool ok = true;
       for (int b : gc.writes) {
@@ -551,7 +578,7 @@ std::unique_ptr<Program::Plan> Program::build_lanes(int M, const PMode& m) {
       end[i] = 1;
       if (i) end[i - 1] = 1;
     }
-    if (lane_issued(o.coll) || !gat[i].empty() || o.seg_end) end[i] = 1;
+    if (iss(i) || !gat[i].empty() || o.seg_end) end[i] = 1;
   }
   end[N - 1] = 1;
   // deferred lanes: valid when nothing from the op up to the next kWhole op conflicts with it
@@ -670,7 +697,7 @@ std::unique_ptr<Program::Plan> Program::build_lanes(int M, const PMode& m) {
         else run(i, lane(k), k, false);
       }
     }
-    if (lane_issued(o.coll)) coll(i, lane(k), k, false);
+    if (iss(i)) coll(i, lane(k), k, false);
     if (!gat[i].empty()) gather(i, k);
   };
   // P673: a kWhole op's collective lane by lane (each its own ticket); a gather / custom collective only with the op's

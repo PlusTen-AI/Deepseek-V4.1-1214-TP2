@@ -98,6 +98,47 @@ std::string L(int i) { return "layers." + std::to_string(i) + "."; }
 // keeps): rounded up to 16K positions and part of the graph key, so a graph captured at one length is never replayed
 // at another past its bucket (the lists stay exact: each row's own position bounds its entries) — GLM-5.3-Flash's rule
 int pos_bucket(long p, long cap) { return int(std::min<long>(((p >> 14) + 1) << 14, cap)); }
+
+// P760 ar_zc: the program's PComm (and the drafter's) — CommP's calls, but a decode all-reduce of the rows whose
+// producer op wrote its partial into the zero-copy slot (ZarState stage 1, the same rows) issues nothing: its reader
+// (attn.y / ffn.y) rings the call's chunks, waits for the peer's and writes y (Comm::zar_take). The plans are the base's
+// (the same collective items, prefetch windows and stages); only this call is turned into nothing.
+class ZarComm final : public PComm {
+ public:
+  ZarComm(Comm& c, ZarState& z) : p_(c), z_(z) {}
+  int rank() const override { return p_.rank(); }
+  int world() const override { return p_.world(); }
+  int all_reduce(void* buf, size_t n, bool f32, cudaStream_t s, bool async) override {
+    if (z_.stage == 1 && buf == z_.buf) {
+      if (!f32 || async || n != size_t(z_.M) * kHidden)
+        qlog::fail("zar", "layer %d: the zero-copy rows' all-reduce of %zu elements (%d rows), f32 %d, async %d", z_.layer,
+                   n, z_.M, int(f32), int(async));
+      z_.stage = 2;
+      return -1;
+    }
+    if (z_.stage) qlog::fail("zar", "an all-reduce while layer %d's zero-copy call is open", z_.layer);
+    return p_.all_reduce(buf, n, f32, s, async);
+  }
+  int reduce_scatter(bf16* buf, size_t n, cudaStream_t s, bool async) override {
+    return p_.reduce_scatter(buf, n, s, async);
+  }
+  int reduce_scatter_f32(float* buf, size_t n, cudaStream_t s, bool async) override {
+    return p_.reduce_scatter_f32(buf, n, s, async);
+  }
+  int gather_rows(const AgPiece* p, int np, int M, cudaStream_t s, bool async) override {
+    return p_.gather_rows(p, np, M, s, async);
+  }
+  int exchange_rows(const AgPiece* p, int np, int M, cudaStream_t s, bool async) override {
+    return p_.exchange_rows(p, np, M, s, async);
+  }
+  void join(int t, cudaStream_t s) override { p_.join(t, s); }
+  void async_cut(bool on) override { p_.async_cut(on); }
+  void mark(const char* what, int i, cudaStream_t s) override { p_.mark(what, i, s); }
+
+ private:
+  CommP p_;
+  ZarState& z_;
+};
 }  // namespace
 
 std::vector<std::pair<std::string, int>> Engine::tap_names() {
@@ -114,29 +155,31 @@ void* Engine::dev_alloc(size_t bytes) {
   return p;
 }
 template <class T>
-T* Engine::dev_upload(const std::string& name, size_t expect) {
-  if (!w_->has(name)) qlog::fail("load", "%s: not in the tensor table", name.c_str());
-  const auto b = w_->slice(name);
+T* Engine::dev_upload(const std::string& name, size_t expect, const Weights* w) {
+  const Weights& W = w ? *w : *w_;
+  if (!W.has(name)) qlog::fail("load", "%s: not in the tensor table", name.c_str());
+  const auto b = W.slice(name);
   if (expect && b.size() != expect)
-    qlog::fail("load", "%s: %zu bytes on this rank, expected %zu", name.c_str(), b.size(), expect);
+    qlog::fail("load", "%s: %zu bytes on rank %d, expected %zu", name.c_str(), b.size(), W.rank(), expect);
   T* d = static_cast<T*>(dev_alloc(b.size()));
   CUDA_CHECK(cudaMemcpy(d, b.data(), b.size(), cudaMemcpyHostToDevice));
   return d;
 }
 // an EXL3 linear's slice on this rank (the table's split: out → trellis d1 / svh d0, in → trellis d0 / suh d0, own: whole)
-Exl3Lin Engine::load_exl3(const std::string& k, int in, int out) {
+Exl3Lin Engine::load_exl3(const std::string& k, int in, int out, const Weights* w) {
+  const Weights& W = w ? *w : *w_;
   for (const char* p : {".trellis", ".suh", ".svh", ".mul1"})
-    if (!w_->has(k + p)) qlog::fail("load", "%s%s: not in the tensor table", k.c_str(), p);
-  const auto ts = w_->local_shape(k + ".trellis");
+    if (!W.has(k + p)) qlog::fail("load", "%s%s: not in the tensor table", k.c_str(), p);
+  const auto ts = W.local_shape(k + ".trellis");
   if (ts.size() != 3 || ts[2] % 16 || ts[2] / 16 < 4 || ts[2] / 16 > 8)
     qlog::fail("load", "%s.trellis: local shape is not [in/16, out/16, 16·bits], bits 4 … 8", k.c_str());
   Exl3Lin x;
   x.in = int(ts[0] * 16), x.out = int(ts[1] * 16), x.bits = int(ts[2] / 16), x.cb = kExl3Mul1;
   if (x.in != in || x.out != out)
-    qlog::fail("load", "%s: %d × %d on rank %d, expected %d × %d", k.c_str(), x.in, x.out, c_.rank, in, out);
-  x.trellis = dev_upload<uint16_t>(k + ".trellis", size_t(x.in) * x.out * x.bits / 8);
-  x.suh = dev_upload<half>(k + ".suh", size_t(x.in) * 2);
-  x.svh = dev_upload<half>(k + ".svh", size_t(x.out) * 2);
+    qlog::fail("load", "%s: %d × %d on rank %d, expected %d × %d", k.c_str(), x.in, x.out, W.rank(), in, out);
+  x.trellis = dev_upload<uint16_t>(k + ".trellis", size_t(x.in) * x.out * x.bits / 8, w);
+  x.suh = dev_upload<half>(k + ".suh", size_t(x.in) * 2, w);
+  x.svh = dev_upload<half>(k + ".svh", size_t(x.out) * 2, w);
   return x;
 }
 
@@ -156,6 +199,16 @@ void Engine::load_layer(int i) {
   l.q_norm = dev_upload<bf16>(a + "q_norm.weight", size_t(kQLora) * 2);
   l.kv_norm = dev_upload<bf16>(a + "kv_norm.weight", size_t(kHeadDim) * 2);
   l.sink = dev_upload<float>(a + "attn_sink", size_t(kHeadsR) * 4);
+  if (i < kReplayL0 && patch::on(patch::enc_cqsp)) {  // P4960: the peer rank's slices (its table's bytes)
+    if (!peer_) peer_ = std::make_unique<Weights>(c_.model_dir, c_.table, 1 - c_.rank, c_.world);
+    const int pr = 1 - c_.rank;
+    l.cq_wq_b = load_exl3(a + "wq_b", kQLora, kQR, peer_.get());
+    for (int j = 0; j < kOGroupsR; j++)
+      l.cq_wo_a[j] = load_exl3(a + "wo_a.slice." + std::to_string(kOGroupsR * pr + j), kOGroupIn, kOLora, peer_.get());
+    l.cq_wo_b = load_exl3(a + "wo_b", kOLoraR, kHidden, peer_.get());
+    l.cq_sink = dev_upload<float>(a + "attn_sink", size_t(kHeadsR) * 4, peer_.get());
+    l.cq = true;
+  }
   if (l.src) {  // the compressor (bf16 as stored) and the index keys it owns
     const std::string c = a + "compressor.";
     l.cmp_kv = l.ratio == 2 ? lin_upload(*w_, {c + "wkv.weight", c + "wgate.weight"}) : lin_upload(*w_, {c + "wkv.weight"});
@@ -199,6 +252,18 @@ void Engine::load() {
   for (int i = 0; i < kLayers; i++) load_layer(i);
   CUDA_CHECK(cudaStreamSynchronize(s_));
   mark("layers");
+  if (peer_) {  // P4960
+    size_t b = 0;
+    for (const Layer& l : L_)
+      if (l.cq) {
+        auto eb = [](const Exl3Lin& x) { return size_t(x.in) * x.out * x.bits / 8 + size_t(x.in + x.out) * 2; };
+        b += eb(l.cq_wq_b) + eb(l.cq_wo_b) + size_t(kHeadsR) * 4;
+        for (const Exl3Lin& x : l.cq_wo_a) b += eb(x);
+      }
+    qlog::ok("engine", "rank%d · P4960 enc_cqsp · the peer's attention slices of layers 0 … %d: %.2f GiB", c_.rank,
+             kReplayL0 - 1, double(b) / 1073741824.0);
+    peer_.reset();
+  }
 }
 
 // ---- Engram: the hash map, the NVMe row store, wkv from the original shards ----------------------------------------
@@ -309,9 +374,11 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
   w_ = std::make_unique<Weights>(c_.model_dir, c_.table, c_.rank, c_.world);
   mark("index");
   comm_ = std::make_unique<Comm>(c_.rank, c_.head_ip, c_.port, size_t(std::max(c_.max_rows, 4096)) * kHidden * 2);
-  pc_ = std::make_unique<CommP>(*comm_);
+  pc_ = std::make_unique<ZarComm>(*comm_, zar_);  // (CommP's calls; P760's decode all-reduces of the zero-copy rows)
   mark("comm");
   dec_rows_ = std::min(c_.max_rows, kGraphRows);
+  if (patch::on(patch::ar_zc))  // P760: the zero-copy slots (both ranks, here in the same order; null: the base calls)
+    arz_ = static_cast<float*>(comm_->zc_alloc(size_t(2) * dec_rows_ * kHidden * sizeof(float)));
   load();
   engram_init();
   mark("engram");
@@ -432,7 +499,10 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
   }
   mark("vision");
   build_program();
-  prog_.init(pc_.get(), s_, {});
+  // P350's windows (MiB): 0 every collective's, 1 none, 2 P4996's attention-core point (6: it ends inside the core at
+  // one sequence, before attn.o's grids launch); then delay µs, GB/s — the common defaults but window 2 (unused by the
+  // base); XX_L2PF overrides
+  prog_.init(pc_.get(), s_, {16, 16, 6, 3, 230});
   cache_->streams({s_});
   CUDA_CHECK(cudaDeviceSynchronize());
   mark("program");
@@ -568,6 +638,37 @@ void Engine::build_program() {
       if (e <= a) return -1;
       return pc.all_reduce(ar_ + size_t(a) * kHidden, size_t(e - a) * kHidden, true, c.s, async);
     };
+  };
+
+  // P760 ar_zc (decode kinds): a call's fp32 partial rows into zero-copy slot `slot` (0 the attention's, 1 the MoE's:
+  // the calls alternate) — the slot, the call recorded (ZarState: the plan's all-reduce of these rows then issues
+  // nothing, the reader takes the sum); null: not taken (prompt kinds, lanes, the patch off, no slots, or rows zar_ok
+  // refuses) — the base: ar_ and the plan's all-reduce
+  auto zar_slot = [this](const PCtx& c, int slot, int a, int n) -> float* {
+    if (pf_ || !arz_ || c.lane >= 0 || n <= 0 || n > dec_rows_ || !patch::on(patch::ar_zc)) return nullptr;
+    float* own = arz_ + size_t(slot) * dec_rows_ * kHidden;
+    if (!comm_->zar_ok(own, n, kHidden, 1)) return nullptr;
+    if (zar_.stage) qlog::fail("zar", "layer %d: a zero-copy call while layer %d's is open", c.layer, zar_.layer);
+    zar_ = ZarState{1, n, c.layer, ar_ + size_t(a) * kHidden, own};
+    return own;
+  };
+
+  // P4960 enc_cqsp: a call of layers 0 … 19's row-owned attention — the lanes plan runs attn.qb / attn.core / attn.o
+  // sequence parallel (core/program sp_own / sp_causal: PCtx = this rank's part of a lane) while the patch is on. Their
+  // q / o (or the wo_a operands) / oa rows are packed by SP row: lane k's part at rows off(k) / 2 … (both ranks alike),
+  // every row 64 heads — the same bytes a step's rows hold (q_ / o_ / oa_ are [R] rows of 32 heads)
+  auto cq = [this](const PCtx& c) {
+    if (!pf_ || c.lane < 0 || c.layer >= kReplayL0 || lanes_.empty() || !patch::on(patch::enc_cqsp)) return false;
+    if (c.n != lanes_.part(c.lane) || c.n >= lanes_.rows(c.lane) || size_t(c.r0) != lanes_.own(c.lane, c_.rank))
+      return false;
+    if (!L_[c.layer].cq) qlog::fail("attn", "P4960 enc_cqsp on without the peer's slices (switch it on at load)");
+    if (!patch::on(patch::csa_pf)) qlog::fail("attn", "P4960 enc_cqsp needs P4612 csa_pf");
+    return true;
+  };
+  auto cq_row = [this](const PCtx& c) { return size_t(lanes_.off(c.lane) / 2); };  // the call's first packed row
+  const long kQR2 = 2 * long(kQR), kOL2 = 2 * long(kOLoraR);  // a packed row: 64 heads × 512 · 8 groups × 1024
+  auto cq_xh = [this](int j, size_t u) {  // group j (0 … 7) of packed row u: [8][R / 2][4096] fp16 in o's buffer
+    return reinterpret_cast<half*>(o_) + (size_t(j) * size_t(c_.max_rows / 2) + u) * kOGroupIn;
   };
 
   // ---- pre: RoPE tables, the embedding
@@ -715,10 +816,19 @@ void Engine::build_program() {
   };
   aqa.weights = [this, w_exl3](int Li, std::vector<L2Range>& w) { w_exl3(L_[Li].wq_a, w), w_exl3(L_[Li].wkv, w); };
   POp aqb = op("attn.qb", {bQA, bCS, bCSW}, {bQ}, Rows::kHeads);
+  aqb.sp_own = patch::enc_cqsp;  // (P4960: sp set in the layer loop below 20)
   aqb.run = [=](const PCtx& c) {
     const Call v = call(c, c.layer, true);
     if (v.n <= 0) return;
     const Layer& l = L_[c.layer];
+    if (cq(c)) {  // P4960: both head halves' wq_b (rank h's slice → heads 32h …) into the packed rows, RoPE on 64 heads
+      bf16* q = q_ + cq_row(c) * kQR2;
+      for (int h = 0; h < kWorld; h++)
+        exl3_linear(h == c_.rank ? l.wq_b : l.cq_wq_b, ek(), at(qa_, v.a, kQLora), v.n, kQLora, q + size_t(h) * kQR, c.s,
+                    ews(c.sid), int(kQR2));
+      csa_q_rope(q, kQR2, kWorld * kHeadsR, v.rows, at(l.ratio ? cs_cmp_ : cs_win_, v.a, 32), v.n, c.s);
+      return;
+    }
     exl3_linear(l.wq_b, ek(), at(qa_, v.a, kQLora), v.n, kQLora, at(q_, v.a, kQR), c.s, ews(c.sid));
     if (pf_ || !patch::on(patch::dec_qrope))  // (P4907)
       csa_q_rope(at(q_, v.a, kQR), kQR, kHeadsR, v.rows, at(l.ratio ? cs_cmp_ : cs_win_, v.a, 32), v.n, c.s);
@@ -770,11 +880,17 @@ void Engine::build_program() {
     exl3_linear(l.iq_b, ek(), at(qa_, v.a, kQLora), v.n, kQLora, at(qi_, v.a, kIdxHeads * kIdxDim), c.s, ews(c.sid));
     lin_forward(l.iwp, at(x_, v.a, kHidden), at(wp_, v.a, kIdxHeads), v.n, c.s);
     IdxQ q{at(iq_.q, v.a, kIdxHeads * kIdxRowBytes), at(iq_.w, v.a, kIdxHeads)};
-    idx_q_prep(at(qi_, v.a, kIdxHeads * kIdxDim), kIdxHeads * kIdxDim, at(wp_, v.a, kIdxHeads), kIdxHeads, v.rows,
-               at(cs_cmp_, v.a, 32), v.n, q, c.s);
+    const bool raw = !pf_ && patch::on(patch::idx_fuse);  // P4950: the pass prepares the queries (one launch)
+    if (!raw)
+      idx_q_prep(at(qi_, v.a, kIdxHeads * kIdxDim), kIdxHeads * kIdxDim, at(wp_, v.a, kIdxHeads), kIdxHeads, v.rows,
+                 at(cs_cmp_, v.a, 32), v.n, q, c.s);
     const int own = kv_owner(c.layer);
     const bool r2 = l.ratio == 2;
     IdxRun r;
+    if (raw) {
+      r.qi = at(qi_, v.a, kIdxHeads * kIdxDim), r.ldqi = kIdxHeads * kIdxDim, r.wp = at(wp_, v.a, kIdxHeads);
+      r.ldwp = kIdxHeads, r.cs = at(cs_cmp_, v.a, 32);
+    }
     r.ratio = l.ratio;
     const PosView kv = cache_->pos(r2 ? k_key2_ : k_key1_, r2 ? own / 6 : 0);
     r.keys = kv.base, r.key_stride = kv.stride, r.q = q, r.rows = v.rows, r.seqs = v.seq, r.B = v.B, r.max_pos = v.maxp;
@@ -828,8 +944,15 @@ void Engine::build_program() {
   auto xh_of = [this](int j, int row) {
     return reinterpret_cast<half*>(o_) + (size_t(j) * c_.max_rows + row) * kOGroupIn;
   };
-  POp core = op("attn.core", {bQ, bSTG, bIDX, bCNT, bCN16, bCS, bCSW, bWIN, bCMP}, {bO, bWIN, bCNT}, Rows::kHeads);
+  // (the window ring takes the step's rows in attn.ring, after the attention: P4960's SP attention runs a lane's part)
+  POp core = op("attn.core", {bQ, bSTG, bIDX, bCNT, bCN16, bCS, bCSW, bWIN, bCMP}, {bO, bCNT}, Rows::kHeads);
   core.causal = true;
+  // P4996 core_pf6: the attention core a P350 prefetch point at window 2 (6 MiB: done inside the core; P4990's 16 MiB
+  // ran into attn.o's grids) — a no-call op right before attn.core
+  POp core_pf6 = op("core.pf", {}, {}, Rows::kRep);  // (sp below 20: inside the indexer's SP run, as no op)
+  core_pf6.pf_at = 2, core_pf6.pf_gate = patch::core_pf6;
+  core_pf6.run = [](const PCtx&) {};  // (a run: SP-eligible below 20, so the indexer's SP run is not cut)
+  core.sp_own = core.sp_causal = patch::enc_cqsp, core.causal_reads = {bSTG};  // (P4960: the window rows before its own)
   core.run = [=](const PCtx& c) {
     const Call v = call(c, c.layer, true);
     if (v.n <= 0) return;
@@ -837,6 +960,32 @@ void Engine::build_program() {
     if (pf_ && l.isrc && (c.layer < kReplayL0 || tsp(c.layer)))  // P4740 / P4917: the call's counts back from the
       // 16-byte rows (the peer's gathered)
       CUDA_CHECK(cudaMemcpy2DAsync(cnt_ + v.a, 4, cnt16_ + size_t(v.a) * 4, 16, 4, v.n, cudaMemcpyDeviceToDevice, c.s));
+    if (cq(c)) {  // P4960: the prefill attention of each head half h — rank h's call on these rows (its q, sink, groups)
+      const size_t u = cq_row(c);
+      CsaAttn ah[kWorld];
+      for (int h = 0; h < kWorld; h++) {
+        CsaAttn& a = ah[h];
+        a.q = q_ + u * kQR2 + size_t(h) * kQR, a.ldq = kQR2;
+        a.staged = at(stg_, v.a, kWinRowBytes), a.ring = cache_->ring(k_win_, c.layer);
+        if (l.ratio) {
+          const int own = kv_owner(c.layer);
+          const PosView pv = cache_->pos(l.ratio == 2 ? k_cmp2_ : k_cmp1_, l.ratio == 2 ? own / 6 : 0);
+          a.comp = pv.base, a.comp_stride = pv.stride, a.idx = at(idx_, v.a, kIdxTop), a.cnt = cnt_ + v.a;
+        }
+        a.sink = h == c_.rank ? l.sink : l.cq_sink, a.cs = at(l.ratio ? cs_cmp_ : cs_win_, v.a, 32);
+        if (xh_fold()) {  // P4760: groups 4h … 4h + 3's operands (their slices' suh)
+          a.xh = cq_xh(kOGroupsR * h, u), a.xh_gs = long(c_.max_rows / 2) * kOGroupIn;
+          for (int j = 0; j < kOGroupsR; j++) a.suh[j] = (h == c_.rank ? l.wo_a[j] : l.cq_wo_a[j]).suh;
+        } else {
+          a.o = o_ + u * kQR2 + size_t(h) * kQR, a.ldo = kQR2;
+        }
+      }
+      if (patch::on(patch::cq_pair) && (patch::on(patch::csa_pf32) || patch::on(patch::csa_pf32x)))
+        csa_attn_p4619_pair(ah[0], ah[1], v.rows, v.n, c.s);  // P4962: both halves in one call
+      else
+        for (int h = 0; h < kWorld; h++) csa_attn(ah[h], v.rows, v.n, true, nullptr, 0, c.s);
+      return;
+    }
     CsaAttn a;
     a.q = at(q_, v.a, kQR), a.staged = at(stg_, v.a, kWinRowBytes), a.ring = cache_->ring(k_win_, c.layer);
     if (l.ratio) {
@@ -852,16 +1001,49 @@ void Engine::build_program() {
     }
     if (!pf_ && v.n > dec_rows_) qlog::fail("attn", "a decode-kind call of %d rows (workspace %d)", v.n, dec_rows_);
     csa_attn(a, v.rows, v.n, pf_, reinterpret_cast<float*>(cache_->ws(ws_attn_)), csa_attn_ws_bytes(dec_rows_), c.s);
-    if (ci_id_ >= 0) ci_ring(c.layer, v.a, v.n, v.rows, a.ring, c.s);  // server.checkpoint_inside: the ring at d kept
-    else csa_ring_store(at(stg_, v.a, kWinRowBytes), v.rows, v.n, a.ring, c.s);
+  };
+  // the window ring takes the call's rows within kWinRing of the step's end (after the attention that read the ring):
+  // every row of the call (a lane's: also under P4960) — k_ring_store reads the rows' slot / pos / pend only (no view)
+  POp ring = op("attn.ring", {bSTG}, {bWIN}, Rows::kRep);
+  ring.run = [=](const PCtx& c) {
+    int a = c.r0, e = c.r0 + c.n;
+    if (c.layer >= kReplayL0 && plo_[c.layer] >= 0) rows_of(c, c.layer, a, e);  // (call(c, layer, true)'s rows)
+    if (e <= a) return;
+    const RingView rg = cache_->ring(k_win_, c.layer);
+    if (ci_id_ >= 0) ci_ring(c.layer, a, e - a, d_rows_ + a, rg, c.s);  // server.checkpoint_inside: the ring at d kept
+    else csa_ring_store(at(stg_, a, kWinRowBytes), d_rows_ + a, e - a, rg, c.s);
   };
   auto ao = [&](bool clip) {
     POp o = op("attn.o", {bO}, {bOA, bAR}, Rows::kCols);
+    if (!clip) o.sp_own = patch::enc_cqsp;  // (P4960: sp set in the layer loop)
     o.run = [=](const PCtx& c) {
       const Call v = call(c, c.layer, clip);
       if (v.n <= 0) return;
       const Layer& l = L_[c.layer];
       void* ws = ews(c.sid);
+      if (cq(c)) {  // P4960: the 8 group slices into the packed rows' oa [8192], then wo_b as the two ranks' K halves —
+                    // this rank's (the partial its reduce-scatter adds to), then the peer's added (one fp32 add a value)
+        const size_t u = cq_row(c);
+        bf16* oa = oa_ + u * kOL2;
+        for (int h = 0; h < kWorld; h++) {
+          Exl3Call g[kOGroupsR];
+          for (int j = 0; j < kOGroupsR; j++) {
+            const int gi = kOGroupsR * h + j;
+            g[j] = Exl3Call{h == c_.rank ? &l.wo_a[j] : &l.cq_wo_a[j], o_ + u * kQR2 + size_t(gi) * kOGroupIn, int(kQR2),
+                            oa + size_t(gi) * kOLora, int(kOL2)};
+            if (xh_fold()) g[j].x = nullptr, g[j].ldx = 0, g[j].xh = cq_xh(gi, u);
+          }
+          if (xh_fold()) {
+            if (!exl3_linear_n(g, kOGroupsR, ek(), v.n, c.s, ws)) qlog::fail("attn.o", "P4760: exl3_linear_n not taken");
+          } else {
+            for (int j = 0; j < kOGroupsR; j++) exl3_linear(*g[j].w, ek(), g[j].x, v.n, int(kQR2), g[j].y, c.s, ws, int(kOL2));
+          }
+        }
+        exl3_linear(l.wo_b, ek(), oa + size_t(c_.rank) * kOLoraR, v.n, int(kOL2), at(ar_, v.a, kHidden), c.s, ws);
+        exl3_linear_acc(l.cq_wo_b, ek(), oa + size_t(1 - c_.rank) * kOLoraR, v.n, int(kOL2), at(ar_, v.a, kHidden), c.s,
+                        ws);
+        return;
+      }
       // group j's 8 heads (4096 of o) → its 1024 (o_lora) — model.py's einsum; P1320: the 4 as one call (same bits)
       Exl3Call g[kOGroupsR];
       for (int j = 0; j < kOGroupsR; j++)
@@ -872,7 +1054,8 @@ void Engine::build_program() {
         if (!exl3_linear_n(g, kOGroupsR, ek(), v.n, c.s, ws)) qlog::fail("attn.o", "P4760: exl3_linear_n not taken");
       } else if (ek() != kExl3Dec || !exl3_linear_n(g, kOGroupsR, ek(), v.n, c.s, ws))  // (prompt: no P1403 here)
         for (int j = 0; j < kOGroupsR; j++) exl3_linear(*g[j].w, ek(), g[j].x, v.n, kQR, g[j].y, c.s, ws, kOLoraR);
-      exl3_linear(l.wo_b, ek(), at(oa_, v.a, kOLoraR), v.n, kOLoraR, at(ar_, v.a, kHidden), c.s, ws);
+      float* y = zar_slot(c, 0, v.a, v.n);  // P760 (null: the base, ar_)
+      exl3_linear(l.wo_b, ek(), at(oa_, v.a, kOLoraR), v.n, kOLoraR, y ? y : at(ar_, v.a, kHidden), c.s, ws);
     };
     o.weights = [this, w_exl3](int Li, std::vector<L2Range>& w) {
       const Layer& l = L_[Li];
@@ -888,6 +1071,14 @@ void Engine::build_program() {
       if (c.layer < kReplayL0 && (attn ? y32() : y32_attn(c.layer + 1))) return;  // P4742: its reader takes ar_
       const Call v = call(c, c.layer, true);
       if (v.n <= 0) return;
+      if (zar_.stage) {  // P760: the zero-copy call's sum (its all-reduce issued nothing: the chunks rung here)
+        if (zar_.stage != 2 || zar_.layer != c.layer || zar_.M != v.n || zar_.buf != at(ar_, v.a, kHidden))
+          qlog::fail("zar", "%s layer %d: the zero-copy call of layer %d (stage %d, %d rows) is not this one's",
+                     attn ? "attn.y" : "ffn.y", c.layer, zar_.layer, zar_.stage, zar_.M);
+        comm_->zar_take(zar_.own, v.n, kHidden, 1, at(y_, v.a, kHidden), kHidden, nullptr, 0, c.s);
+        zar_ = ZarState{};
+        return;
+      }
       f32_to_bf16(at(ar_, v.a, kHidden), size_t(v.n) * kHidden, at(y_, v.a, kHidden), c.s);
     };
     return o;
@@ -960,6 +1151,12 @@ void Engine::build_program() {
     CUDA_CHECK(cudaMemcpy2DAsync(r, kRtRow, ids, kIdRow, kIdRow, v.n, cudaMemcpyDeviceToDevice, c.s));
     CUDA_CHECK(cudaMemcpy2DAsync(r + kRtWts, kRtRow, wts, kIdRow, kIdRow, v.n, cudaMemcpyDeviceToDevice, c.s));
   };
+  // P4944 moe_q_comb: a decode-kind call the experts' queue runs does moe.comb's combine inside it (the shared partial
+  // is written before the moe op: P4610's side stream off), moe.comb then only all-reduces — both ops ask this
+  auto cfold = [this, rsplit](const PCtx& c, const Call& v, bool clip) {
+    return !pf_ && v.a == 0 && !(clip && plo_[c.layer] >= 0) && !rsplit(c.layer) && !patch::on(patch::shared_side) &&
+           moe_comb_folds(L_[c.layer].moe, v.n, true);
+  };
   // (no weights named: the decode plans' prefetch keeps the router with moe, which runs it there)
   auto moe = [&](bool clip) {
     POp o = op("moe", {bX, bRT}, {bMS}, Rows::kWhole);
@@ -979,7 +1176,11 @@ void Engine::build_program() {
         moe_experts(W, moe_sc_, at(x_, v.a, kHidden), ids, wts, v.n, false, c.s, q8);
       } else {
         moe_route(W, moe_sc_, at(x_, v.a, kHidden), img_ ? d_img_ + v.a : nullptr, v.n, !pf_, nullptr, nullptr, c.s);
-        moe_experts(W, moe_sc_, at(x_, v.a, kHidden), nullptr, nullptr, v.n, !pf_, c.s, q8);
+        if (cfold(c, v, clip))  // P4944
+          moe_experts_comb(W, moe_sc_, at(x_, v.a, kHidden), nullptr, nullptr, v.n, true, at(sd_, v.a, kHidden), true,
+                           kHidden, at(ar_, v.a, kHidden), true, kHidden, c.s, q8);
+        else
+          moe_experts(W, moe_sc_, at(x_, v.a, kHidden), nullptr, nullptr, v.n, !pf_, c.s, q8);
       }
       if (ecount_) moe_count_used(W, moe_sc_, ecnt_ + 2 * c.layer, c.s);  // (tests: expert_count; eager steps only)
     };
@@ -996,10 +1197,11 @@ void Engine::build_program() {
     o.by_lane = patch::pf_ffn_ab;
     o.run = [=](const PCtx& c) {
       const Call v = call(c, c.layer, clip);
-      if (v.n <= 0) return;
+      if (v.n <= 0 || cfold(c, v, clip)) return;  // (P4944: the moe op combined)
       const int t0 = v.a - (clip && plo_[c.layer] >= 0 ? rlo_[c.layer] : 0);
       const int* ids = rsplit(c.layer) ? rid_ + size_t(v.a) * kTopK : nullptr;  // (P4741: given at row t0 = v.a)
-      moe_combine(L_[c.layer].moe, moe_sc_, ids, v.n, at(sd_, v.a, kHidden), true, kHidden, at(ar_, v.a, kHidden),
+      float* y = t0 == 0 ? zar_slot(c, 1, v.a, v.n) : nullptr;  // P760 (null: the base, ar_)
+      moe_combine(L_[c.layer].moe, moe_sc_, ids, v.n, at(sd_, v.a, kHidden), true, kHidden, y ? y : at(ar_, v.a, kHidden),
                   true, kHidden, c.s, t0);
     };
     ar(o, clip);
@@ -1047,11 +1249,11 @@ void Engine::build_program() {
     else ops.push_back(sp(hc_attn(mh, !clip)));
     if (i == kReplayL0) ops.push_back(tail_cut);  // (P4618: hc.attn ran every row of both halves)
     if (clip) ops.push_back(aq);
-    else ops.insert(ops.end(), {sp(aqa), aqb});  // (P4743)
+    else ops.insert(ops.end(), {sp(aqa), sp(aqb)});  // (P4743; aqb SP only row-owned: P4960)
     if (l.src) ops.push_back(cmp);
     if (i == kReplayL0) ops.push_back(tail_cut);  // (… and the compressor: layer 20's index pass reads its keys)
     if (l.isrc) ops.push_back(clip ? idx : idx_sp);
-    ops.insert(ops.end(), {core, ao(clip), sp(to_y("attn.y", true)), sp(clip ? hcf_t : hcf)});
+    ops.insert(ops.end(), {sp(core_pf6), sp(core), ring, sp(ao(clip)), sp(to_y("attn.y", true)), sp(clip ? hcf_t : hcf)});  // (P4996: core.pf; P4960)
     if (!clip) ops.push_back(sp(route));  // (P4741: in hc.ffn's SP run — its rows go with x's gather)
     if (i == kReplayL0 - 1) ops.insert(ops.end(), {sp_cut, sp(hc_keep)});  // (P4918)
     if (i == kReplayL0 - 1) ops.insert(ops.end(), {shared, moe(clip), shared_b, comb19, sp(to_y("ffn.y", false))});
@@ -1077,7 +1279,31 @@ void Engine::build_program() {
   POp hd = op("head", {bX}, {bHEAD}, Rows::kWhole);
   hd.run = [=](const PCtx& c) { head(c.s); };
   hd.weights = [this, w_exl3](int, std::vector<L2Range>& w) { w_exl3(head_, w); };
-  p.post({last, hd});
+  // P4991 ctx_side (decode-kind steps with the drafter): its context rows as plan ops — draft.mp (main_proj; P4992: this
+  // rank's columns) on side stream 3 forked right after layer 39's hc.attn (the last writer of main_hidden), P4992's
+  // gather (draft.mp.g, a main collective before the head: draft.mp is long done by then), draft.kv (main_norm, the
+  // stages' wkv / rings) on stream 3 under the head, joined at the graph's end — instead of DraftIface::ctx after the
+  // plan (step()). Off (or a prompt step): nothing here, step() calls ctx as before. The same calls: same bits
+  const int bDMP = p.buf("draft.mp", nullptr, 0, true), bDRG = p.buf("draft.ring", nullptr, 0, true);
+  auto ctxp = [this] { return dr_ && !pf_ && !skip_ && patch::on(patch::ctx_side); };
+  POp dmp = op("draft.mp", {bMH}, {bDMP}, Rows::kRep);  // (kRep: no lane barrier in prompt plans)
+  dmp.side = true, dmp.early = true, dmp.stream = 3, dmp.gate = patch::ctx_side;
+  dmp.run = [=](const PCtx& c) {
+    if (ctxp()) dr_->ctx_mp(mh_, d_rows_, M_, c.s);
+  };
+  POp dmpg = op("draft.mp.g", {}, {}, Rows::kRep);
+  dmpg.coll.kind = PColl::kCustom, dmpg.coll.reads = {bDMP}, dmpg.coll.writes = {bDMP};
+  dmpg.coll.need = patch::mp_split, dmpg.coll.dec_only = true;
+  dmpg.pdl = [](int) { return true; };  // (its gather launches as a programmatic dependent, P077: draft.mp's join cut)
+  dmpg.coll.custom = [this, ctxp](const PCtx& c, PComm& pc, bool async) -> int {
+    return ctxp() ? dr_->ctx_gather(pc, M_, c.s, async) : -1;
+  };
+  POp dkv = op("draft.kv", {bDMP}, {bDRG}, Rows::kRep);
+  dkv.side = true, dkv.stream = 3, dkv.gate = patch::ctx_side;
+  dkv.run = [=](const PCtx& c) {
+    if (ctxp()) dr_->ctx_rest(M_, c.s);
+  };
+  p.post({last, dmp, dmpg, dkv, hd});
   (void)bWIN, (void)bQI, (void)bWP, (void)bIQ, (void)bIW, (void)bCN16;
 }
 
@@ -1097,6 +1323,7 @@ const float* Engine::step(int kind, const std::vector<int>& ids, const std::vect
   ci_req_ = CiReq{}, ci_done_ = -1, ci_id_ = -1;  // binding empties its buffer)
   std::vector<int> given;  // set_input_embeds' rows: this step's only (dropped if the step fails)
   given.swap(vgiven_);
+  lslot_.clear();  // (server.checkpoint_resend: set again below when this is a LAST step that ends)
   if (!kind_ok(kind) || M == 0 || M > c_.max_rows || int(pos.size()) != M || int(ss.size()) != B + 1 || ss[0] != 0 ||
       ss[B] != M || B > S)
     qlog::fail("step", "bad input · kind %d · M %d · B %d", kind, M, B);
@@ -1252,8 +1479,9 @@ const float* Engine::step(int kind, const std::vector<int>& ids, const std::vect
   if (skip) open_[slot[0]] = end[0];  // P4630: open until its next step (nothing of 37 … 39 for the drafter either)
   if (ci_id_ >= 0) {  // server.checkpoint_inside: the drafter's rows of a fill ending at d, then of the fill from d; the save
     ci_end(replay, end[0]);
-  } else if (dr_ && !skip) {  // the drafter's context rows (its rings): every row the step ran at 37 … 39 (DSpark drafts
-                       // from q.last / q.pos and its rings: no per-sequence source row)
+  } else if (dr_ && !skip && (pf || !patch::on(patch::ctx_side))) {  // the drafter's context rows (its rings): every row
+    // the step ran at 37 … 39 (DSpark drafts from q.last / q.pos and its rings: no per-sequence source row) — P4991: a
+    // decode-kind step's are the plan's ops (draft.mp / draft.mp.g / draft.kv)
     const int r0 = replay ? rlo_[kLayers - 1] : 0;  // (P4600: rows ≥ rlo_[39] ran 37, 38 and 39 — the last ≥ 128)
     // a ring row is pos mod kWinRing: a sequence's rows of one call more than kWinRing apart would share a ring row
     // (written by one launch: either survives) — each sequence's last kWinRing rows only (all the next draft reads)
@@ -1283,6 +1511,7 @@ const float* Engine::step(int kind, const std::vector<int>& ids, const std::vect
   } else {
     vslots_.clear();
   }
+  if (kind == kLast && !all_logits && rows.empty() && !skip) lslot_ = slot;  // (last_save: logit row b = slot[b]'s)
   return lg_;
 }
 
@@ -1440,6 +1669,39 @@ SpecTarget Engine::target() {
     t.draft = [this](const std::vector<SpecSeq*>& q) { dr_->draft(q, spec, c_.ctx, s_); };
     t.lengths = [this](const std::vector<SpecSeq*>& q) { return dr_->lengths(q); };
   }
+  if (c_.world > 1) {  // P816 spec_agree (core/spec round): rank 0's verify counts and verified drafts on every rank —
+    // the round's n ints all-gathered (4 bytes a value, the rank order) on the main stream, rank 0's part back
+    if (!agree_buf_) agree_buf_ = static_cast<int*>(dev_alloc(size_t(c_.world + 1) * c_.slots * c_.logit_rows * 4));
+    t.agree = [this](int* v, int n) {
+      if (n < 0 || size_t(n) > size_t(c_.slots) * c_.logit_rows || n % 4) qlog::fail("spec", "agree: %d values", n);
+      int* send = agree_buf_ + size_t(c_.world) * n;
+      CUDA_CHECK(cudaMemcpyAsync(send, v, size_t(n) * 4, cudaMemcpyHostToDevice, s_));
+      comm_->all_gather_f32(reinterpret_cast<const float*>(send), reinterpret_cast<float*>(agree_buf_), size_t(n), s_);
+      std::vector<int> all(size_t(c_.world) * n);
+      CUDA_CHECK(cudaMemcpyAsync(all.data(), agree_buf_, all.size() * 4, cudaMemcpyDeviceToHost, s_));
+      CUDA_CHECK(cudaStreamSynchronize(s_));
+      // the ranks' values apart (each rank sees all of them: every rank writes the same line) — a bit difference in the
+      // drafter between the ranks; logged the first 16 times, then every 256th
+      for (int r = 1; r < c_.world; r++)
+        if (std::memcmp(all.data(), all.data() + size_t(r) * n, size_t(n) * 4)) {
+          if (agree_warn_++ < 16 || agree_warn_ % 256 == 0) {
+            const int W = c_.logit_rows;
+            std::string d;
+            for (int b = 0; b * W < n; b++)
+              if (std::memcmp(all.data() + size_t(b) * W, all.data() + size_t(r) * n + size_t(b) * W, size_t(W) * 4)) {
+                char t[96];
+                std::snprintf(t, sizeof t, " · sequence %d: rank 0 verifies %d, rank %d %d", b, all[size_t(b) * W], r,
+                              all[size_t(r) * n + size_t(b) * W]);
+                d += t;
+              }
+            qlog::warn("spec", "P816 · rank%d · round %ld: the ranks' verify rows differed (rank 0's taken)%s",
+                       c_.rank, agree_warn_, d.c_str());
+          }
+          break;
+        }
+      std::memcpy(v, all.data(), size_t(n) * 4);  // (rank 0's part)
+    };
+  }
   if (patch::on(patch::dist_sample)) {  // P812: the accept from this rank's vocabulary part (lg_half_'s, as head())
     t.part = [this]() {
       return SpecTarget::Part{lg_half_ + size_t(c_.rank) * R_ * kVocabR, kVocabR, c_.rank * kVocabR, kVocabR};
@@ -1494,6 +1756,7 @@ long Engine::ckpt_restore(int s, int id) {
 }
 
 bool Engine::ckpt_save(int slot, int id) {
+  last_.erase(id);
   if (slot >= 0 && slot < c_.slots && open_[slot] >= 0) {  // P4630: an open end's rings 20 … 39 were never written
     cache_->ckpt_drop(id);
     return false;
@@ -1502,12 +1765,57 @@ bool Engine::ckpt_save(int slot, int id) {
 }
 
 bool Engine::ckpt_save_at(int slot, int id, long q) {
+  last_.erase(id);
   const long h = slot >= 0 && slot < c_.slots ? hist_[slot] : -1;
   if (h < 0 || open_[slot] >= 0 || q < 1 || q > h || h - q > kWinRing - kWindow || q % 2) {
     cache_->ckpt_drop(id);
     return false;
   }
   return cache_->ckpt_save(slot, id, q, s_);
+}
+
+// server.checkpoint_resend (model.h): the state after a prompt's LAST step + its logit row's head input
+bool Engine::last_save(int slot, int id) {
+  last_.erase(id);
+  if (slot < 0 || slot >= c_.slots) qlog::fail("ckpt", "last_save: slot %d", slot);
+  const int b = int(std::find(lslot_.begin(), lslot_.end(), slot) - lslot_.begin());
+  if (b == int(lslot_.size()) || open_[slot] >= 0 || hist_[slot] < 1) {  // (not right after a LAST step that ended it)
+    cache_->ckpt_drop(id);
+    return false;
+  }
+  const long L = hist_[slot];
+  if (!cache_->ckpt_save(slot, id, L, s_)) return false;
+  std::vector<bf16> h(kHidden);
+  CUDA_CHECK(cudaMemcpyAsync(h.data(), hl_ + size_t(b) * kHidden, kHidden * 2, cudaMemcpyDeviceToHost, s_));
+  CUDA_CHECK(cudaStreamSynchronize(s_));
+  last_[id] = {L, std::move(h)};
+  return true;
+}
+
+long Engine::last_load(int slot, int id) {
+  const auto it = last_.find(id);
+  if (slot < 0 || slot >= c_.slots || it == last_.end() || cache_->ckpt_pos(id) != it->second.first ||
+      cache_->ckpt_slot(id) != slot)
+    return -1;
+  const long L = it->second.first;
+  const long q = ckpt_restore(slot, id);
+  if (q < 0) return q;
+  if (q != L) qlog::fail("ckpt", "last_load: buffer %d restored at %ld, saved at %ld", id, q, L);
+  // logit row 0: head()'s op on the kept row (the dec chain: a row's bits whatever the step's rows), head_gather, the
+  // step's logit_bias / tok_lp tail — what the LAST step left for spec_begin
+  CUDA_CHECK(cudaMemcpyAsync(hl_, it->second.second.data(), kHidden * 2, cudaMemcpyHostToDevice, s_));
+  R_ = 1;
+  float* mine = lg_half_ + size_t(c_.rank) * kVocabR;
+  exl3_linear(head_, kExl3Dec, hl_, 1, kHidden, mine, s_, ews(0));
+  if (spec && spec->pen_on) spec->pen_rows(mine, kVocabR, c_.rank * kVocabR, kVocabR, 1, s_);
+  head_gather(1);
+  if (tl_ && !tl_->idle()) {
+    const int rs[1] = {slot};
+    tl_->tail(lg_, kVocab, 1, rs, false, s_);
+  }
+  CUDA_CHECK(cudaStreamSynchronize(s_));  // (the host row: pageable)
+  lslot_.clear();
+  return L;
 }
 
 uint8_t* Engine::ring_at(int kind, int layer, int slot) const {
@@ -1525,6 +1833,7 @@ bool Engine::ci_begin(const CiReq& q, const std::vector<int>& pos, const std::ve
   const bool one = slot.size() == 1 && slot[0] == q.slot;
   const long p0 = one ? pos.front() : 0;
   const bool open = one && open_[q.slot] >= 0;
+  last_.erase(q.id);
   if (!(one && pf && !skip && taps_.empty() && cache_->ckpt_on() && ck_win_ && d > p0 && d < end &&
         !(open && replay && d - p0 < kOpenRows))) {
     cache_->ckpt_drop(q.id);
@@ -1765,16 +2074,34 @@ double Engine::graph_budget_gib() const {  // (core/post_load.h; no graphs or no
 }
 
 size_t Engine::kv_pool_init(double reserve_gib, double max_gib) {
-  const size_t n = PLUS_NS::kv_pool_init(*comm_, *cache_, pool_.get(), reserve_gib, max_gib, c_.ctx, s_);
+  // the step graphs' size for the check below: every rank captured the same graphs in the warm-up (the same plans and
+  // nodes), so the smallest MemAvailable drop of the captures over the ranks is theirs — a larger one on a rank is that
+  // node's other use during those seconds (12-30 C–D, 1.0.28: rank 0 1.04, rank 1 0.65 GiB for the same 48 graphs;
+  // ops 1.0.27 0.75 / 0.71; C's watermark boost reads MemAvailable low, 12-18 r0mem), already in its MemAvailable:
+  // projected to the cap (× 80 / 48) it would be counted again
+  if (warm_graphs_ > 0) {
+    const auto g = all_ranks(*comm_, float(warm_graph_gib_), s_);
+    warm_graph_gib_ = *std::min_element(g.begin(), g.end());
+  }
   // the post-load check (the server's hard floor): what this rank still takes after start — its step graphs up to the
   // cap at the warm-up's measured size each (the warm-up's own are in MemAvailable already), and the server's (rank 0's
   // HTTP process; a dip: cfg.extra). The Engram row cache is not among them: the store fills it at load (engram/cache.h
   // prefault), so MemAvailable holds it already
-  post_load_check(*comm_, c_.mem_hard_gib,
-                  {{"step graphs " + std::to_string(warm_graphs_) + " → " +
-                        std::to_string(patch::on(patch::graph_cache) ? c_.graph_cap : 32), graph_budget_gib()},
-                   {"rank 0 server", c_.rank == 0 ? c_.mem_rank0_gib : 0.0}, {"dip", c_.mem_dip_gib}},
-                  s_);
+  const std::vector<std::pair<std::string, double>> takes{
+      {"step graphs " + std::to_string(warm_graphs_) + " → " +
+           std::to_string(patch::on(patch::graph_cache) ? c_.graph_cap : 32), graph_budget_gib()},
+      {"rank 0 server", c_.rank == 0 ? c_.mem_rank0_gib : 0.0}, {"dip", c_.mem_dip_gib}};
+  // the pool leaves at least what that check takes and its floor (+ 0.1 GiB: the pool's own pages, a read between): on a
+  // node where server.memory_free_gib leaves less (C–D, MemTotal 1.56 GiB below A–B, the reserve sizing the pool there)
+  // the pool is that much smaller instead of the start refused; where the pool stops at its cap first (A–B) nothing
+  // changes. Each rank its own (rank 0's server take): kv_pool_init takes the ranks' smallest room
+  double need = 0;
+  if (c_.mem_hard_gib > 0) {
+    need = c_.mem_hard_gib + 0.1;
+    for (const auto& t : takes) need += t.second;
+  }
+  const size_t n = PLUS_NS::kv_pool_init(*comm_, *cache_, pool_.get(), std::max(reserve_gib, need), max_gib, c_.ctx, s_);
+  post_load_check(*comm_, c_.mem_hard_gib, takes, s_);
   return n;
 }
 

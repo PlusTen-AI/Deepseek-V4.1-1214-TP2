@@ -132,7 +132,11 @@ void csa_attn(const CsaAttn& a, const CsaRow* rows, int M, bool prefill, float* 
 size_t csa_attn_ws_bytes(int M);
 // P4612 csa_pf (p4612_csa_pf.cu): csa_attn's prefill kind in Pico's form — called by csa_attn when the patch is on
 void csa_attn_p4612(const CsaAttn& a, const CsaRow* rows, int M, cudaStream_t s);
-// P4619 csa_pf32 / P4620 csa_pf32x (p4619_csa_pf32.cu): P4612's form with a CTA a row over the rank's 32 heads
+// P4619 csa_pf32 / P4620 csa_pf32x (p4619_csa_pf32.cu): P4612's form with a CTA a row over the rank's 32 heads (P4961
+// csa_pf_stag: its staggered form — the two head groups without a CTA barrier between them, the same bits)
 void csa_attn_p4619(const CsaAttn& a, const CsaRow* rows, int M, cudaStream_t s);
+// P4962 cq_pair (P4960's row-owned rows, 64 heads): the two head halves of every row as one call — a CTA takes a row's
+// half 0, then its half 1 (a0 / a1: each half's csa_attn_p4619 call; every other field the same) — the bits of the two
+void csa_attn_p4619_pair(const CsaAttn& a0, const CsaAttn& a1, const CsaRow* rows, int M, cudaStream_t s);
 
 }  // namespace PLUS_NS

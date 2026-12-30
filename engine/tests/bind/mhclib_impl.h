@@ -60,6 +60,14 @@ void sched(int s, int arg, int flags, lib::Args a, cudaStream_t st) {
       lib::chunk_rows<P, MODE>(a, arg, flags & 1, st, g_cpa);
       break;
     case 2: lib::pf<P, MODE>(a, arg, st, g_cpa); break;            // arg = NB (1 | 2)
+    case 4:  // pf3 (kPrePrev + kNormRounded policies, a library with PLUS_MHCLIB_PF3): arg = NB, flags bit 0 = discard
+#ifdef PLUS_MHCLIB_PF3
+      if constexpr (pre_prev<P>() && norm_rounded<P>()) {
+        lib::pf3<P, MODE>(a, arg, flags & 1, st, g_cpa);
+        break;
+      }
+#endif
+      throw std::runtime_error("mhc pf3: not for this policy / library");
     default: lib::pf2<P, MODE>(a, arg, flags & 1, st, g_cpa); break;  // arg = NB (2 | 4), flags bit 0 = discard
   }
 }

@@ -25,6 +25,8 @@ Scenes:
   resend   server.checkpoint_resend: the same prompt sent again restores the state its LAST step left (last_load) and
            draws its first token with no step — the same tokens and drafts, alone and after a packed LAST step; a prompt
            that extends it is read as before
+  firstrnd server.first_round_first: a resent prompt restored while a reply decodes and a cold prompt waits — its
+           first round before the cold prompt's read (off: after it), once; the same tokens either way
   packpos  MODEL PACK_MAX_POS: a prompt longer than it never shares a call; the short ones with it still do
   b1       a long session in one slot (prefill chunks with checkpoints, P146) whose own checkpoints fill the pool: every
            turn is placed and continues its history; an edited turn restores a checkpoint
@@ -148,6 +150,9 @@ Scenes:
            piece before the planned point ends R before it (marked) and whose next piece is one fill_ckpt — the same
            tokens, drafts and checkpoints as all off; with the engine's last_ckpt each fill_ckpt + 2-row step is one
            last_ckpt + ckpt_save_at at len − 2
+  tail     Mistral 5 Flash's prompt settings (CKPT_ALIGN 64, chunk 8,192, checkpoint_inside) with the engine's last_ckpts
+           and CHUNK_LAST 64: a lone cold prompt's last piece one LAST step saving its planned points and the prompt-end
+           point inside it (8,192 + 31 rows: one step) — the same tokens, drafts and checkpoints as the fill + tail step
   engines  the served concurrency settings in the engines' serve.model.toml (the plus tree: GLM-5.3-Flash, ERNIE-5.5-Flash,
            Qwen3.8-Flash-Next, Ergo; an exported engine: its own if it is one of them): decode_chunk 4096 / decode_rounds
            1, prefill_shortest on, the idle floor 40 ms where prompts pack
@@ -260,12 +265,12 @@ class Run:
                  reserve=512, floor=4.0, decode_chunk=0, eng=None, mirror=None, world=2, poll_s=0.05, wait_s=30.0,
                  align=1, big=0, copy_shared=False, pack=False, inside=False, mtp=False, gather=0, gather_idle=0,
                  drounds=1, pred=0, hard=0.0, think_open=None, think_other=(), idle=0.0, think_answer=None,
-                 vocab=fake_engine.VOCAB, disk=None, resend=False):
+                 vocab=fake_engine.VOCAB, disk=None, resend=False, first=False, last=0):
         self.eng = eng or FakeEngine("rank0", mtp=mtp)
         if self.eng.cfg is None:
             logit = max(slots * (block + 1), 64 if copy else 0)
             self.eng.init(iface.cfg("/models/fake", "/work/table.tsv", 0, world, "10.0.0.1", 29000, slots, ctx,
-                                    max(chunk, logit), logit, True, {"kind": "fake", "n": block} if block else None))
+                                    max(chunk + last, logit), logit, True, {"kind": "fake", "n": block} if block else None))
         m = mirror or self.eng
         if block:
             m.draft_init("fake", {})
@@ -278,7 +283,7 @@ class Run:
                            copy_shared=self.eng.cfg["logit_rows"] if copy_shared else 0, pack=pack,
                            ck_inside=inside, gather_ms=gather, gather_idle_ms=gather_idle, decode_rounds=drounds,
                            prediction=pred, think_open=think_open, think_other=think_other, think_answer=think_answer,
-                           vocab=vocab, ck_resend=resend)
+                           vocab=vocab, ck_resend=resend, first_first=first, chunk_last=last)
         self.disk_ok = None
         if disk is not None:  # [prefix]: {root, vkey, gib, resident, tps} — main.py's start, on the fake's files
             import diskcache
@@ -2327,6 +2332,40 @@ def scene_resend():
     check(got[False] == got[True], "resend packed: tokens differ")
 
 
+def scene_firstrnd():
+    """server.first_round_first: a request placed on its resend checkpoint while a reply decodes, with a cold prompt
+    arriving with it — on: the restored one's first spec round runs before the cold prompt's first call (off: after it);
+    the same tokens and drafts either way"""
+    P, Q, X = chat(40, 131, 1), chat(60, 132, 1), chat(30, 133, 1)
+    got = {}
+    for on in (False, True):
+        R = Run(slots=4, chunk=512, checkpoints=16, block=4, mtp=True, resend=True, first=on)
+        a = R.ask(P, 10, temp=0.8, seed=3).wait()
+        x = R.ask(X, 400, temp=0.8, seed=4)
+        while x.r.n_out < 20:
+            time.sleep(0.005)
+        sr = R.eng.spec_round  # (rounds of 30 ms from here: both requests come in during one, read the next pass)
+
+        def slow(*a, **k):
+            time.sleep(0.03)
+            return sr(*a, **k)
+        R.eng.spec_round = slow
+        time.sleep(0.01)
+        c, d = R.ask(P, 25, temp=0.8, seed=3), R.ask(Q, 25, temp=0.8, seed=5)
+        for y in (x, c, d):
+            y.wait()
+        R.stop()
+        ds = d.r.slot.i
+        log = R.eng.log
+        ll = max(i for i, (n, _) in enumerate(log) if n == "last_load")
+        rd = next((i for i in range(ll, len(log)) if log[i][0] in ("spec_round", "spec_copy", "spec_round_copy")), None)
+        lst = next((i for i in range(ll, len(log)) if log[i][0] in ("step", "fill") and ds in log[i][1][3]), None)
+        got[on] = [y.out for y in (a, x, c, d)]
+        check(c.r.reuse == "resent" and rd is not None and lst is not None and (rd < lst) == on,
+              f"firstrnd {on}: reuse {c.r.reuse}, first round at {rd}, the cold prompt's first call at {lst}")
+    check(got[False] == got[True], f"firstrnd: tokens differ ({[diff(p, q) for p, q in zip(got[False], got[True])]})")
+
+
 def scene_packpos():
     """MODEL PACK_MAX_POS (server.prefill_pack): a prompt longer than it is read alone — never in a call of several
     sequences — while the short ones that came with it still share theirs; tokens as without packing"""
@@ -2828,12 +2867,13 @@ def _pieces(eng, sl):
     for name, a in eng.log:
         if name == "fill_more":
             mark = a[0]
-        elif (name in ("fill_ckpt", "last_ckpt", "fill", "step", "run") and a[0] in (iface.PROMPT, iface.LAST) and
-              a[3] == [sl]):
-            if (name, out and out[-1][0]) in (("fill", "fill_ckpt"), ("step", "last_ckpt")) and out[-1][1] == a[2][0]:
-                continue  # (the fill / step inside the stand-in's fill_ckpt / last_ckpt)
-            out.append((name, a[2][0], len(a[1]), a[6] if name == "fill_ckpt" else a[5] if name == "last_ckpt" else 0,
-                        bool(mark)))
+        elif (name in ("fill_ckpt", "last_ckpt", "last_ckpts", "fill", "step", "run") and
+              a[0] in (iface.PROMPT, iface.LAST) and a[3] == [sl]):
+            if ((name, out and out[-1][0]) in (("fill", "fill_ckpt"), ("step", "last_ckpt"), ("step", "last_ckpts")) and
+                    out[-1][1] == a[2][0]):
+                continue  # (the fill / step inside the stand-in's fill_ckpt / last_ckpt / last_ckpts)
+            out.append((name, a[2][0], len(a[1]),
+                        a[6] if name == "fill_ckpt" else a[5] if name in ("last_ckpt", "last_ckpts") else 0, bool(mark)))
             mark = 0
     return out
 
@@ -2907,6 +2947,74 @@ def scene_dsv():
             check(x[0][i] == y[0][i], f"{k} request {i}: tokens differ at {diff(x[0][i], y[0][i])}")
         check(x[1] == y[1], f"{k}: drafts differ")
         check(x[2] == y[2] and x[3] == y[3], f"{k}: checkpoints {y[2]} / reuse {y[3]} (off: {x[2]} / {x[3]})")
+
+
+def scene_tail():
+    """Mistral 5 Flash's prompt settings (CKPT_ALIGN 64, chunk 8,192, checkpoint_inside, draft rounds) with the
+    engine's last_ckpts and CHUNK_LAST 64 against without them: a lone cold prompt's last piece is one LAST step that
+    saves its planned points and P146's prompt-end point (len − 1 down to 64) inside it — not a fill(_ckpt) up to the
+    prompt-end point and a step of the 1 … 64 rows past it; a prompt of 8,192 + 31 rows is one LAST step of 8,223 rows
+    (CHUNK_LAST), one of 2 × 8,192 + 31 a fill of 8,192 and one of 8,223; a short prompt (no planned point) one LAST step
+    saving len − 1 down to 64. The same tokens, drafts (MTP-style drafter) and checkpoint points; an edited resend and a
+    resent prompt restore the same points; a refused save leaves its buffer free"""
+    CH, AL = 8192, 64
+    A, B, C = chat(4129, 221, msgs=1), chat(8223, 222, msgs=3), chat(16415, 223, msgs=1)
+    S = chat(300, 224, msgs=1)
+    A2 = A[:-300] + chat(400, 225, 1)
+    got = {}
+    for on in (False, True):
+        R = Run(slots=4, ctx=32768, chunk=CH, every=CH, checkpoints=32, pool_gib=8.0, align=AL, block=4, inside=True,
+                eng=FakeEngine("rank0", mtp=True, last_cks=on), last=AL if on else 0)
+        dr = _drafts_by_slot(R.eng)
+        ps, outs, held = [], [], []
+        for P in (A, A2, B, C, S, S):  # (A2 and the resent S right after the prompt they restore)
+            n0 = len(R.eng.log)
+            c = R.ask(P, 20).wait()
+            ps.append(_pieces(types.SimpleNamespace(log=R.eng.log[n0:]), c.r.slot.i))
+            outs.append(c)
+            held.append(sorted(p for k in R.s.slots for p, _ in k.ck.values()))
+        R.stop()
+        a2, s2 = outs[1], outs[5]
+        ps = [ps[0], ps[2], ps[3], ps[4]]
+        got[on] = ([x.out for x in outs], dr, held, [x.r.cached for x in (a2, s2)])
+        _out("tail", f"on {on}: " + " · ".join(str([x[:4] for x in p]) for p in ps) + f" · held {held[-1]}")
+        check(a2.r.reuse == "via checkpoint" and a2.r.cached == 3072, f"on {on}: A2 {a2.r.reuse} {a2.r.cached} (3,072)")
+        check(s2.r.reuse == "via checkpoint" and s2.r.cached == 256, f"on {on}: S resent {s2.r.reuse} {s2.r.cached} (256)")
+        if on:
+            want = [[("last_ckpts", 0, 4129, [3072, 4096])], None,
+                    [("fill", 0, 8192, 0), ("last_ckpts", 8192, 8223, [15360, 16384])],
+                    [("last_ckpts", 0, 300, [256])]]
+        else:
+            want = [[("fill_ckpt", 0, 4096, 3072), ("step", 4096, 33, 0)], None,
+                    [("fill", 0, 8192, 0), ("fill_ckpt", 8192, 8192, 15360), ("step", 16384, 31, 0)],
+                    [("fill", 0, 256, 0), ("step", 256, 44, 0)]]
+        for i, w in enumerate(want):
+            if w is not None:
+                check([x[:4] for x in ps[i]] == w, f"on {on}: prompt {i} read as {ps[i]} (want {w})")
+        pb = [x[:3] for x in ps[1]]
+        check(pb == ([("last_ckpts", 0, 8223)] if on else [("fill_ckpt", 0, 7168), ("fill", 7168, 1024), ("step", 8192, 31)])
+              and (not on or ps[1][0][3] == [2688, 7168, 8192]), f"on {on}: B read as {ps[1]}")
+    x, y = got[False], got[True]
+    for i in range(6):
+        check(x[0][i] == y[0][i], f"tail: request {i} tokens differ at {diff(x[0][i], y[0][i])}")
+    check(x[1] == y[1], "tail: drafts differ")
+    check(x[2] == y[2], f"tail: checkpoints after each request {y[2]} (off: {x[2]})")
+    check(x[3] == y[3], f"tail: reuse {y[3]} (off: {x[3]})")
+    # the engine refuses one save (−1, its buffer emptied): that buffer free in the books, the other kept
+    R = Run(slots=1, chunk=CH, ctx=32768, checkpoints=4, pool_gib=8.0, align=AL, block=4, inside=True,
+            eng=FakeEngine("rank0", last_cks=True), last=AL)
+    f = R.eng.last_ckpts
+
+    def refuse(*a):
+        q = f(*a)
+        R.eng._ck_free(a[-1][-1])
+        return q[:-1] + [-1]
+    R.eng.last_ckpts = refuse
+    c = R.ask(A, 10).wait()
+    R.stop()
+    held = sorted(p for p, _ in R.s.slots[0].ck.values())
+    check(c.fin == "length" and held == [3072] and len(R.s.ck_free) == 3,
+          f"refused save: {c.fin}, checkpoints {held}, free buffers {len(R.s.ck_free)} of 4")
 
 
 def scene_idlefloor():
@@ -4274,13 +4382,13 @@ def scene_msgs():
               f"a cut call: closed with what went out, max_tokens ({sm['stop_reason']})")
 
 
-SCENES = {"align": scene_align, "big": scene_big, "same": scene_same, "pack": scene_pack, "packrows": scene_packrows, "gather": scene_gather, "inside": scene_inside, "last": scene_last, "resend": scene_resend, "packpos": scene_packpos, "b1": scene_b1, "b2": scene_b2, "e2": scene_e2, "place": scene_place,
+SCENES = {"align": scene_align, "big": scene_big, "same": scene_same, "pack": scene_pack, "packrows": scene_packrows, "gather": scene_gather, "inside": scene_inside, "last": scene_last, "resend": scene_resend, "packpos": scene_packpos, "firstrnd": scene_firstrnd, "b1": scene_b1, "b2": scene_b2, "e2": scene_e2, "place": scene_place,
           "forced": scene_forced, "forcedopen": scene_forcedopen, "header": scene_header, "grammar": scene_grammar, "drain": scene_drain, "world1": lambda: scene_world(1), "world3": lambda: scene_world(3),
           "world4": lambda: scene_world(4), "ckdraft": scene_ckdraft, "media": scene_media, "mfree": scene_mfree,
           "pred": scene_pred, "sse": scene_sse, "lp": scene_lp, "api": scene_api, "reclaim": scene_reclaim, "idlerecl": scene_idlerecl, "hard": scene_hard, "mem503": scene_mem503, "norecl": scene_noreclaim, "ckroom": scene_ckroom,
           "stagger4": scene_stagger4, "sharedprefix": scene_sharedprefix, "pool8": scene_pool8,
           "drounds": scene_drounds, "idlefloor": scene_idlefloor, "engines": scene_engines, "more": scene_more,
-          "dsv": scene_dsv, "resp": scene_resp, "msgs": scene_msgs, "toolstream": scene_toolstream, "rfbg": scene_rfbg, "disk": scene_disk, "front": scene_front}
+          "dsv": scene_dsv, "tail": scene_tail, "resp": scene_resp, "msgs": scene_msgs, "toolstream": scene_toolstream, "rfbg": scene_rfbg, "disk": scene_disk, "front": scene_front}
 XFAIL = {}  # scene → the known bug it shows (one line)
 
 

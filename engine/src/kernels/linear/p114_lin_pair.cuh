@@ -320,9 +320,9 @@ inline bool takes_parts(const Lin* const* Ls, int n, int M) {
 
 template <bool F32>
 void forward_parts_x(const Lin* const* Ls, void* const* ys, const int* ldy, const bf16* const* xs, int n, int M,
-                     cudaStream_t s) {
+                     cudaStream_t s, int force_w = 0) {
   const Lin& L0 = *Ls[0];
-  const int f = fmt_of(L0), ck = ck_of(L0, f), w = warps_of(Ls, n, M);
+  const int f = fmt_of(L0), ck = ck_of(L0, f), w = force_w ? force_w : warps_of(Ls, n, M);  // force_w: P791
   Args a{};
   a.np = n, a.M = M, a.K = L0.k, a.KB = L0.k / 32, a.kb_split = L0.k / 32 / L0.split;
   for (int i = 0; i < n; i++) {
@@ -356,9 +356,16 @@ void forward_parts_x(const Lin* const* Ls, void* const* ys, const int* ldy, cons
 }
 
 template <bool F32>
-void forward_parts(const Lin* const* Ls, void* const* ys, int n, const bf16* x, int M, cudaStream_t s) {
+void forward_parts(const Lin* const* Ls, void* const* ys, int n, const bf16* x, int M, cudaStream_t s, int force_w = 0) {
   const bf16* xs[kParts] = {x, x, x, x};
-  forward_parts_x<F32>(Ls, ys, nullptr, xs, n, M, s);
+  forward_parts_x<F32>(Ls, ys, nullptr, xs, n, M, s, force_w);
+}
+
+// P791 lin_dec_w2: a Lin of 3–4 K splits whose base grid is ≤ 32 four-warp CTAs (Hy4.1's router 512 × 3072, split 4:
+// 32 CTAs) — this kernel with two-warp CTAs (64: more SMs streaming) at ≤ 32 rows; the same per-warp chains and
+// rank-order split sums as lin_kernel (bitwise, test_moe_dec)
+inline bool w2_takes(const Lin& L) {
+  return fmt_of(L) >= 0 && L.split >= 3 && L.split <= 4 && L.npad / 64 * L.split <= 32;
 }
 
 }  // namespace p114

@@ -36,6 +36,11 @@ struct Layer {
   Exl3Lin wq_a, wq_b, wkv, wo_a[kOGroupsR], wo_b;
   const bf16 *q_norm = nullptr, *kv_norm = nullptr;
   const float* sink = nullptr;  // attn_sink fp32 [32] (this rank's heads)
+  // P4960 enc_cqsp (layers 0 … 19, loaded while the patch is on at load): the peer rank's slices — wq_b of its 32 heads,
+  // its 4 wo_a group slices (groups 4p + j), wo_b of its input half, its attn_sink — the bytes the peer loads (cq: set)
+  bool cq = false;
+  Exl3Lin cq_wq_b, cq_wo_a[kOGroupsR], cq_wo_b;
+  const float* cq_sink = nullptr;
   // compressor (kv sources; bf16 as stored): ratio 2 wkv ‖ wgate [1024, 5120] (fp32 products), ratio 1 wkv [512, 5120]
   Lin cmp_kv;
   CmpW cmp;                // norm, indexer wk / k_norm (the index keys the source owns)
@@ -77,6 +82,13 @@ class DraftIface {
   virtual int ring_kind() const = 0;   // its context rings' cache kind (server.checkpoint_inside keeps them at d)
   // after a target step: rows r0 … r0 + n − 1 of the step (device CsaRow, main_hidden [·][15360] at the same rows)
   virtual void ctx(const bf16* main_hidden, const CsaRow* rows, int n, cudaStream_t s) = 0;
+  // P4991 ctx_side / P4992 mp_split (model.cc's plan ops draft.mp / draft.mp.g / draft.kv of a decode-kind step): ctx's
+  // calls in three parts over n rows (one piece) — mp: main_proj (P4992: this rank's columns) into the drafter's context
+  // rows; gather: P4992's halves all-gathered (a collective, the op's: −1 when there is nothing to gather); rest:
+  // main_norm, the stages' wkv / kv_norm / rings. The same calls as ctx: the same bits
+  virtual void ctx_mp(const bf16* main_hidden, const CsaRow* rows, int n, cudaStream_t s) = 0;
+  virtual int ctx_gather(PComm& pc, int n, cudaStream_t s, bool async) = 0;
+  virtual void ctx_rest(int n, cudaStream_t s) = 0;
   // the drafts at each sequence's anchor (q.pos, q.last); waits once
   virtual void draft(const std::vector<SpecSeq*>& seqs, Spec* spec, long max_pos, cudaStream_t s) = 0;
   // SpecTarget::lengths (P803 / P804 / P805, model/spec_len.h)

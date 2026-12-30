@@ -1,0 +1,182 @@
+{
+"note": "m5f-dec-cal P3241 calibration content cal_hi (make_cal_content.py)",
+"requests": [
+[
+{
+"role": "user",
+"content": "Find the smallest positive integer whose cube ends in $888$.\n"
+}
+],
+[
+{
+"role": "user",
+"content": "Write a detailed and comedic story about Timothee Chalamet and Tom Holland deciding to relax in a pond. They find a pond and toss away all their clothes. give a description of their physiques. they enter the pond and relax and chat with each other. Describe how one of them looks as they force out some farts in the water while relaxing, the smell causing some fish to go belly-up, then describe how the other looks as they decide to fart too, more fish going belly-up. They then happily collect the fish for their dinner. After wading back to the shore, they make a campfire and cook the fish over it. Add dialogue from Tom and Timothee throughout the whole story"
+}
+],
+[
+{
+"role": "user",
+"content": "What is a Keystone?"
+}
+],
+[
+{
+"role": "user",
+"content": "MobaXterm으로 다운로드 받으면 다운 받은 기록이 서버에 저장되는가?"
+}
+],
+[
+{
+"role": "user",
+"content": "I am developing a handwritten digit recognizer that can recognize the digits (‘0’ to ‘9’) in the MNIST handwritten digit dataset; there are two datasets: one contains noisy digits, and one contains clean ones. I trained the Gaussian classifier and GMM classifier with both full covariance matrix and diagonal covariance matrix using both datasets. In noisy dataset, the test accuracy of Gaussian classifier that uses diagonal covariance matrices is 84.23%, and the one that uses full covariance matrices is 95.1%, the test accuracy of GMM classifier that uses diagonal covariance matrices is 92.85% and the one that uses full covariance matrices is 94.81%. In clean dataset, the test accuracy of Gaussian classifier that uses diagonal covariance matrices is 81.26%, and the one that uses full covariance matrices shows LinAlgError, the test accuracy of GMM classifier that uses diagonal covariance matrices is 79.97% and the one that uses full covariance matrices is 88.13%. Why both classifier perform worse even on the clean dataset, and the Gaussian classifier with full covariance matix show LinAlgError, which may be the curse of dimensionality on the clean dataset but no appear in the noisy dataset with the same amount of training samples? Briefly explain the reason. "
+}
+],
+[
+{
+"role": "user",
+"content": "Here is `appveyor.yml` written in yaml:\n```yaml\ninstall: \n    - cinst pester\n    - git clone https://github.com/PowerShell/DscResource.Tests\n\nbuild: false\n\ntest_script:\n    - ps: |\n        $testResultsFile = \".\\TestsResults.xml\"\n        $res = Invoke-Pester -OutputFormat NUnitXml -OutputFile $testResultsFile -PassThru\n        (New-Object 'System.Net.WebClient').UploadFile(\"https://ci.appveyor.com/api/testresults/nunit/$($env:APPVEYOR_JOB_ID)\", (Resolve-Path $testResultsFile))\n        if ($res.FailedCount -gt 0) { \n            throw \"$($res.FailedCount) tests failed.\"\n        }\non_finish:\n    - ps: |\n        $stagingDirectory = (Resolve-Path ..).Path\n        $zipFile = Join-Path $stagingDirectory \"$(Split-Path $pwd -Leaf).zip\"\n        [System.IO.Compression.ZipFile]::CreateFromDirectory($pwd, $zipFile)\n        @(\n            $zipFile\n        ) | % { Push-AppveyorArtifact $_.FullName }\n```\nPlease generate the patch (`diff -u`) needed to: Test changes to trigger the build on CI"
+}
+],
+[
+{
+"role": "user",
+"content": "알파고가 이세돌한테 '불계승' 했다는데, 불계승이 무엇인가요?"
+}
+],
+[
+{
+"role": "user",
+"content": "Develop a comprehensive marketing strategy for a new pet products brand that includes target audience analysis, competitive analysis, advertising plans, social media strategy, and promotional activities. Ensure that the marketing plan aligns with the brand's core values and objectives and has a unique selling proposition that sets it apart from competitors. Additionally, provide a budget plan and metrics for measuring the success of the marketing campaign."
+},
+{
+"role": "assistant",
+"content": "Introduction\n\nThis marketing strategy outlines a comprehensive plan for the launch of a new pet products brand. The brand aims to offer a range of high-quality, affordable and sustainable pet products for pet owners.\n\nTarget Audience Analysis\n\nThe target audience for this brand includes pet owners who are conscious about their pet's well-being and are willing to invest in sustainable and high-quality products. This group consists of millennials and Gen X individuals who are tech-savvy and value transparency and authenticity. The brand aims to target pet owners aged 25-45 years.\n\nCompetitive Analysis\n\nThe pet industry is highly competitive, with established brands such as Petco and PetSmart controlling a significant share of the market. However, this brand aims to differentiate itself by offering sustainable products that are affordable, high-quality, and meet the unique needs of pets.\n\nAdvertising Plans\n\nThe brand will use both traditional and digital advertising channels to reach its target audience. The advertising plan includes:\n\n1. Print Ads - The brand will place ads in pet-related magazines and newspapers.\n\n2. Television Commercials - The brand aims to create television commercials and air them on television channels that appeal to pet owners.\n\n3. Influencer Marketing - The brand will partner with pet influencers on social media platforms to promote its products.\n\nSocial Media Strategy\n\nThe brand will use social media marketing to build its online presence and engage with pet owners. The social media strategy includes:\n\n1. Content Marketing - The brand will create valuable and informative content related to pet care and share it on its social media platforms.\n\n2. Social Media Advertising - The brand will use social media advertising to target its audience on popular platforms such as Facebook, Instagram and Twitter.\n\n3. Social Media Influencers - The brand will collaborate with pet influencers on social media platforms to promote its products and build brand awareness.\n\nPromotional Activities\n\nThe brand will use promotional activities to encourage sales and build customer loyalty. Promotional activities include:\n\n1. Discount Coupons - The brand will offer discount coupons to customers who purchase products from its website.\n\n2. Loyalty Programs - The brand will create a loyalty program where customers can earn rewards for purchasing its products.\n\n3. Giveaways - The brand will run giveaways on its social media platforms to engage with followers and drive awareness about its products.\n\nBudget Plan\n\nThe total budget for this marketing campaign is $500,000. The budget is divided as follows:\n\n1. Print Ads - $50,000\n\n2. Television Commercials - $100,000\n\n3. Influencer Marketing - $75,000\n\n4. Content Marketing - $25,000\n\n5. Social Media Advertising - $100,000\n\n6. Promotions - $50,000\n\n7. P.R. And media outreach - $100,000\n\nMetrics for Measuring Success\n\nThe success of the marketing campaign will be measured using the following metrics:\n\n1. Sales figures - Measured by comparing the sales figures before and after the marketing campaign.\n\n2. Website Traffic - Measured using Google Analytics, analyzing the number of visits, bounce rates, and duration of visits to the website.\n\n3. Engagement Metrics - Measured using engagement metrics on social media such as likes, shares, comments, and post reach.\n\n4. Customer Feedback - Measured using customer feedback forms, surveys, and product reviews.\n\nConclusion\n\nThe proposed marketing strategy aims to build a strong brand image for the pet products brand and establish a loyal customer base. It provides a comprehensive plan that aligns with the brand's values, objectives, and unique selling proposition. The budget plan and success metrics ensure that the marketing campaign is measurable and efficient in driving awareness and sales for the new brand."
+},
+{
+"role": "user",
+"content": "Hey, thanks for putting together this marketing strategy for my new pet products brand. I think it's a great start, but I was wondering if you could add more details on the P.R. And media outreach aspect of the budget plan? And also, do you have any suggestions for events or sponsorships that we could participate in to increase brand awareness?"
+}
+],
+[
+{
+"role": "user",
+"content": "请写一篇两千字关于胃的观察实训报告总结，内容包括胃的位置，结构，作用，分部，常见疾病，临床上的诊断方法和治疗手段，以及最后的总结"
+}
+],
+[
+{
+"role": "user",
+"content": "Сократи пожалуйста два пункта ниже, оставив только самую нужную информацию про виды разрядов:\n2. Искровой разряд возникает в тех случаях, когда напряженность электрического поля достигает пробивного значения (3МВ/м). Искра имеет вид яркого светящегося тонкого канала, сложным образом изогнутого и разветвленного.\nВозникновению ярко светящегося канала искры предшествует появление слабосветящихся скоплений ионизированного газа – стримеров, которые возникают не только в результате образования электронных лавин при ударной ионизации, но и в результате фотонной ионизации газа. Лавины, догоняя друг друга, образуют проводящие мостики из стримеров, по которым в следующий момент времени движутся мощные потоки электронов, образующие каналы искрового разряда. При этом выделяется большое количество теплоты и газ в искровом промежутке нагревается до 104К, что приводит к его свечению. Быстрый нагрев газа приводит к повышению давления и возникновению ударных волн, звуковых эффектов при искровом разряде (пример: раскаты грома в случае молнии является примером искрового разряда между грозовым облаком и Землей или между двумя грозовыми облаками).\nИскровой разряд используется для воспламенения горючей смеси в ДВС. При малой длине разрядного промежутка он вызывает разрушение поверхности металла, поэтому применяется для электроискровой точной обработки металлов (резание, сверление). Его также используют в спектральном анализе для регистрации заряженных частиц (искровые счетчики).\n3. Дуговой разряд впервые был получен в 1802 г. В.В. Петровым. Два электрода (например, угольные) сближают до соприкосновения, затем сильно раскаляют электрическим током, а потом их разводят и получают электрическую дугу. Нагретый светящийся газ изгибается в виде дуги. Сила тока в дуге 103 – 104А, а переменное напряжение составляет несколько десятков вольт. Дуговой разряд может протекать как при низком, так и при высоком давлении. Основными процессами, поддерживающими разряд, являются термоэлектронная эмиссия с раскаленной поверхности катода и термическая ионизация молекул. Пространство заполнено высокотемпературной плазмой, она служит проводником. Анод под ударами мощного потока электронов, нагревается. Это приводит к тому, что анод испаряется и образуется кратер (самое яркое место). Этот разряд обладает падающей вольтамперной характеристикой. Это объясняется тем, что при увеличении силы тока увеличивается термоэлектронная эмиссия с катода."
+}
+],
+[
+{
+"role": "user",
+"content": "Найти координаты центра и радиуса окружности x+y^2+6x-10y+13=0"
+}
+],
+[
+{
+"role": "user",
+"content": "소의 4가지 위장 중 천엽과 양을 제외한 나머지 두 가지는 무엇인가요?\n소의 4가지 위장 중 천엽과 양을 제외한 나머지 두 가지 위장에 대해 알고싶습니다."
+}
+],
+[
+{
+"role": "user",
+"content": "argo tunnel error에 대해서 아는 거 없니? error 1033이 뜨면서 스테이블 디퓨전 링크를 실행시키지 못하고 있어"
+}
+],
+[
+{
+"role": "user",
+"content": "write, in terms of x, 0.4x(the x is recurring only) as a fraction in its simplest form"
+}
+],
+[
+{
+"role": "user",
+"content": "Indian vegetarian은 어떤 의미인가요? 어떤 채식을 말하는 건가요?"
+}
+],
+[
+{
+"role": "user",
+"content": "모나리자는 어떻게 그려졌을까요? 친구들은 유화와 식빵을 사용한다고 이야기하는데, 정확한 방법을 알고싶습니다."
+}
+],
+[
+{
+"role": "user",
+"content": "Build a travel booking app in Django that allows users to browse and book flights, hotels, and rental cars for their trips"
+}
+],
+[
+{
+"role": "user",
+"content": "Why does this print `Finished` before the imports complete, and why is `failures` still empty when bad addresses are present? Please show a corrected version that waits for every save attempt and reports all failures rather than stopping at the first one.\n\n```ts\ninterface User {\n  id: string;\n  email: string;\n}\n\nconst failures: string[] = [];\n\nfunction saveUser(user: User): Promise<void> {\n  return new Promise((resolve, reject) => {\n    setTimeout(() => {\n      if (user.email.includes('bad')) {\n        reject(new Error('Invalid email'));\n      } else {\n        resolve();\n      }\n    }, 100);\n  });\n}\n\nasync function importUsers(users: User[]) {\n  users.forEach(async (user) => {\n    try {\n      await saveUser(user);\n      console.log(`saved ${user.id}`);\n    } catch {\n      failures.push(user.email);\n    }\n  });\n}\n\nconst users: User[] = [\n  { id: '1', email: 'a@example.com' },\n  { id: '2', email: 'bad-b@example.com' },\n  { id: '3', email: 'c@example.com' },\n];\n\nimportUsers(users).then(() => {\n  console.log('Finished');\n  console.log('Failures:', failures);\n});\n```"
+}
+],
+[
+{
+"role": "user",
+"content": "단계별로 풀어줘. 한 반에 학생이 28명이고 한 명당 색연필 3자루가 필요해. 색연필은 8자루씩 한 묶음으로 파는데, 선생님은 몇 묶음 사야 하고 몇 자루가 남아?"
+}
+],
+[
+{
+"role": "user",
+"content": "미물은 인간중심적 사고에서 나온 단어인가요?"
+}
+],
+[
+{
+"role": "user",
+"content": "Write a 5-page short story that follows the journey of a young woman who suddenly finds herself transported to a world of gothic horror. Set the story in the 19th century and incorporate elements of mystery, suspense, and supernatural horror. The protagonist should face challenges from both human and supernatural entities, and the plot should have a twist ending that leaves the reader on the edge of their seat. Use rich, descriptive language to create a vivid and immersive world that fully captures the haunting atmosphere of gothic literature."
+}
+],
+[
+{
+"role": "user",
+"content": "give me a response to ```On the street? Hmm...I'd say the word is inspiring. We can find strength in each other, and together we can face the unknown with courage and resilience. Let's embrace the beauty of life and find joy in our shared experiences!``` to send in a discussion, VERY SHORT, CONCISE & CLEAR. ONLY RETURN THE RAW MESSAGE, DO NOT SAY \"Hey here is the message you asked\""
+}
+],
+[
+{
+"role": "user",
+"content": "check this code:\n\npub fn validate(arg: &PathBuf) -> Result<(), CliError> {\n    if !arg.exists() {\n        let err = format!(\"{:?} does not exist\", arg);\n        return Err(CliError::InvalidInput(err));\n    } else if !arg.is_file() {\n        let err = format!(\"{:?} is not a file\", arg);\n        return Err(CliError::InvalidInput(err));\n    } else if arg.extension().unwrap() != \"bed\" {\n        let err = format!(\"file {:?} is not a BED file\", arg);\n        return Err(CliError::InvalidInput(err));\n    } else if std::fs::metadata(arg.clone()).unwrap().len() == 0 {\n        let err = format!(\"file {:?} is empty\", arg);\n        return Err(CliError::InvalidInput(err));\n    } else {\n        Ok(())\n    }\n}\n\nimplement a more elegant and efficient way"
+}
+],
+[
+{
+"role": "user",
+"content": "Ολοκλήρωσε το κείμενο: Το Σκωτικό Εθνικό Κόμμα, που απολάμβανε υποστήριξης μετά τη διεξαγωγή του δημοψηφίσματος"
+}
+],
+[
+{
+"role": "user",
+"content": "음표와 기보법은 어떻게 만들어졌나요?"
+}
+],
+[
+{
+"role": "user",
+"content": "Okay, I want a proper brain workout. Five cabins numbered 1 through 5 stand in a row at a research station. Each cabin has one researcher (Ada, Boris, Chen, Devi, or Ellis), one field (astronomy, biology, geology, linguistics, or physics), one object (compass, fossil, lens, map, or tablet), and one drink (cocoa, coffee, juice, tea, or water). No value repeats within a category.\n\nThe clues are:\n1. Ada studies geology, and the geology researcher lives in cabin 1.\n2. Boris is the astronomer.\n3. The astronomer lives immediately left of the linguistics researcher.\n4. Chen studies linguistics.\n5. The linguistics researcher lives immediately left of the biologist.\n6. Devi studies biology.\n7. The biologist lives immediately left of the physics researcher.\n8. The compass is in cabin 1.\n9. The lens is immediately right of the compass.\n10. The map belongs to the linguistics researcher.\n11. The fossil belongs to the biologist.\n12. The coffee drinker lives in the middle cabin.\n13. The juice drinker is the biologist.\n14. The cocoa drinker lives in cabin 5.\n15. The water drinker lives immediately right of the tea drinker.\n\nPlease solve this without brute-force code. Show the chain of logical deductions, then finish with a table giving each cabin's researcher, field, object, and drink. If any clue turns out to be redundant, point it out and explain why; if the clues do not actually determine a unique answer, I want to know that too."
+}
+],
+[
+{
+"role": "user",
+"content": "The Georgia Bulldogs football program represents the University of Georgia in the sport of American football. The Bulldogs compete in the Football Bowl Subdivision (FBS) of the National Collegiate Athletic Association (NCAA) and the Eastern Division of the Southeastern Conference (SEC). They play their home games at historic Sanford Stadium on the university's Athens, Georgia, campus. Georgia claims four consensus national championships (1942, 1980, 2021, and 2022); while the AP and Coaches Polls have each voted the Bulldogs the national champion three times (1980, 2021, and 2022). Georgia has also been named the National Champion by at least one polling authority in four other seasons (1920, 1927, 1946 and 1968).\n\nThe Bulldogs' other accomplishments include 16 conference championships, of which 14 are SEC championships, second-most in conference history, and appearances in 61 bowl games, second-most all-time.\n\nHow many bowl games have the University of Georgia football team won?"
+}
+],
+[
+{
+"role": "user",
+"content": "If n(A) = 37, n(B) = x, n(A ∪ B) = 52, n(A ∩ B) = 8, then x =\nA) 23\nB) 15\nC) 29\nD) 44"
+}
+]
+],
+"warm": "Use the Gulp task runner to automate the process of minimizing the CSS files and compressing the images within your project. In which ways can Gulp be utilized to efficiently perform these tasks?"
+}

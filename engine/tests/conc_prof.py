@@ -348,6 +348,12 @@ def main(a, say):
                         world=getattr(a, "world", 2), links=getattr(a, "links", "")))
     m0 = E.mem_free()
     ext.after_init(E, M)  # MODEL: server/model.py INIT_CALLS, then draft_init(DRAFTER, draft_args)
+    if os.environ.get(ext.nm.env("PROF_LRBUILD")):  # (test hook: the server's first-start draft factor in this load —
+        import lrbuild                              # server/lrbuild.py run after draft_init, as model.wrap's)
+        import settings
+        S0 = settings.defaults(ROOT)[0]
+        S0.setdefault("cluster", {})["world"] = getattr(a, "world", 2)
+        lrbuild.run(E, a.rank, S0, a.model)
     m1 = E.mem_free()
     say(f"[mem] {S} slots, ctx {a.ctx + CH + TR}{f' ({TR} for after think)' if TR else ''}, logit_rows {LR} · MemFree "
         f"GiB by rank after load {'/'.join(f'{x:.1f}' for x in m0)} · after the init calls and draft_init "
@@ -642,6 +648,10 @@ def main(a, say):
                         f" · tokens {st['pick_tokens_mtp'] / max(1, pm):.2f} a round) · DFlash2 {pd:.0f} (rows "
                         f"{st['pick_rows_dflash'] / max(1, pd):.2f} · tokens {st['pick_tokens_dflash'] / max(1, pd):.2f} a "
                         f"round) · probes {st['pick_probes']:.0f} · takeovers {st['pick_takeovers']:.0f}")
+                if st.get("tree_seqs", 0) > 0:  # P813 (a binding with the tree keys): the rounds' side rows and kept ones
+                    ts = st["tree_seqs"]
+                    say(f"[tree] B 1 {lab}: tree sequence-rounds {ts:.0f} of {st['seqs']:.0f} · side rows "
+                        f"{st['side_rows'] / ts:.2f} · kept {st['side_kept'] / ts:.3f} a tree round")
                 dh = dth_hist.setdefault(var[0], [0] * (NR + 1))
                 for e in range(NR + 1):
                     dh[e] += hist[e]

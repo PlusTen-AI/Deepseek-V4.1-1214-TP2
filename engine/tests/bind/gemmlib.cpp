@@ -16,6 +16,9 @@ extern GemmModel g_test_model;
 #ifdef PLUS_GEMM_API_NV4PF2
 double gemm_test_mma_peak(int mode, int iters);  // gemmlib_inst.cu: the mxf4nvf4 MMA rate on registers (TFLOPS)
 #endif
+#ifdef PLUS_GEMM_API_E8WS
+void gemm_test_e8ws_gm(int gm, int all);  // gemmlib_inst.cu: P1030's raster group (0: the rule), shapes its rule refuses
+#endif
 }
 
 namespace {
@@ -58,8 +61,15 @@ void set_e8(const std::string& name, bool on) {
 #ifdef PLUS_GEMM_API_E8MID16
   else if (name == "mid16") m.e8_mid16 = on;
 #endif
-  else TORCH_CHECK(false, "set_e8: rast | ilv | mid16");
+#ifdef PLUS_GEMM_API_E8WS
+  else if (name == "ws") m.e8_ws = on;  // P1030
+#endif
+  else TORCH_CHECK(false, "set_e8: rast | ilv | mid16 | ws");
 }
+#ifdef PLUS_GEMM_API_E8WS
+// P1030's timing knockouts (1 no MMA, 2 no copies, 4 no store; 0 none) and raster group (0: the rule) — tests only
+void set_e8_ws(int ko, int gm, int all) { g_test_model.e8_ws_ko = ko, gemm_test_e8ws_gm(gm, all); }
+#endif
 void set_model(double glu_limit, bool gluq_dec, bool pf_mx2, bool pf_fb, bool pf_fb2) {
   GemmModel& m = g_test_model;
   m.glu_limit = float(glu_limit), m.gluq_dec = gluq_dec, m.pf_mx2 = pf_mx2, m.pf_fb = pf_fb, m.pf_fb2 = pf_fb2;
@@ -68,6 +78,10 @@ void set_model(double glu_limit, bool gluq_dec, bool pf_mx2, bool pf_fb, bool pf
 #ifdef PLUS_GEMM_API_PFMX4  // (a base library without it: lib_check builds this binding there too)
 // P2941: the mxfp8_a8 prefill rule's switch (the form itself: test_pf_cfg 6)
 void set_pf_mx4(bool on) { g_test_model.pf_mx4 = on; }
+#endif
+#ifdef PLUS_GEMM_API_PFMXW
+// P1065: the mxfp8_a8 prefill rule's switch (the forms themselves: test_pf_cfg 7 / 17)
+void set_pf_mxw(bool on) { g_test_model.pf_mxw = on; }
 #endif
 
 #ifdef PLUS_GEMM_API_MXBC  // (a base library without it: lib_check builds this binding there too)
@@ -105,7 +119,8 @@ struct Call {
   GemmAct a;
 };
 // outputs per weight: kEpiF32 fp32 [M, n]; kEpiBf16 / kEpiAdd bf16 [M, n]; kEpiGlu bf16 [M, n/2]; kEpiGluQ q, qs (as
-// act_quant's); q / qs given: the activation already quantized (rows q.size(1) bytes apart)
+// act_quant's); kEpiRelu2Q uint8 [M, ld] rows [q n | qs n / 32 | pad]; q / qs given: the activation already quantized
+// (rows q.size(1) bytes apart)
 Call build(const std::vector<int64_t>& hs, const std::vector<int64_t>& epis, torch::Tensor x,
            c10::optional<torch::Tensor> q, c10::optional<torch::Tensor> qs, c10::optional<torch::Tensor> e, int M,
            const std::vector<GemmLin>* lins = nullptr, int lde = -1) {
@@ -115,6 +130,16 @@ Call build(const std::vector<int64_t>& hs, const std::vector<int64_t>& epis, tor
     const GemmLin& L = lins ? (*lins)[i] : g_lin.at(hs[i]);
     GemmOut o;
     o.L = &L, o.epi = int(epis[i]);
+#ifdef PLUS_GEMM_API_PFMXW
+    if (o.epi == kEpiRelu2Q) {  // (P1065) a row [q n bytes | qs n / 32] in one buffer, rows 16-B aligned
+      const int ld = (L.n + L.n / 32 + 15) / 16 * 16;
+      auto tb = torch::empty({M, ld}, opt.dtype(torch::kUInt8));
+      o.q = tb.data_ptr<uint8_t>(), o.qs = o.q + L.n, o.ldq = ld;
+      c.keep.push_back(tb);
+      c.outs.push_back(o);
+      continue;
+    }
+#endif
     if (o.epi == kEpiGluQ) {
       const int d = L.n / 2;
       auto tq = torch::empty({M, d}, opt.dtype(torch::kUInt8));
@@ -327,6 +352,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("path", &path);
   m.def("set_model", &set_model);
   m.def("set_e8", &set_e8);
+#ifdef PLUS_GEMM_API_E8WS
+  m.def("set_e8_ws", &set_e8_ws);
+#endif
   m.def("act_quant", &act_quant);
   m.def("run", &run, py::arg("kind"), py::arg("hs"), py::arg("epis"), py::arg("x"), py::arg("M"),
         py::arg("q") = py::none(), py::arg("qs") = py::none(), py::arg("e") = py::none(), py::arg("lde") = -1);
@@ -336,6 +364,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("test_pf_cfg", &gemm_test_pf_cfg);
 #ifdef PLUS_GEMM_API_PFMX4
   m.def("set_pf_mx4", &set_pf_mx4);
+#ifdef PLUS_GEMM_API_PFMXW
+  m.def("set_pf_mxw", &set_pf_mxw);
+#endif
 #endif
 #ifdef PLUS_GEMM_API_MXBC
   m.def("set_mx", &set_mx);

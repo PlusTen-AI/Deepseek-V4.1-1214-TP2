@@ -30,9 +30,17 @@ Cases (one line each: `same` / `DIFF n` / a measured error; exit 1 on a DIFF whe
          beside P4612's: max |Δ| / max |o| and each row's (reported)
   mspf32 csa_attn prefill 4096 rows at 0 and at 128K: P4612 / P4619 / P4620 ms (the kernel alone), P4619 == P4612 on
          all rows (required), the error vs fp64 on 16 rows
+  pfstag P4961 csa_pf_stag (the staggered head groups) == the plain form bitwise (P4619; o and P4760's xh; the pf32
+         cases, a part of the rows + padding; required); the xh form's ms at 4096 rows @0 / @128K off / on
+  pfpair P4962 cq_pair (P4960's 64-head rows as one call, xh) == the two halves' calls bitwise (P4961 off / on;
+         required); ms at 2048 rows @0 / @128K: two calls vs the pair, P4961 off / on (not in the default list)
   pfsel  P4915 idx_pf_sel (the prefill plain pass by the sampled bound) == the dense path: lists and counts bitwise
          (required) at 128K (1024 rows, every 7th row's scores all tied) and two sequences + padding in 64-row passes;
          the pass ms off / on at 128K and 32K (1024 rows, the engine's 512 MiB workspace)
+  pfcsel P4963 idx_pf_csel (under P4915: k_t0x / k_csel512) == k_t0s / k_csels: lists and counts bitwise (required,
+         the pfsel cases); the pass ms off / on at 128K and 32K (not in the default list)
+  pftail P4964 idx_pf_cand: layer 24's candidate pass at 128K (1024 rows) by P4615's kernels (k_score_d / k_score
+         forms) == the base path: lists and counts bitwise (required); the pass ms (not in the default list)
   pfcand P4916 idx_cand_all: layer 24's candidate pass at 12K (600 rows, all blocks candidates) == the plain pass
          (lists and counts bitwise, required); its ms off / on
   idxdec P4615 idx_dec (decode-kind passes: 256-entry score chunks, k_dsel selection) against the base, patch off vs on:
@@ -67,11 +75,12 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(HERE)), "tools",
 import attn_ref as A  # noqa: E402
 
 ap = argparse.ArgumentParser()
-ap.add_argument("--only", default="rope,qrope,kv,cmp,attn,idx,idxdec,deckeys,p4907,pf,pf32,mspf,pfsel,pfcand,ms")  # (+ xh: P4760)
+ap.add_argument("--only", default="rope,qrope,kv,cmp,attn,idx,idxdec,idx2,deckeys,p4907,pf,pf32,mspf,pfsel,pfcand,ms")  # (+ xh: P4760)
 ap.add_argument("--build", action="store_true", help="compile only")
 ap.add_argument("--reps", type=int, default=20)
 ap.add_argument("--ab-base", action="store_true", help="p4907: also time the base attention (logged on C–D)")
 ap.add_argument("--cases", default="", help="p4907: only these bit cases (indices; a re-run after a failure)")
+ap.add_argument("--bits-only", action="store_true", help="idxdec: the bit checks only (no graph µs)")
 a = ap.parse_args()
 m = ext.load("attn", ["src/kernels/attn/csa.cu", "src/kernels/attn/p4612_csa_pf.cu", "src/kernels/attn/p4619_csa_pf32.cu",
                      "src/kernels/attn/indexer.cu", "src/model/patches.cc"])
@@ -477,7 +486,7 @@ def idx_multi(ratio, segs):
     w = torch.zeros(M, 32, dtype=F32, device=dev)
     m.idx_q_prep(qi, wp, rows, cmp, q, w)
     return dict(keys=kb.view(2, nent, 68).contiguous(), q=q, w=w, rows=rows, seqs=seqs, P=maxp + 1 - M, M=M,
-                ratio=ratio)
+                ratio=ratio, qi=qi, wp=wp, cs=cmp)
 
 
 def dec_both(fn):
@@ -529,7 +538,7 @@ if "idxdec" in ONLY:
     del S, S1
     # graphs at 8K, the served bucket
     MAXP = 16383
-    for M in (6, 24):
+    for M in (() if a.bits_only else (6, 24)):
         Si = {r: idx_setup(r, 8192, M) for r in (2, 1)}
         bl = torch.zeros(M, 2048, 2, dtype=I32, device=dev)
         idx = torch.zeros(M, 512, dtype=I32, device=dev)
@@ -556,6 +565,115 @@ if "idxdec" in ONLY:
             m.patch("idx_dec", False)
             say(f"us idx pass {tag} M {M} 8K", f"base {t[False][0]:.1f} → P4615 {t[True][0]:.1f} µs (scores alone "
                 f"{t[False][1]:.1f} → {t[True][1]:.1f})")
+        del Si
+
+# ---------------------------------------------------------------------------------------------------------------- idx2
+# P4950 idx_fuse (one launch from the raw query inputs), P4951 idx_dsel16 (k_dsel's two-pass selection): lists, counts
+# (and layer 20's blocks) bitwise against the base decode pass (P4615), the fused pass's fp32 scores against k_score_d's;
+# then graph µs at 8K (bucket 16,383) M 6 / 24 of each arm's pass
+IDX_ARMS = (("base", False, False), ("P4951", False, True), ("P4950", True, False))
+
+
+def idx_run2(S, cand=EI, blocks=EI, raw=False, L=None, maxp=None):
+    M = S["M"]
+    max_pos = S["P"] + M - 1 if maxp is None else maxp
+    idx = torch.full((M, 512), 7, dtype=I32, device=dev)
+    cnt = torch.full((M,), 7, dtype=I32, device=dev)
+    wsb = m.idx_ws_bytes(S["ratio"], blocks.numel() > 0, cand.numel() > 0, M, max_pos, M)
+    ws = torch.zeros(wsb, dtype=U8, device=dev)
+    kw = {}
+    if raw:
+        kw.update(qi=S["qi"], wp=S["wp"], cs=S["cs"])
+    if L is not None:
+        kw["test_L"] = L
+    m.idx_run(S["ratio"], S["keys"], S["q"], S["w"], S["rows"], S["seqs"], max_pos, cand, blocks, idx, cnt, ws, **kw)
+    return idx, cnt
+
+
+def idx_arms(fn, arms=IDX_ARMS):
+    out = {}
+    for name, fz, d16 in arms:
+        m.patch("idx_fuse", fz), m.patch("idx_dsel16", d16)
+        out[name] = fn(fz)
+    m.patch("idx_fuse", False), m.patch("idx_dsel16", False)
+    return out
+
+
+if "idx2" in ONLY:
+    m.patch("idx_dec", True)  # (P4615, the default — idxdec's dec_both leaves it off: P4950 / P4951 sit on its path)
+    def check(tag, outs, extra=""):
+        b = outs["base"]
+        res = [f"{k} {nb(v, b)}" for k, v in outs.items() if k != "base"]
+        bad = sum(nb(v, b) for k, v in outs.items() if k != "base")
+        say(tag, ("same bits " if not bad else "DIFF ") + " · ".join(res) + extra, not bad)
+
+    # ratio 2: two sequences (slot 1 at U ≤ 512: dense rows) and padding rows, U ≈ 15,000 (P4615's bound)
+    S = idx_multi(2, [(0, 30000, 6), (1, 700, 3), (-1, 0, 2)])
+    U = [(int(S["rows"][r, 0]) + 1) // 2 if int(S["rows"][r, 1]) >= 0 else 0 for r in range(S["M"])]
+    check("P4950/51 r2 lists (2 seqs, dense, pad)", idx_arms(lambda fz: idx_run2(S, raw=fz)))
+    m.patch("idx_fuse", True)
+    Lf = torch.full((S["M"], 16384 + 4), float("nan"), dtype=F32, device=dev)
+    idx_run2(S, raw=True, L=Lf)
+    m.patch("idx_fuse", False)
+    L0, _, _ = idx_kernel_scores(S)
+    ns = sum(bits(Lf[r, :u], L0[r, :u]) for r, u in enumerate(U) if u > 512)
+    say("P4950 r2 scores vs k_score_d", "same bits" if not ns else f"DIFF {ns}", not ns)
+    # every key the same: every score of a row tied — the top 512 is entries 0 … 511
+    St = idx_multi(2, [(0, 9000, 6)])
+    St["keys"][:] = St["keys"][0, 0].clone()
+    o = idx_arms(lambda fz: idx_run2(St, raw=fz))
+    first = sum(int(o["P4950"][0][r].tolist() != list(range(512))) for r in range(6))
+    check("P4950/51 all scores tied", o, f" · P4950 lists = 0 … 511: {'yes' if not first else f'NO ({first})'}")
+    fail += first > 0
+    # ratio 1 at 12,000 (layer 20: lists + blocks), two sequences
+    S1 = idx_multi(1, [(0, 12000, 6), (1, 300, 2)])
+
+    def r1(fz):
+        b = torch.full((S1["M"], 2048, 2), 7, dtype=I32, device=dev)
+        i, c = idx_run2(S1, blocks=b, raw=fz)
+        return i, c, b
+    check("P4950/51 r1 lists + blocks (layer 20)", idx_arms(r1))
+    # candidate mode at 40,000 (2048 blocks, a partial newest block) M 6 and 24
+    for Mc in (6, 24):
+        Sc = idx_setup(1, 40000, Mc)
+        bl = torch.zeros(Mc, 2048, 2, dtype=I32, device=dev)
+        idx_run(Sc, blocks=bl)  # (P > 16,384 entries: the base path)
+        Sc["seqs"] = Sc["seqs"]
+        check(f"P4950/51 cand (24) lists M {Mc}", idx_arms(lambda fz: idx_run2(Sc, cand=bl, raw=fz)))
+        m.patch("idx_fuse", True)
+        Lf = torch.full((Mc, 16384 + 4), float("nan"), dtype=F32, device=dev)
+        idx_run2(Sc, cand=bl, raw=True, L=Lf)
+        m.patch("idx_fuse", False)
+        Lc0, _, c0 = idx_kernel_scores(Sc, cand=bl)
+        ns = sum(bits(Lf[r, :int(c0[r])], Lc0[r, :int(c0[r])]) for r in range(Mc))
+        say(f"P4950 cand scores vs k_score_d M {Mc}", "same bits" if not ns else f"DIFF {ns}", not ns)
+        del Sc
+    del S, S1, St
+    # graphs at 8K, the served bucket: the pass (q prep + idx_run; P4950: idx_run on the raw inputs) of each arm
+    MAXP = 16383
+    for M in (6, 24):
+        Si = {r: idx_setup(r, 8192, M) for r in (2, 1)}
+        bl = torch.zeros(M, 2048, 2, dtype=I32, device=dev)
+        idx_run(Si[1], blocks=bl)  # layer 20's blocks at 8K (every block)
+        idx = torch.zeros(M, 512, dtype=I32, device=dev)
+        cnt = torch.zeros(M, dtype=I32, device=dev)
+        for tag, ratio, cand, blkm in (("r2", 2, False, False), ("r1+blocks", 1, False, True), ("cand", 1, True, False)):
+            Sx = Si[ratio]
+            wsb = torch.zeros(m.idx_ws_bytes(ratio, blkm, cand, M, MAXP, M), dtype=U8, device=dev)
+            blo = torch.zeros(M, 2048, 2, dtype=I32, device=dev)
+            t = {}
+            for name, fz, d16 in IDX_ARMS:
+                m.patch("idx_fuse", fz), m.patch("idx_dsel16", d16)
+                kw = dict(qi=Sx["qi"], wp=Sx["wp"], cs=Sx["cs"]) if fz else {}
+
+                def ipass(fz=fz, kw=kw):
+                    if not fz:
+                        m.idx_q_prep(Sx["qi"], Sx["wp"], Sx["rows"], Sx["cs"], Sx["q"], Sx["w"])
+                    m.idx_run(ratio, Sx["keys"], Sx["q"], Sx["w"], Sx["rows"], Sx["seqs"], MAXP, bl if cand else EI,
+                              blo if blkm else EI, idx, cnt, wsb, **kw)
+                t[name] = graph_us(ipass)
+            m.patch("idx_fuse", False), m.patch("idx_dsel16", False)
+            say(f"us idx2 pass {tag} M {M} 8K", " · ".join(f"{k} {v:.1f}" for k, v in t.items()) + " µs")
         del Si
 
 # ---------------------------------------------------------------------------------------------------------------- decprof
@@ -957,6 +1075,106 @@ if "xh" in ONLY:  # P4760: the attention's xh == rot128 of its o, bitwise (P4619
         del S
     pf_mode(4612)
 
+# -------------------------------------------------------------------------------------------------------------- pfstag
+# P4961 csa_pf_stag: the staggered form == the plain form bitwise (P4619; o and P4760's xh; the pf32 cases, a
+# part of the rows alone + padding rows), then the engine's form (xh) ms at 4096 rows @0 / @128K, stag off / on
+def stag(on):
+    m.patch("csa_pf_stag", on)
+
+
+if "pfstag" in ONLY:
+    suh = (torch.randn(4, 4096, generator=g, device=dev) * 0.5).half()
+    for P0, M, ratio, comp_on, floor, tag in ((70001, 64, 2, True, 0, "full lists"), (300, 200, 2, True, 0, "short lists"),
+                                              (5000, 96, 2, False, 0, "window only"),
+                                              (9000, 64, 2, True, 9000, "replay floor"),
+                                              (200, 560, 1, True, 0, "560 rows r1")):
+        S = attn_setup(P0, M, ratio=ratio, comp_on=comp_on, floor=floor)
+        for mode in (4619,):  # (P4961 takes P4619's lazy max only)
+            pf_mode(mode)
+            out, xo = {}, {}
+            for on in (False, True):
+                stag(on)
+                out[on] = attn_call(S, (0, M), prefill=True)
+                xh = torch.full((4, M, 4096), float("nan"), dtype=torch.half, device=dev)
+                ws = torch.zeros(max(1, m.attn_ws_bytes(M) // 4), dtype=F32, device=dev)
+                m.attn_xh(S["q"], S["st"], S["ring"], S["comp"], S["idx"], S["cnt"], S["sink"], S["cs"], xh, suh,
+                          S["rows"], ws)
+                xo[on] = xh
+            nb, nx = bits(out[True], out[False]), bits(xo[True], xo[False])
+            k0, k1 = M // 3, M // 3 + 7
+            o_part = attn_call(S, (k0, k1), pad=5, prefill=True)  # (stag on: a part of the rows + 5 padding rows)
+            npart, npad = bits(o_part[:k1 - k0], out[False][k0:k1]), int((o_part[k1 - k0:] != 0).sum())
+            say(f"P4961 {tag} P{mode} == plain", f"o {'same bits' if not nb else f'DIFF {nb}'} · xh "
+                f"{'same bits' if not nx else f'DIFF {nx}'} · rows alone {'same' if not npart else f'DIFF {npart}'}, "
+                f"padding {npad}", not nb and not nx and not npart and not npad)
+            stag(False)
+        del S
+    xh = torch.zeros(4, 4096, 4096, dtype=torch.half, device=dev)
+    wsa = torch.zeros(max(1, m.attn_ws_bytes(4096) // 4), dtype=F32, device=dev)
+    pf_mode(4619)
+    for P0 in (0, 131072):
+        S = attn_setup(P0, 4096)
+        t = {}
+        for on in (False, True):
+            stag(on)
+            t[on] = timeit(lambda: m.attn_xh(S["q"], S["st"], S["ring"], S["comp"], S["idx"], S["cnt"], S["sink"],
+                                             S["cs"], xh, suh, S["rows"], wsa))
+        say(f"ms pf xh 4096 rows @{P0} P4619 → +P4961", f"{t[False]:.3f} → {t[True]:.3f} ms")
+        del S
+    stag(False)
+    pf_mode(4612)
+
+# -------------------------------------------------------------------------------------------------------------- pfpair
+# P4962 cq_pair (P4960's row-owned rows: 64 heads a row, q / xh packed as the engine's): the pair call == the two halves'
+# calls bitwise (plain and P4961), then ms at 2048 rows (a lane's SP part) @0 / @128K: two calls vs the pair, P4961 off / on
+if "pfpair" in ONLY:
+    suh = (torch.randn(8, 4096, generator=g, device=dev) * 0.5).half()
+    for P0, M, comp_on, tag in ((70001, 64, True, "full lists"), (5000, 96, False, "window only"), (300, 200, True, "short lists")):
+        S = attn_setup(P0, M, comp_on=comp_on)
+        q = rnd(M, 64 * 512)
+        sk = torch.randn(64, generator=g, device=dev)
+        ws = torch.zeros(max(1, m.attn_ws_bytes(M) // 4), dtype=F32, device=dev)
+        pf_mode(4619)
+        for on in (False, True):
+            stag(on)
+            ref = torch.full((8, M, 4096), float("nan"), dtype=torch.half, device=dev)
+            for h in range(2):
+                xh = torch.full((4, M, 4096), float("nan"), dtype=torch.half, device=dev)
+                m.attn_xh(q[:, 16384 * h:16384 * (h + 1)], S["st"], S["ring"], S["comp"], S["idx"], S["cnt"],
+                          sk[32 * h:32 * h + 32].contiguous(), S["cs"], xh, suh[4 * h:4 * h + 4].contiguous(), S["rows"], ws)
+                ref[4 * h:4 * h + 4] = xh
+            xp = torch.full((8, M, 4096), float("nan"), dtype=torch.half, device=dev)
+            m.attn_xh_pair(q[:, :16384], q[:, 16384:], S["st"], S["ring"], S["comp"], S["idx"], S["cnt"],
+                           sk[:32].contiguous(), sk[32:].contiguous(), S["cs"], xp[:4], xp[4:], suh[:4].contiguous(),
+                           suh[4:].contiguous(), S["rows"])
+            nb = bits(xp, ref)
+            say(f"P4962 {tag} pair == two calls (P4961 {'on' if on else 'off'})", "same bits" if not nb else f"DIFF {nb}",
+                not nb)
+        del S
+    M = 2048
+    xh = torch.zeros(8, M, 4096, dtype=torch.half, device=dev)
+    wsa = torch.zeros(max(1, m.attn_ws_bytes(M) // 4), dtype=F32, device=dev)
+    for P0 in (0, 131072):
+        S = attn_setup(P0, M)
+        q = rnd(M, 64 * 512)
+        sk = torch.randn(64, generator=g, device=dev)
+        s0, s1, u0, u1 = sk[:32].contiguous(), sk[32:].contiguous(), suh[:4].contiguous(), suh[4:].contiguous()
+        x0, x1 = xh[:4], xh[4:]
+        two = lambda: (m.attn_xh(q[:, :16384], S["st"], S["ring"], S["comp"], S["idx"], S["cnt"], s0, S["cs"], x0, u0,  # noqa: E731
+                                 S["rows"], wsa),
+                       m.attn_xh(q[:, 16384:], S["st"], S["ring"], S["comp"], S["idx"], S["cnt"], s1, S["cs"], x1, u1,
+                                 S["rows"], wsa))
+        pair = lambda: m.attn_xh_pair(q[:, :16384], q[:, 16384:], S["st"], S["ring"], S["comp"], S["idx"], S["cnt"],  # noqa: E731
+                                      s0, s1, S["cs"], x0, x1, u0, u1, S["rows"])
+        r = []
+        for on in (False, True):
+            stag(on)
+            r.append(f"P4961 {'on' if on else 'off'}: two calls {timeit(two):.3f} · pair {timeit(pair):.3f}")
+        say(f"ms pf 2048 rows × 64 heads @{P0}", " · ".join(r) + " ms")
+        del S
+    stag(False)
+    pf_mode(4612)
+
 # -------------------------------------------------------------------------------------------------------------- mspf32
 if "mspf32" in ONLY:
     o = torch.zeros(4096, 32 * 512, dtype=BF16, device=dev)
@@ -1065,6 +1283,64 @@ if "pfcand" in ONLY:
         say(f"ms idx cand (24) pf 600 rows 12K P4916 {'on' if on else 'off'}",
             f"pass {timeit(lambda: idx_run(S24, cand=bl, prefill=True)):.3f} ms")
     m.patch("idx_cand_all", False)
+    del S20, S24, bl
+if "pfcsel" in ONLY:
+    # P4963 idx_pf_csel (under P4915): k_t0x / k_csel512 == k_t0s / k_csels — lists and counts bitwise (required) in the
+    # pfsel cases, then the pass ms off / on at 128K and 32K (1024 rows, the engine's 512 MiB workspace)
+    m.patch("idx_pf", True)
+    m.patch("idx_pf_sel", True)
+    S = idx_setup(2, 131072 - 1024, 1024)
+    S["q"][::7] = 0
+    Sm = idx_multi(2, [(0, 40000, 200), (1, 700, 30), (-1, 0, 6), (1, 34000, 100)])
+    Sm["q"][5:9] = 0
+    for name, Sx, pr in (("r2 128K 1024 rows", S, None), ("r2 two seqs + pad, 64-row passes", Sm, 64)):
+        m.patch("idx_pf_csel", False)
+        i0, c0 = idx_run(Sx, pass_rows=pr, prefill=True)
+        m.patch("idx_pf_csel", True)
+        i1, c1 = idx_run(Sx, pass_rows=pr, prefill=True)
+        torch.cuda.synchronize()
+        n = bits(i0, i1) + bits(c0, c1)
+        say(f"pfcsel P4963 {name}", "same lists" if not n else f"DIFF {n}", not n)
+    del S, Sm
+    for ctx in (131072, 32768):
+        Sp = idx_setup(2, ctx - 1024, 1024)
+        M, maxp = 1024, ctx - 1
+        idx = torch.zeros(M, 512, dtype=I32, device=dev)
+        cnt = torch.zeros(M, dtype=I32, device=dev)
+        ws = torch.zeros(512 << 20, dtype=U8, device=dev)
+        t = []
+        for on in (False, True):
+            m.patch("idx_pf_csel", on)
+            t.append(timeit(lambda: m.idx_run(2, Sp["keys"], Sp["q"], Sp["w"], Sp["rows"], Sp["seqs"], maxp, EI, EI, idx,
+                                              cnt, ws, prefill=True)))
+        say(f"ms idx r2 pf 1024 rows {ctx // 1024}K P4915 + P4963 off → on", f"pass {t[0]:.3f} → {t[1]:.3f} ms")
+        del Sp, ws
+    m.patch("idx_pf_csel", False)
+    m.patch("idx_pf_sel", False)
+if "pftail" in ONLY:
+    # P4964 idx_pf_cand: layer 24's candidate pass at 128K (1024 rows, layer 20's blocks of a 128K pass) by P4615's
+    # kernels (k_score_d; the k_score form) == the base candidate path — lists and counts bitwise (required); ms each
+    m.patch("idx_pf", True)
+    S20 = idx_setup(1, 131072 - 1024, 1024)
+    bl = torch.zeros(1024, 2048, 2, dtype=I32, device=dev)
+    idx_run(S20, blocks=bl, prefill=True)
+    S24 = dict(S20)
+    S24["q"], S24["w"] = torch.zeros_like(S20["q"]), torch.zeros_like(S20["w"])
+    m.idx_q_prep(rnd(1024, 32 * 128, scale=2.0), rnd(1024, 32, scale=4.0), S24["rows"], S24["cs"], S24["q"], S24["w"])
+    m.patch("idx_pf_cand", False)
+    i0, c0 = idx_run(S24, cand=bl, prefill=True)
+    t = {"base": timeit(lambda: idx_run(S24, cand=bl, prefill=True))}
+    m.patch("idx_pf_cand", True)
+    for form, name in ((0, "k_score_d"), (1, "k_score")):
+        m.idx_test_pfc(form)
+        i1, c1 = idx_run(S24, cand=bl, prefill=True)
+        torch.cuda.synchronize()
+        n = bits(i0, i1) + bits(c0, c1)
+        say(f"pftail P4964 ({name}) cand (24) @128K 1024 rows == base", "same lists" if not n else f"DIFF {n}", not n)
+        t[name] = timeit(lambda: idx_run(S24, cand=bl, prefill=True))
+    m.idx_test_pfc(0)
+    m.patch("idx_pf_cand", False)
+    say("ms idx cand (24) pf 1024 rows 128K", " · ".join(f"{k} {v:.3f}" for k, v in t.items()) + " ms (pass)")
     del S20, S24, bl
 if "pfsel" in ONLY:
     for ctx in (131072, 32768):

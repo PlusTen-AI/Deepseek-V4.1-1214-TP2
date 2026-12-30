@@ -82,6 +82,14 @@ class DsvDraft {
   void ctx_dev(const bf16* mh, long ld, int K, const int* pos, const int* slot, cudaStream_t s);
   // the same with host positions / slots (one pinned copy)
   void ctx(const bf16* mh, long ld, const std::vector<int>& pos, const std::vector<int>& slot, cudaStream_t s);
+  // ctx_dev's calls in three parts over one piece of n ≤ Init::ctx_rows rows (P4991 ctx_side: model.cc's plan ops):
+  // ctx_mp — the range rule and main_proj into the context rows' fp32 buffer (P4992 mp_split while on and its copies
+  // exist: this rank's 2,560 columns only); ctx_gather — P4992's other rank's columns (one row gather; −1: nothing to
+  // gather); ctx_rest — main_norm, the stages' wkv / kv_norm / rings at device positions / slots [n]
+  void ctx_mp(const bf16* mh, long ld, int n, cudaStream_t s);
+  int ctx_gather(PComm& pc, int n, cudaStream_t s, bool async);
+  void ctx_rest(int n, const int* pos, const int* slot, cudaStream_t s);
+  bool mp_split() const;  // P4992 on and its column copies built at load
 
   // drafts at the sequences' anchors: q.drafts (5), q.conf (5 confidence logits); sp->qd[slot] = {prob false} (P811:
   // no q rows). A sequence whose block would pass max_pos (positions q.pos … q.pos + 4 ≥ max_pos) gets none. Waits
@@ -117,6 +125,11 @@ class DsvDraft {
   PComm* comm_ = nullptr;
   Stage st_[kDrStages];
   Exl3Lin mp_[2];  // main_proj's input halves [0, 7680) / [7680, 15360) (exl3_split: in ≤ 12288)
+  Exl3Lin mph_[2];  // P4992: this rank's output columns [2560 r, +2560) of mp_[0] / mp_[1] (copies made at load while on)
+  // P4994 dsp_l2pf: the prefetch stream and its fork / done events; pf_on_ for this draft call, pf_open_ a prefetch queued
+  cudaStream_t pfs_ = nullptr;
+  cudaEvent_t pfe_[2] = {nullptr, nullptr};
+  bool pf_on_ = false, pf_open_ = false;
   const bf16* embed_ = nullptr;
   bf16 *main_norm_ = nullptr, *norm_ = nullptr, *mk_e_ = nullptr, *mk_w_ = nullptr;
   float *cw_ = nullptr, *inv_ = nullptr;
@@ -164,7 +177,9 @@ class DsvDraft {
   int rcost_rmax_ = 0;
 
   void attention(Stage& st, int M, cudaStream_t s);
-  void ffn(Stage& st, int M, cudaStream_t s);
+  void ffn(Stage& st, const Stage* next, int M, cudaStream_t s);
+  void pf(const L2Range* r, int n, cudaStream_t s);  // P4994: the ranges into L2 on pfs_ (after s's work so far)
+  void pf_join(cudaStream_t s);                       // … s waits for the prefetches queued
   void lin(const Exl3Lin& w, const bf16* x, int M, long ldx, bf16* y, long ldy, cudaStream_t s);
   void lin(const Exl3Lin& w, const bf16* x, int M, long ldx, float* y, cudaStream_t s, bool acc = false);
   void ar(float* x, size_t n, cudaStream_t s);

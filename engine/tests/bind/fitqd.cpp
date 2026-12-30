@@ -32,6 +32,9 @@ void fitqd_set_a8p(bool on);
 void fitqd_set_tune(bool on);
 void fitqd_tune_force(int fam, int v);
 #endif
+#if defined(PLUS_FITQ_SWITCHES) && PLUS_FITQ_SWITCHES >= 8
+void fitqd_set_pf8(bool m, bool s);
+#endif
 #if defined(PLUS_FITQ_SWITCHES) && PLUS_FITQ_SWITCHES >= 3
 void fitqd_swiglu(const float* g, const float* u, size_t n, bf16* out, cudaStream_t s);
 #endif
@@ -515,6 +518,16 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("a8d_rule", [](int in, int out, int M) { return PLUS_NS::fitq_test_a8d_rule(in, out, M); });
   m.def("set_tune", [](bool on) { PLUS_NS::fitqd_set_tune(on); });
   m.def("tune_force", [](int fam, int v) { PLUS_NS::fitqd_tune_force(fam, v); });
+#endif
+#if defined(PLUS_FITQ_SWITCHES) && PLUS_FITQ_SWITCHES >= 8
+  m.def("set_pf8", [](bool m, bool s) { PLUS_NS::fitqd_set_pf8(m, s); });  // (P1427)
+  m.def("test_r8", [](int v, int ko) { PLUS_NS::fitq_test_r8(v, ko); });
+  m.def("r8prof", [] {
+    unsigned long long o[8];
+    PLUS_NS::fitq_test_r8prof(o);
+    std::vector<int64_t> r(o, o + 8);
+    return r;
+  });
 #endif
   m.def("test_ws", [](int ko, int pfa) { PLUS_NS::fitq_test_ws(ko, pfa); });
   m.def("probe_seq", [](std::vector<torch::Tensor> st, int iters) {

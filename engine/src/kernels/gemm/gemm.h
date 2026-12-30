@@ -98,7 +98,8 @@
 // - Prefill: 128×128 / 128×64 / 256×64 tiles, 2–4-stage cp.async pipelines, grouped raster, group chaining (chain =
 //   true: the activation before griddepcontrol.wait, the wait before the store), lanes-friendly (no collectives);
 //   MXFP8 W8A8 in ERNIE P1007's inner-loop form (gemm_model().pf_mx2) or, built with PLUS_GEMM_PFMX4, at long K on
-//   256 × 128 warp-specialized tiles (pf_mx4: gemm_pfmx4.cuh), fp8b in its form (pf_fb2).
+//   256 × 128 warp-specialized tiles (pf_mx4: gemm_pfmx4.cuh), or, built with PLUS_GEMM_PFMXW, on that tile with the
+//   epilogue a consumer warp's own (pf_mxw: gemm_pfmxw.cuh), fp8b in its form (pf_fb2).
 // - Tests: common engine/tests/test_gemmlib.py (random weights: rows alone == batched, prefill chunk invariance, e8b
 //   dec == prefill, ms a regime); a model's own (GLM engine/tests/test_gemm.py: its shapes vs torch).
 #pragma once
@@ -132,6 +133,10 @@ enum GemmEpi : int {
   // fp8b / mxfp8_a8, a non-glu weight:
   kEpiRelu2 = 9,  // y bf16 [M, n] = bf16(relu2c(h)), h = bf16(v): the clamped squared ReLU c·tanh(h·fl(1/c)), max 0,
                   // squared (Mistral 5's dense / shared FFN, gemm_fmt.cuh relu2c), c = gemm_model().relu2_c
+  kEpiRelu2Q = 10,  // mxfp8_a8 prefill kind, P1065's forms (pf_mxw; gemm_model().mx_bc): kEpiRelu2's bf16 rows quantized
+                    // as the next GEMM's activation by ActMxBc (gemm_act_quant's bytes) — no y: q e4m3 [M] rows ldq bytes
+                    // apart, qs ue8m0 (n / 32 a row) rows ldq bytes apart too (a row [q n bytes | qs n / 32] in one
+                    // buffer: qs = q + n, read back as gemm_aq(q, q + n, ldq) with ldqs = ldq / 4); n % 32 == 0
 };
 #define PLUS_GEMM_API_MXBC 1  // (this contract has kEpiRelu2, GemmModel::mx_bc / relu2_c, gemm_mx8_from_bf16)
 #define PLUS_GEMM_API_NV4 1   // (this contract has kGemmNv4A4, GemmLin::alpha / gs / rgs, GemmOut::qnext, gemm_act_quant_nv4)
@@ -139,7 +144,9 @@ enum GemmEpi : int {
 #define PLUS_GEMM_API_NV4DEC 1  // (this contract has GemmModel::nv4_dec_pf and gemm_test_nv4_dec)
 #define PLUS_GEMM_API_NV4MUSE 1  // (this contract has GemmLin::os_div / glu_f32)
 #define PLUS_GEMM_API_PFMX4 1  // (this contract has GemmModel::pf_mx4: prefill tile config 6)
+#define PLUS_GEMM_API_PFMXW 1  // (this contract has GemmModel::pf_mxw: prefill tile configs 7 / 17)
 #define PLUS_GEMM_API_E8MID16 1  // (this contract has GemmModel::e8_mid16)
+#define PLUS_GEMM_API_E8WS 1  // (this contract has GemmModel::e8_ws / e8_ws_ko)
 // e8b: an op on the activation before its quantization (GemmAct::pro, gemm_e8_ops.cuh) — the bytes the act quant would
 // write from the op's own kernel's bf16 output
 enum GemmPro : int {
@@ -167,6 +174,11 @@ struct GemmModel {
   bool pf_mx4 = false;   // P2941: mxfp8_a8 prefill M > 512 at k ≥ 4096 on 256 × 128 tiles with the copies and the MMAs
                          // decoupled (gemm_pfmx4.cuh: a producer warpgroup, full / empty mbarriers — nv4 P2921's form;
                          // built with PLUS_GEMM_PFMX4 1), before pf_mx2 — same bits
+  bool pf_mxw = false;   // P1065: mxfp8_a8 prefill M > 512 of a plain weight (kEpiBf16 / kEpiRelu2 / kEpiAdd, k % 128
+                         // == 0) on k_pfmx4's 256 × 128 tile with each consumer warp's epilogue through its own staging
+                         // (gemm_pfmxw.cuh; built with PLUS_GEMM_PFMXW 1), before pf_mx4 / pf_mx2 — same bits
+  bool pf_mxw_p = false;  // P1066: with pf_mxw, its persistent form (17: one CTA an SM over the tiles) instead of a CTA a
+                          // tile (7) — same bits
   bool pf_fb = true;     // fp8b prefill M > 512: 2 stages of 128 k, rows swizzled (GLM P1014)
   bool pf_fb2 = true;    // fp8b prefill M > 512, not kEpiGluQ: P1101's form (GLM P1016; before pf_fb)
   bool tune = true;      // P900 tune: the dec token tile and the prefill tile config from the model's table (core/tune.h)
@@ -202,6 +214,10 @@ struct GemmModel {
                             // after each k32 step's operand reads (weights after the first, tokens after the second)
   bool e8_mid16 = false;    // P1027: P1012 (mid) from 9 rows with e8_mid32 (9 … 16: the shapes P1000 cannot stage, which
                             // the base kernel took — Hy4.1's K 3072 / 8192 attention gate / o at verify widths)
+  bool e8_ws = false;       // P1030: prefill (M ≥ 256) bf16 out, no epilogue op, ungrouped: 256 × 128 warp-specialized
+                            // tiles (gemm_e8_ws2.cuh: a producer warpgroup, mbarrier rings; K splits in one CTA, the
+                            // running sum in the workspace; the store from the accumulators) before every other schedule
+  int e8_ws_ko = 0;         // tests (PLUS_GEMM_E8WS_TEST_FORMS): P1030's timing knockouts 1 / 2 / 4
 };
 GemmModel gemm_model();
 

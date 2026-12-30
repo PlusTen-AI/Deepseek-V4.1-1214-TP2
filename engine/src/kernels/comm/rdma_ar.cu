@@ -33,6 +33,7 @@ namespace PLUS_NS {
 namespace {
 
 using namespace rdma_dev;  // (kernels/comm/rdma_ar_dev.cuh: the layouts and the protocol's device steps)
+constexpr unsigned long long kDbZs = 4;  // P760 doorbell mode: the data from a zc region (bits 8–), dst staging
 
 // ---- LL (small calls): 16-byte lines {d0, flag, d1, flag} carry 8 data bytes; a line is valid when both flags match
 // (the NIC writes 8-byte words atomically — NCCL's LL protocol relies on the same). No flag WRITE; the receiver polls
@@ -175,6 +176,89 @@ __global__ void __launch_bounds__(kThreads) k_add(Args a, int k0, int k1) {
   size_t e0, e1;
   block_part(a, size_t(k0) * a.chunk, min(a.n, size_t(k1) * a.chunk), e0, e1);
   add_part<F32>(a.buf, a.base + a.recv_off(p), e0, e1, (reinterpret_cast<uintptr_t>(a.buf) & 15) == 0);
+}
+
+// ---- P760 ar_zc (rdma_ar.h): an fp32 partial in a zero-copy region, the sum taken by its reader ---------------------
+struct ZArgs {
+  Args a;              // base, stride, ctl, timeout_ns, mode (P118's bit | kDbZs | the region), C (the call's chunks),
+                       // seq (P119: the host's; 0: the device count)
+  const float* own;    // the partial (GPU address), inside zc region `mode >> kDbZcSrc` at byte offset zoff
+  unsigned long long zoff;
+  int Np, P, Cp;       // columns a part, parts, chunks a part
+  size_t Tp, ce;       // elements a part (M · Np), elements a chunk (a multiple of 64; a part's last one shorter)
+  bf16* y;             // the sum as bf16, row-major [M][ldy] (null: none)
+  long ldy;
+  float* y32;          // the fp32 sum [M][ldy32] (null: none)
+  long ldy32;
+  int ring;            // the part whose chunks this kernel rings (−1: none)
+  int begin;           // this kernel begins the call: seq = the host's (a.seq), else ctl->seq + 1
+};
+__device__ __forceinline__ void zchunk(const ZArgs& z, int k, size_t& e0, size_t& e1) {
+  const int p = k / z.Cp, j = k - p * z.Cp;
+  e0 = size_t(p) * z.Tp + min(z.Tp, size_t(j) * z.ce);
+  e1 = size_t(p) * z.Tp + min(z.Tp, size_t(j + 1) * z.ce);
+}
+// chunk k's doorbell of call seq: the bytes where the producer left them (a system-scope fence first: the producer's
+// writes — its grid complete before this grid's PDL wait — are in the NIC's view before the proxy reads the doorbell)
+__device__ __forceinline__ void zring(const ZArgs& z, int k, unsigned long long seq) {
+  const int par = int(seq & 1);
+  size_t e0, e1;
+  zchunk(z, k, e0, e1);
+  __threadfence_system();
+  ring(z.a, par, k, z.zoff + 4 * e0, z.a.recv_off(par) + 4 * e0, 4 * (e1 - e0), par * kMaxChunks + k, seq);
+}
+__device__ __forceinline__ unsigned long long zseq(const ZArgs& z) {
+  return z.begin ? (z.a.seq ? z.a.seq : z.a.ctl->seq + 1) : z.a.ctl->seq;
+}
+// zar_post: one thread rings part z.ring's chunks. The kernel that follows (e.g. the producer's next column block) may
+// launch at once — its own PDL wait covers this grid, and this one waits for the producer of the part it sends
+__global__ void __launch_bounds__(32) k_zpost(ZArgs z) {
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+  if (threadIdx.x) return;
+  const unsigned long long seq = zseq(z);
+  for (int j = 0; j < z.Cp; j++) zring(z, z.ring * z.Cp + j, seq);
+  if (z.begin) z.a.ctl->seq = seq;
+}
+// zar_take: block k = chunk k — rings it if it is the ring part's, waits for the peer's chunk k, then its elements:
+// s = own + peer (fp32, round to nearest — all_reduce_f32's add), y = bf16(s) (f32_to_bf16's rounding), y32 = s, at the
+// row-major place of (row, column) of the part block. The device count (begin, no host seq): every block reads ctl->seq
+// before the last one to finish stores the new one (finish()), as k_fused
+__global__ void __launch_bounds__(kThreads) k_ztake(ZArgs z) {
+  pdl_enter();
+  __shared__ unsigned long long s_seq;
+  const int k = blockIdx.x, p = k / z.Cp;
+  if (threadIdx.x == 0) {
+    const unsigned long long sq = zseq(z);
+    if (p == z.ring) zring(z, k, sq);
+    if (z.begin && z.a.seq && k == 0) z.a.ctl->seq = sq;  // (P119: nothing here reads ctl->seq)
+    wait_flag(z.a, int(sq & 1), k, sq, false);
+    s_seq = sq;
+  }
+  __syncthreads();
+  const unsigned long long seq = s_seq;
+  size_t e0, e1;
+  zchunk(z, k, e0, e1);
+  const float* rcv = reinterpret_cast<const float*>(z.a.base + z.a.recv_off(int(seq & 1)));
+  const unsigned Np = unsigned(z.Np);
+  for (size_t e = e0 + 4 * size_t(threadIdx.x); e < e1; e += 4 * size_t(kThreads)) {
+    const float4 u = *reinterpret_cast<const float4*>(z.own + e);
+    const float4 v = __ldcs(reinterpret_cast<const float4*>(rcv + e));  // written by the NIC (after the flag's fence)
+    const float4 sm = make_float4(__fadd_rn(u.x, v.x), __fadd_rn(u.y, v.y), __fadd_rn(u.z, v.z), __fadd_rn(u.w, v.w));
+    const unsigned j = unsigned(e - size_t(p) * z.Tp), m = j / Np;
+    const size_t c = size_t(p) * Np + (j - m * Np);
+    if (z.y) {
+      const __nv_bfloat162 b0 = __floats2bfloat162_rn(sm.x, sm.y), b1 = __floats2bfloat162_rn(sm.z, sm.w);
+      uint2 w;
+      memcpy(&w.x, &b0, 4), memcpy(&w.y, &b1, 4);
+      *reinterpret_cast<uint2*>(z.y + size_t(m) * z.ldy + c) = w;
+    }
+    if (z.y32) *reinterpret_cast<float4*>(z.y32 + size_t(m) * z.ldy32 + c) = sm;
+  }
+  if (z.begin && !z.a.seq) {
+    __syncthreads();
+    finish(z.a, seq);
+  }
 }
 
 // ---- P076 all-gather: the pieces of a row as one byte stream (rows in order, pieces in order within a row) ----------
@@ -542,7 +626,10 @@ struct RdmaAR::Impl {
     QpRail& R = rail[r];
     uint64_t la = reinterpret_cast<uint64_t>(host) + src, ra = peer_base + dst;
     uint32_t lk = R.mr->lkey, rk = R.peer_rkey;
-    if (mode & kDbZc) {  // P707: a put's chunk — from this rank's zc region or staging straight into the peer's region
+    if (mode & kDbZs) {  // P760: from this rank's zc region (src its offset) into the peer's staging (dst as for an all-reduce)
+      const Zc& zs = zc[(mode >> kDbZcSrc) & 255];
+      la = reinterpret_cast<uint64_t>(zs.base) + src, lk = zs.mr[r]->lkey;
+    } else if (mode & kDbZc) {  // P707: a put's chunk — from this rank's zc region or staging straight into the peer's region
       const int is = int((mode >> kDbZcSrc) & 255);
       const Zc& zd = zc[(mode >> kDbZcDst) & 255];
       if (is != kZcStaged) la = reinterpret_cast<uint64_t>(zc[is].base) + src, lk = zc[is].mr[r]->lkey;  // (else staging)
@@ -1493,6 +1580,76 @@ void RdmaAR::put(const ZcPut* pc, int np, cudaStream_t s) {
     if (any_zc)
       ce_check(I.wt64(reinterpret_cast<CUstream>(s), dptr(I.dev + offsetof(Hdr, zc_sent)), seq, CU_STREAM_WAIT_VALUE_GEQ));
   }
+}
+
+// ---- P760 ar_zc (rdma_ar.h) -----------------------------------------------------------------------------------------
+// the call's chunks: parts of Tp elements, Cp chunks a part (~16 KiB of data each; one part: at least one a rail; ≤ 16
+// chunks a call), a chunk a multiple of 64 elements, none empty (mlx5 reads a length 0 as 2 GiB)
+struct ZPlan {
+  int Cp, C;
+  size_t Tp, ce;
+};
+static ZPlan zar_plan(const RdmaAR::Impl& I, int M, int N, int P) {
+  ZPlan z{};
+  z.Tp = size_t(M) * size_t(N / P);
+  const size_t want = std::max<size_t>(P == 1 ? size_t(I.nr) : 1, z.Tp * 4 / (16 << 10));
+  const int Cp = int(std::min<size_t>(want, size_t(std::max(1, 16 / P))));
+  z.ce = ((z.Tp + Cp - 1) / Cp + 63) & ~size_t(63);
+  z.Cp = int((z.Tp + z.ce - 1) / z.ce);
+  z.C = z.Cp * P;
+  return z;
+}
+bool RdmaAR::zar_ok(const float* own, int M, int N, int parts) const {
+  const Impl& I = *d_;
+  if (M <= 0 || N <= 0 || parts < 1 || N % (4 * parts) || (reinterpret_cast<uintptr_t>(own) & 15)) return false;
+  const size_t bytes = size_t(M) * size_t(N) * 4;
+  size_t off = 0;
+  if (bytes > I.stride || zc_find(I, own, bytes, off) < 0) return false;
+  return zar_plan(I, M, N, parts).C <= kMaxChunks;
+}
+static ZArgs zar_args(RdmaAR::Impl& I, const float* own, int M, int N, int P) {
+  ZArgs z{};
+  size_t off = 0;
+  const int reg = zc_find(I, own, size_t(M) * size_t(N) * 4, off);
+  const ZPlan pl = zar_plan(I, M, N, P);
+  if (reg < 0 || M <= 0 || P < 1 || N % (4 * P) || pl.C > kMaxChunks || size_t(M) * size_t(N) * 4 > I.stride)
+    qlog::fail("rdma", "P760: %d × %d fp32 in %d parts at %p: not a zero-copy call (zar_ok)", M, N, P,
+               static_cast<const void*>(own));
+  z.a.base = I.dev, z.a.stride = I.stride, z.a.ctl = I.ctl, z.a.timeout_ns = I.timeout_ns;
+  z.a.mode = int((patch::on(patch::ar_bf_post) ? 1u : 0u) | unsigned(kDbZs) | unsigned(reg) << kDbZcSrc);
+  z.a.C = pl.C;
+  z.own = own, z.zoff = off, z.Np = N / P, z.P = P, z.Cp = pl.Cp, z.Tp = pl.Tp, z.ce = pl.ce;
+  z.ring = -1;
+  return z;
+}
+// a small call's kernel as a programmatic dependent of the preceding one (P077), any block size
+template <typename... P, typename... A>
+static void launch_dep(void (*k)(P...), int grid, int block, cudaStream_t s, A... args) {
+  cudaLaunchAttribute at[1];
+  at[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  at[0].val.programmaticStreamSerializationAllowed = 1;
+  cudaLaunchConfig_t cfg{dim3(grid), dim3(block), 0, s, at, patch::on(patch::ar_pdl) ? 1u : 0u};
+  CUDA_CHECK(cudaLaunchKernelEx(&cfg, k, args...));
+}
+void RdmaAR::zar_post(const float* own, int M, int N, int parts, int part, cudaStream_t s) {
+  Impl& I = *d_;
+  if (parts < 2 || part < 0 || part >= parts - 1) qlog::fail("rdma", "P760 zar_post: part %d of %d", part, parts);
+  ZArgs z = zar_args(I, own, M, N, parts);
+  z.ring = part, z.begin = part == 0;
+  if (z.begin) call_seq(I, z.a, s, false);  // (P119 / P131: the one count; a.seq the host's, or 0: the device's)
+  launch_dep(k_zpost, 1, 32, s, z);
+}
+void RdmaAR::zar_take(const float* own, int M, int N, int parts, bf16* y, long ldy, float* y32, long ldy32,
+                      cudaStream_t s) {
+  Impl& I = *d_;
+  ZArgs z = zar_args(I, own, M, N, parts);
+  if ((y && ((reinterpret_cast<uintptr_t>(y) & 7) || ldy < N || ldy % 4)) ||
+      (y32 && ((reinterpret_cast<uintptr_t>(y32) & 15) || ldy32 < N || ldy32 % 4)))
+    qlog::fail("rdma", "P760 zar_take: outputs not aligned (bf16 8 B, fp32 16 B, strides ≥ %d, multiples of 4)", N);
+  z.y = y, z.ldy = ldy, z.y32 = y32, z.ldy32 = ldy32;
+  z.ring = parts - 1, z.begin = parts == 1;
+  if (z.begin) call_seq(I, z.a, s, false);
+  launch_dep(k_ztake, z.a.C, kThreads, s, z);
 }
 
 }  // namespace PLUS_NS

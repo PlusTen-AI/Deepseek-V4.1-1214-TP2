@@ -1,5 +1,5 @@
 // gemmlib_inst.cu — the format GEMM library (src/kernels/gemm, gemm.h) built for its unit test (test_gemmlib.py): every
-// format (PLUS_GEMM_E8, PLUS_GEMM_NV4 with its test forms, PLUS_GEMM_PFMX4 — a base library without them ignores the
+// format (PLUS_GEMM_E8, PLUS_GEMM_NV4 with its test forms, PLUS_GEMM_PFMX4, PLUS_GEMM_PFMXW — a base library without them ignores the
 // macros), the ActMxBc rule (PLUS_GEMM_MXBC; on through set_mx), the model's switches settable from the test
 // (g_test_model), in any engine's tree.
 #define PLUS_GEMM_E8 1
@@ -8,11 +8,16 @@
 #define PLUS_GEMM_NV4_TEST_FORMS 1  // (P2920's other forms and its timing knockouts: test_gemmlib --nv4 n8)
 #define PLUS_GEMM_PFMX4 1  // (the mxfp8_a8 prefill form 6, P2941: test_gemmlib --mx8pf)
 #define PLUS_GEMM_PFMX4_TEST_FORMS 1  // (and its timing knockouts 16 / 26 / 46)
+#define PLUS_GEMM_PFMXW 1  // (the mxfp8_a8 prefill forms 7 / 17, P1065: test_gemmlib --mx8pf p3 / p4)
+#define PLUS_GEMM_E8WS_TEST_FORMS 1  // (P1030's timing knockouts: test_gemmlib --e8ws)
 #include "kernels/gemm/gemm_impl.cuh"
 
 namespace PLUS_NS {
 GemmModel g_test_model;
 GemmModel gemm_model() { return g_test_model; }
+#ifdef PLUS_GEMM_API_E8WS
+void gemm_test_e8ws_gm(int gm, int all) { ge8::ws2::g_gm = gm, ge8::ws2::g_all = all; }
+#endif
 
 #ifdef PLUS_GEMM_API_NV4PF2
 // test (test_gemmlib --nv4 n8): the m16n8k64 kind::mxf4nvf4 MMA rate on registers — mode 4: scale_vec::4X ue4m3

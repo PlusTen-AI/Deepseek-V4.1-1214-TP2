@@ -59,6 +59,7 @@ void spec_make() {
   if (E->drafter()) g_spec->qs_alloc();  // drawn drafts' q rows (server/model.py PROB_DRAFTS)
   g_spec->rule.fixed = E->drafts();
   g_spec->gumbel = patch::on(patch::spec_gumbel);  // P811: one rule for every target draw, plain or in a round
+  g_spec->agree = patch::on(patch::spec_agree);  // P816: rank 0's verify counts / drafts on every rank
   E->spec = g_spec.get();
   g_tg = E->target();
   g_sq.clear();
@@ -66,6 +67,7 @@ void spec_make() {
 Spec& spec() {
   if (!g_spec) spec_make();
   g_spec->gumbel = patch::on(patch::spec_gumbel);  // (P811 as it is now: a test may flip it between calls)
+  g_spec->agree = patch::on(patch::spec_agree);  // (P816 likewise)
   return *g_spec;
 }
 std::vector<SpecSeq*> seqs_of(const std::vector<int>& slots) { return spb::seqs_of(g_sq, slots); }
@@ -350,6 +352,7 @@ std::map<std::string, double> spec_stats(bool reset) {
   const SpecStats s = g_spec->stats;
   if (reset) g_spec->stats = SpecStats{};
   return {{"ms_verify", s.ms_verify}, {"ms_accept", s.ms_accept}, {"ms_commit", s.ms_commit}, {"ms_draft", s.ms_draft},
+          {"ms_agree", s.ms_agree}, {"agree_k", double(s.agree_k)}, {"agree_d", double(s.agree_d)},
           {"rounds", double(s.rounds)}, {"seqs", double(s.seqs)}, {"rows", double(s.rows)},
           {"verified", double(s.verified)}, {"accepted", double(s.accepted)}, {"emitted", double(s.emitted)}};
 }
@@ -535,6 +538,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   }, py::arg("slot"), py::arg("mask"));
   m.def("spec_drafts", [](int s) { return g_sq.at(s).drafts; });
   m.def("spec_conf", [](int s) { return g_sq.at(s).conf; });
+  // tests (engine/tests/agree_check.py): this rank's confidences of the slot's pending drafts replaced (another rank
+  // keeps its own) — ranks whose round lengths differ, P816's case
+  m.def("spec_conf_set", [](int s, const std::vector<float>& c) { g_sq.at(s).conf = c; });
   m.def("spec_qp", [](int s) { return g_sq.at(s).qp; });  // the pending drafts' own q probabilities (P684's input)
   m.def("spec_rule", &spec_rule, py::arg("th") = std::vector<double>{}, py::arg("fixed") = 0, py::arg("solo") = 0);
   m.def("spec_verified", [] { return g_spec ? g_spec->verified : std::vector<int>{}; });
@@ -575,6 +581,15 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     return E->ckpt_share(d, id);
   }, nogil());
   m.def("ckpt_drop", [](int id) { E->ckpt_drop(id); }, nogil());
+  // *opt* server.checkpoint_resend (docs/iface.md §1.2): right after a prompt's LAST step (before spec_begin) its state
+  // at the prompt's end + its logit row's head input (model.h last_save); last_load restores it with logit row 0 as
+  // that step left it — spec_begin(slot, …, lrow 0) next, as after the cold read's step (tests: spec_logits reads it)
+  m.def("last_save", [](int s, int id) { return E->last_save(s, id); }, nogil());
+  m.def("last_load", [](int s, int id) {
+    const long q = E->last_load(s, id);
+    if (q >= 0) g_sq.erase(s);
+    return q;
+  }, nogil());
   m.def("ckpt_need", [](long q) { return E->ckpt_need(q); });
   m.def("ckpt_chunks", [](int id) { return E->ckpt_chunks(id); });
   m.def("ckpt_pos", [](int id) { return E->ckpt_pos(id); });

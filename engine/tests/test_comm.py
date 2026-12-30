@@ -9,6 +9,9 @@ Parts:
            by P131's copy engines, async P075; the peer's half left as sent), row-piece all-gathers (P076, LL / fused /
            large, plain and async P075) and P710 row exchanges (the pair's half-bytes form) against NCCL and the
            expected values — bitwise
+  zar      P760 ar_zc: zero-copy rows (zc_alloc) as [parts][M][N/parts], the posts + the take vs all_reduce_f32 +
+           f32_to_bf16 (bf16 and fp32 sums) — bitwise, eager and in a CUDA graph (replays, then an eager call); then µs
+           a call back to back and behind a weight-stream stand-in (wo_b's bytes in the parts' column blocks) vs the base
   dec      the decode / verify step's collectives at M = 1 / 4 / 8: µs per call back-to-back and behind a weight-stream
            stand-in, the transport's phase times (RdmaAR::probe), the step totals; --dec-variants to compare
   lat      decode sizes: µs per call back-to-back, and the cost added behind a weight-stream stand-in kernel (the way
@@ -402,6 +405,89 @@ def dec_call(kind, w, M, probe=False):
         return m.probe_ag(list(w), M, a.iters) if probe else m.time_ag(list(w), M, a.iters, a.reps, 0)[0]
     return m.probe_ar(M * w, kind == "f32", a.iters) if probe else m.time_ar(M * w, kind == "f32", a.iters, a.reps, 0)[0]
 
+
+if "zar" in PARTS:
+    # P760 ar_zc: rows in a zc_alloc region as [parts][M][N/parts], the posts + the take == all_reduce_f32 then
+    # f32_to_bf16 (bf16 y) and the fp32 sum (y32) — bitwise; eager (P119's host count), then in a CUDA graph (the device
+    # count, P708's replay count); y with a row stride above N. Then µs added behind a weight-stream stand-in (wo_b's
+    # bytes: the producer before the all-reduce, split in the parts' column blocks) vs the base: the all-reduce + the
+    # f32_to_bf16 kernel
+    N, MAXR = 5120, 64
+    own = m.zc_tensor(2 * MAXR * N)
+    check(own.numel() > 0, "zar: no zero-copy region (zc_alloc)")
+    if own.numel():
+        def slot(k, M):  # two slots alternating: a partial is rewritten only after a later call (rdma_ar.h P760)
+            return own[k * MAXR * N:k * MAXR * N + M * N]
+
+        def blocks(x, P):  # row-major [M][N] → [P][M][N/P] (the producer's column blocks)
+            M_ = x.shape[0]
+            return x.view(M_, P, N // P).transpose(0, 1).contiguous().view(-1)
+        k, nb = 0, 0
+        for M in (1, 2, 6, 24, 64):
+            for P in (1, 2, 4):
+                ok_ = m.zar_ok(slot(k, M), M, N, P)
+                check(ok_, f"zar_ok M={M} P={P}")
+                if not ok_:
+                    continue
+                x0, x1 = gen(M * N, 0, 11 + P, torch.float32), gen(M * N, 1, 11 + P, torch.float32)
+                mine = (x0 if a.rank == 0 else x1).view(M, N)
+                ref = mine.clone()
+                m.ar(ref)  # the base all-reduce (also: a later call before the slot is rewritten)
+                s_ = slot(k, M)
+                s_.copy_(blocks(mine, P))
+                y = torch.full((M, N + 64), -7.0, dtype=torch.bfloat16, device=dev)
+                y32 = torch.full((M, N + 4), -7.0, device=dev)
+                m.zar(s_, M, N, P, y, y32)
+                torch.cuda.synchronize()
+                good = same(y32[:, :N].contiguous(), ref) and same(y[:, :N].contiguous(), ref.to(torch.bfloat16)) and \
+                    bool((y[:, N:] == -7.0).all()) and bool((y32[:, N:] == -7.0).all())
+                check(good, f"zar eager M={M} P={P}")
+                nb += good
+                k ^= 1
+        say(f"[zar] eager: {nb} cases bitwise all_reduce_f32 + f32_to_bf16 (M 1 … 64, parts 1 / 2 / 4)")
+        # graph: two calls (parts 1 on slot 0, parts 2 on slot 1) captured once, replayed with new rows each time
+        for M in (6, 24):
+            ya = torch.empty(M, N, dtype=torch.bfloat16, device=dev)
+            yb = torch.empty(M, N, dtype=torch.bfloat16, device=dev)
+            e32 = torch.empty(0, device=dev)
+            torch.cuda.synchronize()
+            m.barrier()
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g):
+                m.zar(slot(0, M), M, N, 1, ya, e32)
+                m.zar(slot(1, M), M, N, 2, yb, e32)
+            good = True
+            for it in range(3):
+                xa = [gen(M * N, r, 40 + it, torch.float32).view(M, N) for r in (0, 1)]
+                xb = [gen(M * N, r, 50 + it, torch.float32).view(M, N) for r in (0, 1)]
+                m.barrier()  # (a later call: the previous replay's partials are read — rewritable)
+                slot(0, M).copy_(xa[a.rank].reshape(-1))
+                slot(1, M).copy_(blocks(xb[a.rank], 2))
+                torch.cuda.synchronize()
+                g.replay()
+                if it:
+                    m.replayed(2)  # (the first launch ran the calls its capture counted)
+                torch.cuda.synchronize()
+                good &= same(ya, (xa[0] + xa[1]).to(torch.bfloat16)) and same(yb, (xb[0] + xb[1]).to(torch.bfloat16))
+            ra = gen(4096, a.rank, 77, torch.float32)  # an eager all-reduce after the replays (the counts agree)
+            rb = ra.clone()
+            m.ar(rb)
+            torch.cuda.synchronize()
+            good &= same(rb, gen(4096, 0, 77, torch.float32) + gen(4096, 1, 77, torch.float32))
+            check(good, f"zar graph M={M}")
+            say(f"[zar] graph M={M}: 3 replays of parts 1 + parts 2 bitwise, then an eager all-reduce — "
+                f"{'ok' if good else 'DIFF'}")
+            del g
+        if not fails:
+            PRE = 4096 * 5120 // 2  # wo_b's 4-bit bytes on a rank: the producer the all-reduce follows
+            for pre in (0, PRE):
+                bp = m.time_pre(pre, a.iters, a.reps)[0] if pre else 0.0
+                for M in (6, 24):
+                    out = [f"{nm} {m.time_zar(own, M, N, P, md, a.iters, a.reps, pre)[0] - bp:.1f}"
+                           for nm, md, P in (("AR+f2b", 0, 1), ("zar", 1, 1), ("zar2", 1, 2), ("zar4", 1, 4))]
+                    say(f"[zar] M={M} ({M * N * 4 // 1024} KiB fp32) µs a call " +
+                        (f"added behind a {pre / 1e6:.1f} MB stand-in (in the parts' column blocks): " if pre else
+                         "back to back: ") + " · ".join(out))
 
 if "dec" in PARTS:
     # back to back, every variant of a line measured in turn, --rounds times (best kept: the nodes run other work)

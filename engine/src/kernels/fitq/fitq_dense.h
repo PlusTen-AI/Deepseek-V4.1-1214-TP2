@@ -45,8 +45,9 @@
 // ≥ out and % 4 == 0), 16-byte aligned (fp32) / 8-byte (bf16); streams 16-byte aligned; M ≥ 0.
 #pragma once
 // (the test bindings' guard: switches newer than common-1.6.41 — dk64 … pf8n, dws, a8_xr; 3: fitq_glu_n; 4:
-// fitq_linear_relu2c; 5: FitqModel::dc_min_in; 6: FitqModel::dkw; 7: FitqModel::a8d / a8p, fitq_linear_a8o / a8i)
-#define PLUS_FITQ_SWITCHES 7
+// fitq_linear_relu2c; 5: FitqModel::dc_min_in; 6: FitqModel::dkw; 7: FitqModel::a8d / a8p, fitq_linear_a8o / a8i; 8:
+// FitqModel::pf8m / pf8s, fitq_test_r8)
+#define PLUS_FITQ_SWITCHES 8
 #include <cuda_fp16.h>
 #include <cstddef>
 #include <cstdint>
@@ -184,6 +185,14 @@ struct FitqModel {
   // P900 tune (the model's patch): gemm8d's configuration from the model's core/tune.h table (kFitqA8) where it has a
   // row — the same bits
   bool tune = false;
+  // off by default (gemm8r_k's sums from 0, then the s32 → f32 conversion): P1427 fitq_pf8m — with pf8n, each block's
+  // s8 sums start at 1.5 · 2^23's fp32 bits and fl(Σ) is one fp32 subtract (exact for |Σ| < 2^22; the A8 sums are
+  // < 2^21) instead of the conversion unit's quarter-rate I2F — the same values: same bits
+  bool pf8m = false;
+  // off by default (a gemm8r_k stage freed after its whole block): with pf8n (Muse Glimmer: P1427 with pf8m), a stage in three parts
+  // on barriers of their own (the rows' block + scales freed once read into registers, before the MMAs; each half of
+  // the fragments after its MMAs), so the producers refill each part as it is read — the same tiles and chains: same bits
+  bool pf8s = false;
 };
 FitqModel fitq_model();  // MODEL: kernels/fitq/fitq.cu
 
@@ -289,6 +298,26 @@ void fitq_dcache_clear();  // (tests: forget every entry)
 // under FitqModel::pf8n): the model's cache size
 size_t fitq_dcache_bytes(const FitqLin& w);
 
+// ---- a draft head's shortlist (kernels/lrhead; a model's patch, nothing calls these by default) --------------------
+// The head's A16 logits of chosen columns only, each bitwise the column's fitq_linear fp32 output (the same xh, the
+// same MMA per k16 tile, the same chain per 128-block from +0, split sums and z = v · fl(s_row · unit)); rot_out 1
+// linears only (an output of a rotated one depends on its 128-block).
+// The rows copy: [out][in] code bytes q (fp16 q − c exact from the byte, as fmt_fitq.cuh's A16 values), each row's
+// 128-block kb at kb · 128 in the MMA's lane order — lane quarter t (lane & 3) at + 32t: for the block's k16 tile i =
+// 0 … 7 the bytes of k 16i + 2t, 2t + 1, 2t + 8, 2t + 9 (a lane's B fragments of 8 tiles as two 16-byte loads). Made
+// once (e.g. at load) from the stored tiles: out · in bytes (fitq_rows_bytes).
+size_t fitq_rows_bytes(const FitqLin& w);
+void fitq_rows_make(const FitqLin& w, uint8_t* rows, cudaStream_t s);
+// y[r][c] = the fp32 logit of row r of x for column c, for every row r of a group and every column c listed by any
+// row of that group: groups of grp ≤ 16 rows (rows [g · grp, g · grp + grp) ∩ [0, M), e.g. a draft block's), each
+// group's list = idx rows r0 … grp − 1 of the group (local row; [M][K] local column ids < out — e.g. lr_topsel's),
+// each listed column written for all the group's rows (a column listed twice: the same bits twice). Other entries of y
+// are not touched. xh: fitq_rotate's rows of x [M][in] (fp16). y [M][ldy] fp32 (ldy ≥ out, % 4 == 0).
+void fitq_rerank(const FitqLin& w, const uint8_t* rows, const half* xh, int M, int grp, int r0, const int* idx, int K,
+                 float* y, int ldy, cudaStream_t s);
+// (tests: fitq_rerank's octets of candidates a warp forced — 1, 2 or 4; 0 the rule — the same bits)
+void fitq_test_rerank(int no);
+
 // ---- tests ---------------------------------------------------------------------------------------------------------
 // xh [M, in] fp16 as every A16 path computes it; Q [in, out] fp16 = q − c as the kernels decode it (row k, column n);
 // the A8 operand of x (from xh, or xr under a8_xr): a [M, in] int8 (natural k order), s [M][in/128] fp32, S [M] fp32
@@ -317,6 +346,11 @@ void fitq_test_ring(int slots);  // P1406's ring of split slots forced to `slots
 void fitq_test_ws(int ko, int pfa);  // P1411's gemm_wc knockouts (force 32): 1 no MMA, 2 the stream alone, 5 no consumers
                                      // and no A copies — timing only, wrong values; P1411's L2 prefetch depth (k rows
                                      // past the ring, 0 the default) — the same bits
+// P1410's gemm8r_k forced (v: −1 the model's form, 0 the base, bits 1 / 2 P1427's pf8m / pf8s) and a knockout (ko,
+// FITQ_TEST_KO builds: 1 no MMA, 2 no copies, 4 no epilogue — timing only, wrong values (4 also drops the MMAs, whose
+// sums it leaves unread); 8 the phase cycles, right values) — the same bits but the knockouts
+void fitq_test_r8(int v, int ko);
+void fitq_test_r8prof(unsigned long long* out);  // (FITQ_TEST_KO builds) ko 8's counters (8), then zeroed
 void fitq_test_wcs(int pb);  // P1421's blocks a gemm_wc launch at most (0: the rule, 2 · SMs); force 34: P1421 at any call
                              // of ≤ 40 rows it can cut — the same bits
 // P1440: gemm8d's pieces forced to ct column tiles a CTA (8 / 4 / 2; 0 the rule; > 32 rows 8) — the same bits; force 40:

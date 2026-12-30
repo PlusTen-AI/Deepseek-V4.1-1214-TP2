@@ -1,8 +1,10 @@
 // comm_k.cu — test-only kernel for engine/tests/test_comm.py: a weight-stream stand-in (reads `bytes` once, like a
 // decode GEMM, launched as a programmatic dependent with griddepcontrol.wait + launch_dependents at its start, as
 // P1000's decode GEMM) (its result is never stored: the buffers hold ones).
+#include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstdint>
 
 namespace {
@@ -32,7 +34,17 @@ __global__ void k_ping(unsigned long long* a, const unsigned long long* b, int n
   asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t1));
   out[0] = t1 - t0;
 }
+// y = bf16(x), kernels/misc f32_to_bf16's kernel (k_f2b: 256 threads, one element a thread, round to nearest even) —
+// the base the P760 take replaces (the all-reduced fp32 rows → the bf16 rows the next op reads)
+__global__ void k_f2b(const float* __restrict__ a, size_t n, __nv_bfloat16* __restrict__ o) {
+  for (size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < n; i += size_t(gridDim.x) * blockDim.x)
+    o[i] = __float2bfloat16_rn(a[i]);
+}
 }  // namespace
+
+void comm_test_f2b(const float* a, size_t n, void* out, cudaStream_t s) {
+  k_f2b<<<int(std::min<size_t>((n + 255) / 256, size_t(1) << 20)), 256, 0, s>>>(a, n, static_cast<__nv_bfloat16*>(out));
+}
 
 void comm_test_ping(unsigned long long* a, const unsigned long long* b, int n, unsigned long long* out, cudaStream_t s) {
   k_ping<<<1, 32, 0, s>>>(a, b, n, out);

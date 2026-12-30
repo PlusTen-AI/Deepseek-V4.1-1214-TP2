@@ -113,6 +113,12 @@ decode_chunk = 0
 # (its calls wait K rounds each). The same output (only the order of the calls changes). The model sets it with
 # decode_chunk.
 decode_rounds = 1
+# While other requests decode: a reply whose first token came from a step of its own read (its prompt's last step
+# or a resent prompt's restore: server.checkpoint_resend) gets its first decode round before the next prompt call —
+# its first streamed text is one round away instead of a prompt call and a round (a burst's restored request waited
+# behind the others' cold read: 12-29 Flash sparkDash x4, 293 ms). Once a request; the prompt waiting meanwhile
+# starts one round later. The same output (only the order of the calls changes). The model turns it on.
+first_round_first = false
 # Order of prompts that need several prefill chunks (0 = they take turns, one chunk each, the one read longest ago
 # first): N ≥ 1 = the prompt with the fewest rows left is read next, but one that has waited while N chunks' worth of
 # other prompts' rows were read goes first. Long prompts arriving close together then get their first tokens one after

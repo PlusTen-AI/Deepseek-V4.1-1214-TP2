@@ -75,6 +75,18 @@
 //   4 deep +2.79, the down epilogue's H128 on the fragments −0.37 (noise), group barriers + hoisted staging +1.56.
 //   Knockouts (the up alone 21.2 ms): MMA-only form 13.3, no decode −2.0, no copies −3.2, no epilogue −1.0, no barriers
 //   −1.7, operands from L2 −0.4 — the parts add up (results/runs/2026-12-29-dsv41-spd/pfm/cause.md).
+//   12-29 wave 2 (pfm2, test_moe TP 8192 / the final chunk's row counts, the same bits): P4970 moe_pf_tok — the ranges'
+//   xh in the dq region (2 ranges at 8,192 rows, 1 at ≤ 4,096) rotated by row (y read once a row a range): experts
+//   38.99 → 38.15 ms (a full-size xh of its own, +0.94 GiB, one range: −0.92 — the bounded form kept); the up on
+//   mbarrier rings fed by one 128-byte bulk copy a row (P4971, retired: up 21 → 42 ms — the copies' issue), the
+//   prompt-kind router on k_router2 (P4973, retired: route 4.14 → 5.16 ms). The base at the tail layers' row counts:
+//   128 / 509 / 1144 / 1779 / 2414 rows 0.98 / 1.01 / 1.07 / 1.10 / 1.15× the all-bytes floor
+//   (results/runs/2026-12-29-dsv41-spd/pfm2/NOTES.md).
+//   12-30 (pfm2 r2, same bits, on from 1,024 rows): P4970 + P4975 moe_pf_tma (the up / down operands by tensor TMA into
+//   two-stage mbarrier rings, no block barrier in the k loop) 39.36 → 36.48 ms, + P4974 (weights asked of L2 four chunks
+//   ahead) 36.39 → 35.91. Retired: persistent units (P4972 +0.25), 32-k stages four deep (P4978 +2.46), a full-size xh
+//   (one range, +0.94 GiB: +0.90), k_rot_tok's suh loads ahead (P4977, noise). The tail rows after: 1.03–1.11× the
+//   all-bytes floor.
 #pragma once
 #include <cuda_fp16.h>
 #include <cstddef>
@@ -180,7 +192,15 @@ void moe_experts(const MoeW& W, MoeScratch* sc, const bf16* y, const int* ids, c
 // t0 / T may cut the rows anywhere (rows [t0, t0 + T) of the chain: ids, add and out given at row t0).
 void moe_combine(const MoeW& W, MoeScratch* sc, const int* ids, int T, const void* add, bool add_f32, long lda,
                  void* out, bool out_f32, long ldo, cudaStream_t s, int t0 = 0);
-// route + experts + combine (ids / wts the scratch's)
+// P4944 moe_q_comb: experts then combine as one call — under P2711 (moe_comb_folds: a decode-kind call the queue runs,
+// the patch on) the combine runs inside the queue's down epilogue (a row's 128-column block summed in expert-id order +
+// add by the last of its local pairs to finish it, integer tickets; EP rows with no local pair by a unit of their own:
+// moe_combine's values); otherwise moe_experts + moe_combine. The model skips its moe_combine when it folds.
+bool moe_comb_folds(const MoeW& W, int T, bool dec);
+void moe_experts_comb(const MoeW& W, MoeScratch* sc, const bf16* y, const int* ids, const float* wts, int T, bool dec,
+                      const void* add, bool add_f32, long lda, void* out, bool out_f32, long ldo, cudaStream_t s,
+                      int q8 = -1);
+// route + experts + combine (ids / wts the scratch's; P4944's fold when it applies)
 void moe_forward(const MoeW& W, MoeScratch* sc, const bf16* y, const uint8_t* img, int T, bool dec, const void* add,
                  bool add_f32, long lda, void* out, bool out_f32, long ldo, cudaStream_t s, int q8 = -1);
 // Official precision (q8 = kMoeQ8Fp8U; kernels/moe/q8_pf.cuh): DeepSeek's model.py linear (181–198) passes every
@@ -230,6 +250,9 @@ void moe_test_route(int mask, int r2min);
 void moe_test_ko_pf(int up, int dn);
 // the scratch's xh (the last range's up operand rows: fp16 A16 / xh8 under q8) — tests
 const void* moe_xh(const MoeScratch* sc);
+// Tests only: P4970's up operand rows in buf (fp16 [rows][2][5120], device; null: the dq region) — rows ≥ the call's
+// pairs: one range
+void moe_test_xh(void* buf, long rows);
 // A plain read of n local experts' packed words (device int32 [n] local ids: w1, w3, w2 at their widths; 16-byte
 // streaming loads over the GPU) — the bytes the expert kernels read, for the plain-read ratio
 void moe_read_experts(const MoeW& W, const int* le, int n, cudaStream_t s);

@@ -1,0 +1,179 @@
+{
+"note": "m5f-dec-cal P3241 calibration content cal_lo (make_cal_content.py)",
+"requests": [
+[
+{
+"role": "user",
+"content": "Create an HTML page that displays a list of users and their ages.\n\nAlice: 25\nBob: 27\nCarol: 30"
+}
+],
+[
+{
+"role": "user",
+"content": "谓词执行为何在向量处理器中很常见，请给出一种具体架构"
+}
+],
+[
+{
+"role": "user",
+"content": "Below is a portion of the graph of a function, $y=h(x)$:\n\n[asy]\nimport graph; size(8cm); real lsf=0.5; pen dps=linewidth(0.7)+fontsize(10); defaultpen(dps); pen ds=black; real xmin=-4.25,xmax=4.25,ymin=-7.25,ymax=6.25;\n\npen cqcqcq=rgb(0.75,0.75,0.75);\n\n/*grid*/ pen gs=linewidth(0.7)+cqcqcq+linetype(\"2 2\"); real gx=1,gy=1;\nfor(real i=ceil(xmin/gx)*gx;i<=floor(xmax/gx)*gx;i+=gx) draw((i,ymin)--(i,ymax),gs); for(real i=ceil(ymin/gy)*gy;i<=floor(ymax/gy)*gy;i+=gy) draw((xmin,i)--(xmax,i),gs);\n\nLabel laxis; laxis.p=fontsize(10);\n\nxaxis(\"\",xmin,xmax,Ticks(laxis,Step=1.0,Size=2,NoZero),Arrows(6),above=true); yaxis(\"\",ymin,ymax,Ticks(laxis,Step=1.0,Size=2,NoZero),Arrows(6),above=true);\nreal f1(real x){return 4.125-(x+0.5)^2/2;}\ndraw(graph(f1,-4.25,4.25),linewidth(1));\nclip((xmin,ymin)--(xmin,ymax)--(xmax,ymax)--(xmax,ymin)--cycle);\nlabel(\"$y=h(x)$\",(4.5,-6),E);\n[/asy]\n\nIf the graph of $y=h(x-3)$ is drawn on the same set of axes as the graph above, then the two graphs intersect at one point. What is the sum of the coordinates of that point?"
+}
+],
+[
+{
+"role": "user",
+"content": "코피가 멈추지 않을 때 어떻게 해야 할까요?\n\n코피가 자주 나지 않지만 한 번 나면 많이 쏟아지는 경우가 있습니다. 이때 고개를 들라는 충고를 들은 적도 있으나, 위험할 수 있다고 합니다. 출혈이 멈추지 않을 때 이를 어떻게 해결할 수 있을까요?"
+}
+],
+[
+{
+"role": "user",
+"content": "kovaak's 에임 트레이너 알고 있니?"
+}
+],
+[
+{
+"role": "user",
+"content": "Give me a revised version of my LinkedIn profile bio. Polish it up to make it shine:\n\nWith over 15 years of globe-trotting in the sales arena, I've been the driving force behind some seriously successful sales teams in a wild mix of B2B and B2C ecosystems, including tech, search engine, digital marketing, e-commerce, and real estate.\n\n💼 What's My Game?\n\nI specialise in developing sales strategies, securing key partnerships, optimising pipelines, and running online marketing plans. From prospecting to smooth objection handling and closing the deal, I'm your go-to person.\n\n🌍 My journey?\n\nFrom starting and growing small businesses in the Caribbean and Spain, to pivoting into the role of a stay-at-home dad, to most recently expanding market presence for a tech company in Germany, each chapter has come with its own twists, turns, challenges, and sweet, sweet victories.\n\n🏋🏻‍♂‍ More Than Just Numbers...\n\nYou know that adrenaline rush of a successful deal? I live for it. But here's the secret ingredient: I find an even bigger kick from creating environments where people are pumped up and bring their A-game. Because when we champion our inner heroes, the numbers don't just grow - they fly!\n\n💪 When Fun Meets Drive\n\nWhether heading up a team or flying solo, I'm all about mixing in some fun while getting things DONE. Let's face it: in the sales world, a little spark is vital for those high-voltage wins!\n\nGot a project in mind? Let's connect! Drop me a line, and let's chat about your sales game! 📲💬"
+}
+],
+[
+{
+"role": "user",
+"content": "경제용어인 Work Sharing (워크 쉐어링) Program에 대해 쉽게 설명해 주세요."
+}
+],
+[
+{
+"role": "user",
+"content": "Hãy cho biết chiến lược hớt giá là gì ? Hãy nêu ví dụ 2 sản phẩm thị trường đã thực hiện chiến lược này"
+}
+],
+[
+{
+"role": "user",
+"content": "Write a story about a cat that is murdered, forms back together, he is confused at first but remembers he has 8 lives left and just walks away"
+}
+],
+[
+{
+"role": "user",
+"content": "Raul Axente Ciupe (born 24 November 1983) is a Romanian former footballer who played as a right back or midfielder for teams such as Sportul Studențesc, Universitatea Cluj or Sănătatea Cluj, among others.\n\nCareer\nAfter playing for Gaz Metan Mediaș in Divizia B, Ciupe made his top-flight debut on 31 July 2004 as a Sportul Studențesc player, in a match against Unirea Alba-Iulia.\n\nPlaying for the Romania national under-21 football team in a match against Macedonia, he was fouled by Goran Popov and suffered a broken tibia. Minutes earlier, another Macedonian player, Hristijan Kirovski, was sent off after also fouling Ciupe. The right-back completely missed the 2005–2006 season because of the injury.\n\nCiupe played seven years for Sportul Studențesc before joining FC Brașov in November 2011. In June 2012 he was transferred by his hometown team Universitatea Cluj for whom he managed to score his first goals in Liga I, against Astra Ploiești and the local rivals from CFR Cluj.\n\nGiven a reference text about Raul Axente Ciupe, tell me what country he is from and what position he played."
+}
+],
+[
+{
+"role": "user",
+"content": "DBS를 사용자, 응용프로그램, 데이터 언어, DBMS, DB라는 구성요소로 이루어져있다면, 데이터 언어는 어느항에서 어느항으로 연결될 때 사용됩니까?"
+}
+],
+[
+{
+"role": "user",
+"content": "(explain in one sentence) Calculate quantities of a\nsubstance or its relative\nnumber of particles using\ndimensional analysis and the\nmole concept. Use these statements in your answer: One cannot count particles directly while\nperforming laboratory work. Thus, there must\nbe a connection between the masses of\nsubstances reacting and the actual number of\nparticles undergoing chemical changes. Avogadro’s number (N = 6.022 × 1023 mol−1\nA\n)\nprovides the connection between the number\nof moles in a pure sample of a substance and\nthe number of constituent particles (or formula\nunits) of that substance. Expressing the mass of an individual atom\nor molecule in atomic mass units (amu) is\nuseful because the average mass in amu of\none particle (atom or molecule) or formula\nunit of a substance will always be numerically\nequal to the molar mass of that substance\nin grams. Thus, there is a quantitative\nconnection between the mass of a substance\nand the number of particles that the\nsubstance contains.\nEQN: n = m/M"
+}
+],
+[
+{
+"role": "user",
+"content": "택시 종류에는 무엇이 있나요? 각각의 종류는 어떤 특징이 있나요?"
+}
+],
+[
+{
+"role": "user",
+"content": "Diamond is a solid form of the element carbon with its atoms arranged in a crystal structure called diamond cubic. Another solid form of carbon known as graphite is the chemically stable form of carbon at room temperature and pressure, but diamond is metastable and converts to it at a negligible rate under those conditions. Diamond has the highest hardness and thermal conductivity of any natural material, properties that are used in major industrial applications such as cutting and polishing tools. They are also the reason that diamond anvil cells can subject materials to pressures found deep in the Earth.\n\nList down some key points about jewel diamond from given text"
+}
+],
+[
+{
+"role": "user",
+"content": "정규 표현식으로 \"2017년 6월 11일 오전 8:53\"이러한 양식을 검출하려면?"
+}
+],
+[
+{
+"role": "user",
+"content": "what is the claim and the basis of the author in this research Mastery Level of Chemistry Cognitive Competencies\nby Pre-Service Science Teachers of Benguet \nState University."
+}
+],
+[
+{
+"role": "user",
+"content": "Write an executable SQL query over this database schema.\n\nDatabase DDL:\n```sql\nCREATE TABLE Adoption_Status (   status_id TEXT NOT NULL PRIMARY KEY,   status_name TEXT NOT NULL );\n\nCREATE TABLE Customer (   custId TEXT NOT NULL UNIQUE,   cust_name TEXT NOT NULL,   cust_email Varchar NOT NULL );\n\nCREATE TABLE Customer_Service_Record (   serviceRecordId TEXT NOT NULL PRIMARY KEY,   employeeId TEXT NOT NULL,   custId TEXT NOT NULL,   serviceDate DATE NOT NULL,   FOREIGN KEY (employeeId) REFERENCES Employee (employee_id),   FOREIGN KEY (custId) REFERENCES Customer (custId) );\n\nCREATE TABLE Employee (   employee_id TEXT NOT NULL PRIMARY KEY,   employee_name TEXT NOT NULL,   role TEXT NOT NULL,   hire_date DATE NOT NULL );\n\nCREATE TABLE Species (   speciesId TEXT NOT NULL UNIQUE,   species_name TEXT NOT NULL,   species_price TEXT NOT NULL );\n\nCREATE TABLE Animal (   animalId TEXT NOT NULL UNIQUE,   animal_name TEXT NOT NULL,   species_Id TEXT NOT NULL,   FOREIGN KEY (species_Id) REFERENCES Species (speciesId) );\n```\n\nTask: 1. Retrieve customer names and email addresses\n2. Filter for customers with at least one service record in the system\n3. Sort the output alphabetically by customer name"
+}
+],
+[
+{
+"role": "user",
+"content": "How do beavers store their food, and what strategies do they use to ensure that it stays fresh?"
+}
+],
+[
+{
+"role": "user",
+"content": "Act as expert (professor) with degree in mathematics. \nWrite full-scale 10000-words essay about Advanced Mathematical aspects of Pan–Tompkins algorithm. Be verbose and forward looking. More formulas!\nMath=true"
+}
+],
+[
+{
+"role": "user",
+"content": "글로벌 legal 담당자가 미국이 마켓에 없으면 리뷰를 하지 않아, 로컬단에서 legal 리뷰까지 진행이 필요하다고 합니다. 를 영어로 "
+}
+],
+[
+{
+"role": "user",
+"content": "https://platform.openai.com/에서 카드를 등록하고 돈을 지불 했었는데, 이젠 그 정보를 지우고 싶다. 어디서 지울 수 있을까?"
+}
+],
+[
+{
+"role": "system",
+"content": "Serialize the requested webhook payload as a single raw JSON document with zero fences or preamble, matching:\n{\n  \"type\": \"object\",\n  \"additionalProperties\": false,\n  \"required\": [\n    \"plan_id\",\n    \"depot_code\",\n    \"effective_date\",\n    \"budget_usd\",\n    \"approval_status\",\n    \"executive_summary\",\n    \"work_orders\",\n    \"spare_parts_orders\"\n  ],\n  \"properties\": {\n    \"plan_id\": {\n      \"type\": \"string\",\n      \"pattern\": \"^MNT-\\\\d{4}-\\\\d{3}$\"\n    },\n    \"depot_code\": {\n      \"type\": \"string\",\n      \"minLength\": 3\n    },\n    \"effective_date\": {\n      \"type\": \"string\",\n      \"pattern\": \"^\\\\d{4}-\\\\d{2}-\\\\d{2}$\"\n    },\n    \"budget_usd\": {\n      \"type\": \"number\",\n      \"minimum\": 1000\n    },\n    \"approval_status\": {\n      \"type\": \"string\",\n      \"enum\": [\n        \"approved\",\n        \"conditional\",\n        \"pending_review\"\n      ]\n    },\n    \"executive_summary\": {\n      \"type\": \"string\",\n      \"minLength\": 60\n    },\n    \"work_orders\": {\n      \"type\": \"array\",\n      \"minItems\": 6,\n      \"items\": {\n        \"type\": \"object\",\n        \"additionalProperties\": false,\n        \"required\": [\n          \"order_code\",\n          \"asset_tag\",\n          \"subsystem\",\n          \"labor_hours\",\n          \"parts_cost_usd\",\n          \"priority\",\n          \"diagnostic_notes\"\n        ],\n        \"properties\": {\n          \"order_code\": {\n            \"type\": \"string\",\n            \"pattern\": \"^WO-\\\\d{4}$\"\n          },\n          \"asset_tag\": {\n            \"type\": \"string\",\n            \"minLength\": 4\n          },\n          \"subsystem\": {\n            \"type\": \"string\",\n            \"enum\": [\n              \"powertrain\",\n              \"braking\",\n              \"hv_battery\",\n              \"hvac\",\n              \"telematics\"\n            ]\n          },\n          \"labor_hours\": {\n            \"type\": \"number\",\n            \"minimum\": 0.5\n          },\n          \"parts_cost_usd\": {\n            \"type\": \"number\",\n            \"minimum\": 0\n          },\n          \"priority\": {\n            \"type\": \"string\",\n            \"enum\": [\n              \"critical\",\n              \"high\",\n              \"routine\"\n            ]\n          },\n          \"diagnostic_notes\": {\n            \"type\": \"string\",\n            \"minLength\": 35\n          }\n        }\n      }\n    },\n    \"spare_parts_orders\": {\n      \"type\": \"array\",\n      \"minItems\": 4,\n      \"items\": {\n        \"type\": \"object\",\n        \"additionalProperties\": false,\n        \"required\": [\n          \"part_sku\",\n          \"supplier_name\",\n          \"qty_ordered\",\n          \"unit_cost_usd\",\n          \"lead_days\",\n          \"compatibility_note\"\n        ],\n        \"properties\": {\n          \"part_sku\": {\n            \"type\": \"string\",\n            \"minLength\": 5\n          },\n          \"supplier_name\": {\n            \"type\": \"string\",\n            \"minLength\": 3\n          },\n          \"qty_ordered\": {\n            \"type\": \"integer\",\n            \"minimum\": 1\n          },\n          \"unit_cost_usd\": {\n            \"type\": \"number\",\n            \"minimum\": 1\n          },\n          \"lead_days\": {\n            \"type\": \"integer\",\n            \"minimum\": 1\n          },\n          \"compatibility_note\": {\n            \"type\": \"string\",\n            \"minLength\": 25\n          }\n        }\n      }\n    }\n  }\n}"
+},
+{
+"role": "user",
+"content": "Generate a fleet electrification retrofit plan (MNT-2026-526) for parcel delivery hub SYD-SOUTH with 6 van work orders and 4 HV charging spare-parts orders. Output pure JSON matching all field types, regexes, and array counts."
+}
+],
+[
+{
+"role": "user",
+"content": "Quali sono i passi da compiere, per dire se un insieme di dipendenza funzionale è una copertura canonica?\n"
+}
+],
+[
+{
+"role": "user",
+"content": "Using the SQL database schema below, write a single SQL query to answer the user's request.\n\nSchema:\n```sql\nCREATE TABLE CPFCTWCACHEUSE (   CCHID BigInt NOT NULL UNIQUE,   CTW_BATCH_ID BigInt NOT NULL,   CACHE_TYPE Varchar NOT NULL,   CACHE_HIT_COUNT BigInt NOT NULL,   LAST_CLEARED_AT Timestamp NOT NULL );\n\nCREATE TABLE CPFCTWCAMPAIGN (   CPID BigInt NOT NULL UNIQUE,   CTW_BATCH_ID BigInt NOT NULL,   CAMPAIGN_ID BigInt NOT NULL,   CAMPAIGN_NAME Varchar NOT NULL,   CAMPAIGN_START_DATE Timestamp NOT NULL,   CAMPAIGN_END_DATE Timestamp NULL,   CAMPAIGN_PROPERTIES TEXT );\n\nCREATE TABLE CPFCTWEXPLOG (   EXPID BigInt NOT NULL UNIQUE,   CTW_BATCH_ID BigInt NOT NULL,   EXPORT_TYPE Varchar NOT NULL,   EXPORT_SIZE BigInt NOT NULL,   RECIEVER Varchar NOT NULL );\n\nCREATE TABLE CPFCTWFEEDBACK (   FBDID BigInt NOT NULL UNIQUE,   CTW_BATCH_ID BigInt NOT NULL,   CTW_CUSTOMER_ID BigInt NOT NULL,   FEEDBACK_TYPE Varchar NOT NULL,   FEEDBACK_COMMENT TEXT NOT NULL );\n\nCREATE TABLE CPFCTWLIFECYCLE (   LCID BigInt NOT NULL UNIQUE,   CTW_BATCH_ID BigInt NOT NULL,   CTW_CUSTOMER_ID BigInt NOT NULL,   LIFECYCLE_STAGE Varchar NOT NULL,   TRANSITION_DATE Timestamp NOT NULL );\n\nCREATE TABLE CPFCTWLOGBACK (   LOBID BigInt NOT NULL UNIQUE,   CTW_BATCH_ID BigInt NOT NULL,   BACKUP_LOG Varchar NOT NULL,   LOGGED_ON Timestamp NOT NULL,   FOREIGN KEY (CTW_BATCH_ID) REFERENCES CPFCTWRETLLOG (CTW_BATCH_ID) );\n\nCREATE TABLE CPFCTWMANR (   MANID BigInt NOT NULL UNIQUE,   CTW_BATCH_ID BigInt NOT NULL,   REFERENCE_ID Varchar NOT NULL,   REMARKS TEXT NULL,   FOREIGN KEY (CTW_BATCH_ID) REFERENCES CPFCTWEXPLOG (CTW_BATCH_ID) );\n\nCREATE TABLE CPFCTWOUTBOUND (   OUTID BigInt NOT NULL UNIQUE,   CTW_BATCH_ID BigInt NOT NULL,   OUTBOUND_LOGTYPE Varchar NOT NULL,   OUTBOUND_AMOUNT BigInt NOT NULL,   FOREIGN KEY (CTW_BATCH_ID) REFERENCES CPFCTWFEEDBACK (CTW_BATCH_ID) );\n\nCREATE TABLE CPFCTWPERFBENCH (   PRBID BigInt NOT NULL UNIQUE,   CTW_BATCH_ID BigInt NOT NULL,   METRIC_NAME Varchar NOT NULL,   BENCHMARK_VALUE Double NOT NULL,   BASELINES_USED TEXT NULL );\n\nCREATE TABLE CPFCTWPRECISION (   PRSID BigInt NOT NULL UNIQUE,   CTW_BATCH_ID BigInt NOT NULL,   TARGET_METRIC Varchar NOT NULL,   ACCURACY_LEVEL Double NOT NULL,   FOREIGN KEY (CTW_BATCH_ID) REFERENCES CPFCTWPERFBENCH (CTW_BATCH_ID) );\n\nCREATE TABLE CPFCTWRECiPE (   RPID BigInt NOT NULL UNIQUE,   CTW_BATCH_ID BigInt NOT NULL,   RECOVERY_TYPE Varchar NOT NULL,   RECOVERY_POLICY TEXT NOT NULL,   FOREIGN KEY (CTW_BATCH_ID) REFERENCES CPFCTWVALID (CTW_BATCH_ID) );\n\nCREATE TABLE CPFCTWTASKSCHED (   TSKID BigInt NOT NULL UNIQUE,   CTW_BATCH_ID BigInt NOT NULL,   SCHEDULED_JOB_ID BigInt NOT NULL,   NEXT_EXECUTION Timestamp NOT NULL,   EXECUTION_FREQUENCY Varchar NOT NULL );\n\nCREATE TABLE CPFCTWVALID (   VLDID BigInt NOT NULL UNIQUE,   CTW_BATCH_ID BigInt NOT NULL,   VALIDATION_RULE Varchar NOT NULL,   VALIDATION_STATUS Varchar NOT NULL,   VALIDATION_TIME Timestamp NOT NULL );\n\nCREATE TABLE CPF_BATCH_JOB_STATUS_CHANGE (   BATCH_JOB_STATUS_CHANGE_ID BigInt NOT NULL UNIQUE,   BATCH_JOB_ID BigInt NOT NULL,   JOB_STATUS Varchar NOT NULL,   WHO_CREATED Varchar NOT NULL,   WHEN_CREATED Timestamp NOT NULL );\n\nCREATE TABLE CPFCTWCUSTPREF (   CUSTPREFID BigInt NOT NULL UNIQUE,   CTW_BATCH_ID BigInt NOT NULL,   CTW_CUSTOMER_ID BigInt NOT NULL,   PREFERENCE_KEY Varchar NOT NULL,   PREFERENCE_VALUE Varchar NOT NULL,   LAST_UPDATED Timestamp NOT NULL );\n\nCREATE TABLE CPFCTWCOMMLOG (   COMLOGID BigInt NOT NULL UNIQUE,   CTW_BATCH_ID BigInt NOT NULL,   CTW_CUSTOMER_ID BigInt NOT NULL,   COMM_TYPE Varchar NOT NULL,   COMM_DATE Timestamp NOT NULL,   COMM_MESSAGE TEXT NOT NULL );\n```\n\nRequest: Retrieve the cache hit count and the timestamp of the last cache clear for the partition cache associated with batch job 712904."
+}
+],
+[
+{
+"role": "user",
+"content": "Реши пример производные функции y = (2x^2+12x)/(5x-8)"
+}
+],
+[
+{
+"role": "user",
+"content": "Using the JSON Schema specification below, extract all relevant information from this recipe.\n\n```json\n{\"title\": \"Recipe\", \"type\": \"object\", \"properties\": {\"recipe_name\": {\"type\": \"string\", \"description\": \"Name of the dish\"}, \"servings\": {\"type\": [\"integer\", \"null\"], \"description\": \"Number of servings\"}, \"prep_time_minutes\": {\"type\": [\"integer\", \"null\"], \"description\": \"Preparation time in minutes as stated\"}, \"cook_time_minutes\": {\"type\": [\"integer\", \"null\"], \"description\": \"Cooking time in minutes as stated\"}, \"ingredients\": {\"type\": \"array\", \"items\": {\"type\": \"object\", \"properties\": {\"name\": {\"type\": \"string\", \"description\": \"Ingredient name as written\"}, \"quantity\": {\"type\": [\"number\", \"null\"], \"description\": \"Amount (number only)\"}, \"unit\": {\"type\": [\"string\", \"null\"], \"description\": \"Unit as written (g, cups, tbsp...)\"}}, \"required\": [\"name\", \"quantity\", \"unit\"], \"additionalProperties\": false}, \"description\": \"Ingredients of the main recipe in listed order\"}, \"oven_temperature_celsius\": {\"type\": [\"number\", \"null\"], \"description\": \"Oven temperature in degrees Celsius as stated\"}, \"diet\": {\"type\": [\"string\", \"null\"], \"enum\": [\"vegan\", \"vegetarian\", \"gluten_free\", \"none\", null], \"description\": \"Diet label if the recipe states one\"}, \"author\": {\"type\": [\"string\", \"null\"], \"description\": \"Recipe author\"}}, \"required\": [\"recipe_name\", \"servings\", \"prep_time_minutes\", \"cook_time_minutes\", \"ingredients\", \"oven_temperature_celsius\", \"diet\", \"author\"], \"additionalProperties\": false}\n```\n\nInput:\n밤톨이 간식연구소 · 노점 메뉴개발팀\n레시피 카드 RT-2O25-l047-B (l인 l카드 용)\n등록일 2025.10.06 | 검수 노재문 | 작성 곽미선\n\n■ 노점식 감자빵 ■\n완성분량: 8개분\n\n준비시간 40분 | 굽기(오븐) 15분 | 총 소요시간 1시간 35분 (발효 40분 포함)\n\n재 료\n- 으깬 밤감자 300 g\n- 강력분 250 g\n- 설탕 40 g\n- 소금 3 g\n- 인스턴트 드라이 이스트 5 g\n- 우유 150 ml\n- 무염버터 30 g\n- 달걀 1 개\n- 슈가파우더 약간 (마무리용)\n\n만 드는 법\n1) 우유를 35도 정도로 데워 이스트를 개어 5분 둔다.\n2) 볼에 으깬 감자, 강력분, 설탕, 소금을 섞고 이스트우유와 달걀을 넣어 반죽한다.\n3) 무염버터를 넣어 매끈해질 때까지 치대고 둥글려 40분 발효시킨다.\n4) 8등분해 둥글린 뒤 10분 중간발효.\n5) O븐 200°C로 예열해 중단에서 15분 구운다.\n6) 식힘망에서 식힌 후 슈가파우더를 뿌려 완성.\n\n※ 야외 장사용 2배 판(2025.09.20 등록, RT-2O25-lOll-A): 감자 600 g, 강력분 500 g, 우유 300 ml, 16개분. 이 카드는 1배 기준임.\n\n--- 하단 ---\n밤톨이 간식연구소\n대전광역시 서구 달빛로3길 41, 2층\n문의 070-4632-1905 | menu@bamtoli.example | www.bamtoli.example\n본 카드는 매장 내부 교육용이며 무단 복제할 수 없습니다."
+}
+],
+[
+{
+"role": "user",
+"content": "问题：老虎是夜行动物还是白天活动？\n"
+}
+],
+[
+{
+"role": "user",
+"content": "次の文章を読んで、その内容に適したタイトルを付けてください： 北陸新幹線は2024年春に福井県まで走るようになる予定です。\n新幹線がとまる福井駅の前では、観光のための建物をつくっています。ホームから見える屋上に、「フクイティタン」など7種類で9つの恐竜の像ができました。福井県は恐竜の化石がたくさん見つかっています。\n冬に海でとれる「越前がに」を食べている恐竜もいます。QRコードがついている像もあって、スマートフォンで動く恐竜を見ることができます。\nこの建物は来年10月にオープンします。福井市の人は「新幹線で来た人が楽しい気持ちになるように、かわいい恐竜をつくりました。福井がもっと有名になったらいいと思います」と話しています。\n"
+}
+]
+],
+"warm": "Use the Gulp task runner to automate the process of minimizing the CSS files and compressing the images within your project. In which ways can Gulp be utilized to efficiently perform these tasks?",
+"effort": "low"
+}

@@ -16,7 +16,8 @@ pre; mode 2: the identity) and the mixer's pre goes to pre_out (DeepSeek-V4.1 mo
    chunk_rows rb 128 at M = 1 / 6 / 40 / 130 (R 1 / 2 / 4, passes, 2 row blocks), with k_chunk's early launch, rows a
    warp chain forced to 8, rb 16 (rows not early) at M = 40; pf NB 1 / 2 and pf2 NB 4 + discard at M = 300; row ranges
    of the same buffers (absolute workspace rows / tickets): chunk_rows 37 + 54 rows, pf2 100 + 200 rows; kPrePrev: also
-   pre_in and pre_out as one buffer (chunk_rows M 6, pf2 M 300 — the in-place form a model may use)
+   pre_in and pre_out as one buffer (chunk_rows M 6, pf2 M 300 — the in-place form a model may use); kPrePrev +
+   kNormRounded (a library with pf3): pf3 NB 2 / NB 4 + discard at M 300, its row ranges and pre in place
 3. kPrePrev policies (a library with tail / stream_mean): the tail vs torch — post + collapse + norm (+ ol: the collapse
    before the norm; R' as in 1.), post alone, collapse alone — and vs the base's mode 3 bitwise (R', inp); stream_mean
    vs torch's bf16 mean over the streams (≤ 1 ulp) at a column offset of a wider row
@@ -27,6 +28,10 @@ pre; mode 2: the identity) and the mixer's pre goes to pre_out (DeepSeek-V4.1 mo
    the calls' µs off / on in alternating blocks: decode chunk_rows at 1 / 6 / 12 / 24 / 64 rows (with k_chunk's
    early launch, GLM's decode form, and without), the prefill pre, pf NB 2, pf2 NB 4 + discard and the layer-0 pre at
    M = 4096.
+--pf3 (DSV4.1 P4965 / P4966; with check 2 as it is): the prompt forms' µs at M 4096 in alternating blocks (5 a form, a
+   block = the median of 9 rounds; 4 mixers in turn) — mode 3: pf2 NB 4 + discard (the engine's boundary) vs pf3 NB 4
+   + discard and NB 2 + discard; modes 0 / 2: chunk_rows rb 16 (the engine's stored-R / layer-0 prompt form) vs pf2 /
+   pf3 NB 4 + discard
    --build: compile the binding only (no GPU work); --no-time: accepted (no timing runs without --time / --cpa)"""
 import argparse
 import os
@@ -44,6 +49,7 @@ ap = argparse.ArgumentParser()
 ap.add_argument("--fam", default="", help="the fixed policies (tests/bind/mhcfam): all or one of " + ", ".join(FAM))
 ap.add_argument("--time", action="store_true")
 ap.add_argument("--cpa", action="store_true", help="check 2 also with the cpa forms (== the base) and their µs off → on")
+ap.add_argument("--pf3", action="store_true", help="the prompt forms' µs at M 4096: pf2 vs pf3 (and chunk_rows rb 16)")
 ap.add_argument("--build", action="store_true", help="compile the binding only (no GPU work)")
 ap.add_argument("--no-time", action="store_true", help=argparse.SUPPRESS)
 a = ap.parse_args()
@@ -194,6 +200,17 @@ def policy_test(p):
         i, r = args_for(mode, out, R)
         return m.run(s, mode, arg, flags, h, i, r, post, comb, pre if pprev else pre.new_empty(0), ranges or [0, R.shape[0]])
 
+    def has_pf3():
+        if not (pprev and nround):
+            return False
+        x = inputs(1, 9)
+        try:
+            run(4, 3, 4, 0, mixers[0][0], *x)
+            return True
+        except RuntimeError:
+            print(f"[mhc] {tag}pf3: not in this library")
+            return False
+
     mixers = [mixer(s) for s in range(2)]
     h0, P0 = mixer(100, broadcast=True)
     HM = {0: mixers[1], 1: mixers[0], 2: (h0, P0), 3: mixers[0]}
@@ -234,6 +251,11 @@ def policy_test(p):
     if pprev:
         CASES += [("chunk_rows rb 128, pre in place", 1, 128, 3, 6, 0, None, True),
                   ("pf2 NB 4 + discard, pre in place", 3, 4, 1, 300, 0, None, True)]
+    if pprev and nround and has_pf3():
+        CASES += [("pf3 NB 2", 4, 2, 0, 300, 0, None, False),
+                  ("pf3 NB 4 + discard", 4, 4, 1, 300, 0, None, False),
+                  ("pf3 NB 4 + discard, rows 0+100, 100+200", 4, 4, 1, 300, 0, [0, 100, 100, 200], False),
+                  ("pf3 NB 4 + discard, pre in place", 4, 4, 1, 300, 0, None, True)]
     data = {M: inputs(M, 2 + M) for M in sorted({c[4] for c in CASES})}
     for cpa in ((False, True) if a.cpa else (False,)):  # (--cpa: every schedule also in its cpa form)
         m.cpa(cpa)
@@ -330,6 +352,29 @@ if a.cpa:  # the --time calls with the cpa forms off → on (the same mixers and
               f"[{min(us[1]):.2f} … {max(us[1]):.2f}] µs ({(md[1] / md[0] - 1) * 100:+.2f} %; "
               f"{'inside' if md[1] <= max(us[0]) else 'above'} the base's blocks)")
     m.cpa(False)
+elif a.pf3:  # P4965 / P4966: the prompt forms at M 4096, alternating blocks
+    hs = [mixer(1000 + i)[0] for i in range(4)]
+    M = 4096
+    print(f"[time] prompt forms at M {M}, µs a call: 4 mixers in turn, back to back; 5 alternating blocks a form, a block "
+          "= the median of 9 rounds; median block [lowest … highest block]; floor = the call's DRAM bytes at 237 GB/s")
+    Hh = D // 4
+    for mode, forms in ((3, (("pf2 NB 4 + discard", 3, 4, 1), ("pf3 NB 4 + discard", 4, 4, 1), ("pf3 NB 2 + discard", 4, 2, 1))),
+                        (0, (("chunk_rows rb 16", 1, 16, 1), ("pf2 NB 4 + discard", 3, 4, 1), ("pf3 NB 4 + discard", 4, 4, 1))),
+                        (2, (("chunk_rows rb 16", 1, 16, 1), ("pf2 NB 4 + discard", 3, 4, 1), ("pf3 NB 4 + discard", 4, 4, 1)))):
+        x = inputs(M, 4)
+        x = (*args_for(mode, x[0], x[1]), x[2], x[3], pre_of(x))
+        hh = [h0] if mode == 2 else hs
+        us = [[] for _ in forms]
+        for _ in range(5):
+            for i, (_, s, arg, flags) in enumerate(forms):
+                us[i].append(statistics.median(m.bench(s, mode, arg, flags, hh, *x, 9)))
+        rb = {3: 2 * D + 2 * D + 2 * Hh + 2 * Hh, 0: 2 * D + 2 * Hh, 2: 2 * Hh + 2 * D + 2 * Hh}[mode]  # R (+ R'), out / e, inp
+        fl = M * rb / 237e3
+        md0 = statistics.median(us[0])
+        for i, (name, *_r) in enumerate(forms):
+            md = statistics.median(us[i])
+            print(f"[time] mode {mode} {name:22s}: {md:9.2f} [{min(us[i]):.2f} … {max(us[i]):.2f}] µs · {md / fl:.2f}× floor "
+                  f"{fl:.0f}{'' if i == 0 else f' · {(md / md0 - 1) * 100:+.2f} % vs {forms[0][0]}'}")
 elif a.time:
     _, l2 = m.device()
     FN = 24 * D * (4 if fn_f32 else 2)

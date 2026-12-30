@@ -90,6 +90,28 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     for (int j = 0; j < 4; j++) a.suh[j] = reinterpret_cast<const half*>(suh.data_ptr()) + j * kOGroupIn;
     csa_attn(a, R(rows), int(rows.size(0)), true, P<float>(ws), size_t(ws.numel()) * 4, st());
   });
+  // P4962: the pair call (P4960's 64-head rows) — q0 / q1 the halves' q (row stride as given), xh0 / xh1 [4, rows,
+  // 4096] fp16 (the same layout), suh0 / suh1 [4, 4096], sink0 / sink1 [32]
+  m.def("attn_xh_pair", [](torch::Tensor q0, torch::Tensor q1, torch::Tensor staged, torch::Tensor ring,
+                           torch::Tensor comp, torch::Tensor idx, torch::Tensor cnt, torch::Tensor sink0,
+                           torch::Tensor sink1, torch::Tensor cs, torch::Tensor xh0, torch::Tensor xh1,
+                           torch::Tensor suh0, torch::Tensor suh1, torch::Tensor rows) {
+    CsaAttn a[2];
+    torch::Tensor q[2] = {q0, q1}, sk[2] = {sink0, sink1}, xh[2] = {xh0, xh1}, su[2] = {suh0, suh1};
+    for (int h = 0; h < 2; h++) {
+      a[h].q = P<bf16>(q[h]), a[h].ldq = q[h].stride(0), a[h].staged = P<uint8_t>(staged), a[h].ring = ring_of(ring);
+      a[h].comp = P<uint8_t>(comp), a[h].comp_stride = comp.numel() ? comp.stride(0) : 0;
+      a[h].idx = P<int>(idx), a[h].cnt = P<int>(cnt), a[h].ldi = idx.numel() ? int(idx.stride(0)) : kCsaListLd;
+      a[h].sink = P<float>(sk[h]), a[h].cs = P<float2>(cs), a[h].o = nullptr;
+      TORCH_CHECK(xh[h].is_contiguous() && xh[h].size(0) == 4 && xh[h].size(2) == kOGroupIn &&
+                  xh[h].scalar_type() == torch::kHalf, "xh");
+      TORCH_CHECK(su[h].is_contiguous() && su[h].size(0) == 4 && su[h].size(1) == kOGroupIn, "suh");
+      a[h].xh = reinterpret_cast<half*>(xh[h].data_ptr()), a[h].xh_gs = xh[h].stride(0);
+      for (int j = 0; j < 4; j++) a[h].suh[j] = reinterpret_cast<const half*>(su[h].data_ptr()) + j * kOGroupIn;
+    }
+    csa_attn_p4619_pair(a[0], a[1], R(rows), int(rows.size(0)), st());
+  });
+  m.def("idx_test_pfc", [](int form) { idx_test_pfc(form); });  // P4964's score kernel (0 k_score_d, 1 k_score)
   m.def("idx_q_prep", [](torch::Tensor qi, torch::Tensor wp, torch::Tensor rows, torch::Tensor cs, torch::Tensor q,
                          torch::Tensor w) {
     IdxQ iq;
@@ -112,13 +134,21 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   });
   m.def("idx_run", [run_of](int ratio, torch::Tensor keys, torch::Tensor q, torch::Tensor w, torch::Tensor rows,
                             torch::Tensor seqs, int max_pos, torch::Tensor cand, torch::Tensor blocks, torch::Tensor idx,
-                            torch::Tensor cnt, torch::Tensor ws, bool prefill) {
+                            torch::Tensor cnt, torch::Tensor ws, bool prefill, torch::Tensor qi, torch::Tensor wp,
+                            torch::Tensor cs, torch::Tensor test_L) {
     IdxRun a = run_of(ratio, keys, q, w, rows, seqs, max_pos, cand, blocks);
     a.idx = P<int>(idx), a.cnt = P<int>(cnt), a.prefill = prefill;
+    if (qi.defined() && qi.numel()) {  // the raw query inputs: idx_run prepares q itself (P4950: one launch)
+      a.qi = P<bf16>(qi), a.ldqi = qi.stride(0), a.wp = P<bf16>(wp), a.ldwp = wp.stride(0), a.cs = P<float2>(cs);
+    }
+    if (test_L.defined() && test_L.numel()) a.test_L = P<float>(test_L), a.test_ldl = int(test_L.stride(0));
     idx_run(a, int(rows.size(0)), P<uint8_t>(ws), size_t(ws.numel()), st());
   }, pybind11::arg("ratio"), pybind11::arg("keys"), pybind11::arg("q"), pybind11::arg("w"), pybind11::arg("rows"),
      pybind11::arg("seqs"), pybind11::arg("max_pos"), pybind11::arg("cand"), pybind11::arg("blocks"),
-     pybind11::arg("idx"), pybind11::arg("cnt"), pybind11::arg("ws"), pybind11::arg("prefill") = false);
+     pybind11::arg("idx"), pybind11::arg("cnt"), pybind11::arg("ws"), pybind11::arg("prefill") = false,
+     // (defaults: empty tensors — an undefined torch::Tensor default does not convert back from Python)
+     pybind11::arg("qi") = torch::empty({0}), pybind11::arg("wp") = torch::empty({0}), pybind11::arg("cs") = torch::empty({0}),
+     pybind11::arg("test_L") = torch::empty({0}));
   m.def("idx_scores", [run_of](int ratio, torch::Tensor keys, torch::Tensor q, torch::Tensor w, torch::Tensor rows,
                                int max_pos, torch::Tensor cand, int r0, int n, torch::Tensor L, torch::Tensor Lb,
                                torch::Tensor nc, bool prefill) {

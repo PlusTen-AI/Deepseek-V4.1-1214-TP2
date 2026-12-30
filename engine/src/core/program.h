@@ -57,7 +57,9 @@
 //          non-SP call then reads is all-gathered in place (one gather per run of SP ops, ≤ kAgMaxPieces buffers,
 //          ending a segment); a bf16 all-reduce whose result only SP ops read becomes a reduce-scatter (rank r's half
 //          gets the all-reduce's bytes) — an fp32 one too while its PColl::rs32 patch is on (P905). `own_first`: a row-wise non-SP op reading a gathered buffer runs on this
-//          rank's rows first, then — after the join — on the peer's.
+//          rank's rows first, then — after the join — on the peer's. `sp_own` (a patch): a kHeads / kCols op runs SP
+//          row-owned (every head of its rows, no partials' all-reduce); `sp_causal` (a patch): a causal op runs SP,
+//          its `causal_reads` gathered before it.
 // Concurrent rows (P530): decode_path() (step.h) picks the decode plan for decode-kind steps up to its rows; an op's
 // side placement also needs M ≤ its side_rows (its side-stream workspace).
 //
@@ -185,6 +187,8 @@ struct POp {
   // weights of the ops after it up to the second collective or point after it, budget PColl::window pf_at), e.g. a
   // world-1 step's attention core (no collectives: no prefetch otherwise) — −1 (default): none
   int pf_at = -1;
+  int pf_gate = 0;      // a patch id (patches.def; 0: none) the pf_at point also needs (off: no point there — the plans of
+                        // the base; plans are keyed by the patch state)
   // decode / verify side streams
   bool side = false;    // may run off the main chain
   int side_rows = 0;    // … only up to this many rows (0: any)
@@ -208,6 +212,21 @@ struct POp {
                            // each lane's call
   int sp_gate = 0;         // kRep with sp: a patch id (0: none) its sequence parallel also needs (off: the op runs every
                            // row of the lane, as one with sp false)
+  // sp_own (kHeads / kCols with sp): a patch id (0: none) — while it is on, the op may run sequence parallel as a kRep
+  // op does, row-owned: its call on this rank's part of a lane computes every head / every K part of those rows (the
+  // model's run sees a lane's own part: PCtx r0 = Lanes::own, n = Lanes::part), so its partials' all-reduce is not
+  // issued in such a plan and what it writes are SP halves (gathered where a non-SP op reads them). The eager, decode
+  // and non-SP lanes plans run it as declared (its collective issued). Default 0: no plan changes
+  int sp_own = 0;
+  // sp_causal (a causal op with sp): a patch id (0: none) — while it is on, the op may run sequence parallel: the
+  // buffers in causal_reads (read at rows before its own: e.g. a window's rows) are gathered before it as for a
+  // non-SP reader, every row up to its part's end joined; its other reads are its own rows. Default 0: causal ops
+  // never run SP
+  int sp_causal = 0;
+  std::vector<int> causal_reads;
+  bool prompt_none = false; // an op that does nothing in prompt steps (one run only in decode / verify, e.g. a side op of
+                            // a decode-only form): a lanes plan leaves its reads and writes out (no SP gather, join or
+                            // order for them) — its call still runs there (and does nothing). false: as before
 };
 
 struct PMode {

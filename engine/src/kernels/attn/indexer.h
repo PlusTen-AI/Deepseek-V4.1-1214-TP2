@@ -55,10 +55,21 @@ struct IdxRun {
   int* idx = nullptr;                // out: [M][kCsaListLd] entries ascending, −1 past cnt (csa.h CsaAttn idx)
   int* cnt = nullptr;                // out: [M]
   bool prefill = false;              // a prefill-kind call (the model's pf_): the prefill score form may run (P4613 idx_pf)
+  // the raw query inputs (idx_q_prep's arguments; qi null: the caller prepared q). Given, idx_run prepares the queries
+  // itself — P4950 idx_fuse's one-launch decode pass reads them directly (q not written), else idx_q_prep into q first
+  const bf16* qi = nullptr;
+  long ldqi = 0;
+  const bf16* wp = nullptr;
+  long ldwp = 0;
+  const float2* cs = nullptr;
+  float* test_L = nullptr;           // tests: P4950's fp32 scores [M][test_ldl] at the compact index (null: none)
+  int test_ldl = 0;
 };
 // workspace: the bytes a call of M rows at max_pos needs for a pass of `pass_rows` rows (the call's rank lists M·4 KiB +
 // pass_rows · its scores, block maxima and the selection trees' lists); idx_run takes the passes ws_bytes allows
 size_t idx_ws_bytes(int ratio, bool blocks, bool cand, int M, int max_pos, int pass_rows);
+// tests: P4964 idx_pf_cand's score kernel (0: k_score_d, 1: k_score's grid — the same scores)
+void idx_test_pfc(int form);
 void idx_run(const IdxRun& a, int M, void* ws, size_t ws_bytes, cudaStream_t s);
 
 // tests: the scores of one pass (rows r0 … r0 + rows − 1 of the call) into L [rows][ldl] (and Lb [rows][ldb] block

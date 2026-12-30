@@ -21,6 +21,9 @@ byte; ms per call.
          ms against the byte floor (237 GB/s).
   parts  the shared gate ‖ up as one lin_forward_parts call == two lin_forward calls at M 1 … 8192 (P115 off).
   deep   P777: decode 12-bit grids ≤ one CTA an SM, off == on at M 1 / 8 / 32 / 64; ms on at 1 / 8 / 32 (off: recorded).
+  ws     (--only ws) P781 lin12_ws (warp-specialized 256 × 128 tiles): == the current path (P098 with P900's table;
+         P778 / P779's GLU) at M 129 … 8192 — Hy4.1's split-1 lane shapes (qkva, ldown, shared down, idx.iq, dense gate),
+         the shared expert's GLU (split 2), odd shapes and planted exceptions; ms of WS_T's rows
   s2     (--only s2) P779 lin12_cl_sum (split 2) / P780 lin12_seq (splits 3+ forced): == the current path at M 300 / 2048 / 8192
          (GLU, bf16, add, fp32 shapes); ms: Hy4.1's GLU 768 × 3072 S 2 and idx.proj 144 × 3072 S 8 at 2048, router
          512 × 3072 S 4 at 1024.
@@ -42,8 +45,9 @@ ap.add_argument("--build", action="store_true")
 ap.add_argument("--no-time", action="store_true")
 ap.add_argument("--only", default="exc,split,add,addt,base,parts,deep,glu,bias")
 a = ap.parse_args()
-LM = ext.load("tune", ["src/kernels/linear/linear.cu", "src/core/weights.cc", "src/model/patches.cc"],
-              log="/tmp/build-tune.log")
+# --only ws: the library with its test forms (P781's knockouts: tests/bind/linear_tf.cu = linear.cu + PLUS_LIN_TEST_FORMS)
+LIN_SRC = "tests/bind/linear_tf.cu" if "ws" in a.only.split(",") else "src/kernels/linear/linear.cu"
+LM = ext.load("tune", [LIN_SRC, "src/core/weights.cc", "src/model/patches.cc"], log="/tmp/build-tune.log")
 if a.build:
     print("[lin12] built")
     sys.exit(0)
@@ -375,6 +379,71 @@ if "s2" in only:
             say(f"s2 {kind} {n}×{k} S {S} M {Mt}: " + " · ".join(r) + f" ms · floor {fl(Mt, n, k, 2 if kind == 'glu' else 1):.3f}")
     reset()
     LM.patch_set("lin12_split_pf", False)
+
+# ---- round 3 (--only ws): P781 lin12_ws --------------------------------------------------------------------------------
+# bits: every call P781 takes == the current path (P098 with P900's table; P778 / P779 for the GLU), the split-1 rule's
+# refusals forced; ms (--ws-time): the calls named, P781 against its own record (u1 / u3: results/runs/2026-12-30-hy41-r3
+# /pflin), the knockouts at ldown / shared.down
+# timed: P781's final code at the served calls (u7; P098's arm and the knockouts are in u1 — WS_CUR / WS_KO_ON off)
+WS_T = {"qkva": (8192,), "ldown": (1024, 2048, 8192), "shared.down": (2048, 8192), "shared.glu": (2048, 8192),
+        "idx.iq": (2048,), "dense.gate": (8192,)}
+WS_CUR, WS_KO_ON = False, False
+WS_KO = (("ko1 no MMA", 1), ("ko2 no copies", 2), ("ko4 no store", 4))
+if "ws" in only:
+    def ws(on, ko=0, gm=0):
+        LM.patch_set("lin12_ws", on)
+        LM.p781_test(ko, gm)
+
+    fl = lambda M, n, k: 2 * M * n * k / 103e12 * 1e3
+    # (name, n, k, split (0: the rule), kind, bit Ms)
+    CASES = (("qkva", 1600, 3072, 0, "bf16", (129, 300, 1024, 2048, 8192)),
+             ("ldown", 1536, 3072, 0, "bf16", (129, 300, 1024, 2048, 8192)),
+             ("shared.down", 3072, 768, 0, "bf16", (129, 300, 2048, 8192)),
+             ("shared.glu", 768, 3072, 0, "glu", (129, 300, 2048, 8192)),
+             ("idx.iq", 2048, 1024, 0, "bf16", (300, 2048)),
+             ("dense.gate", 6912, 3072, 0, "bf16", (300, 8192)),
+             ("odd", 1000, 512, 1, "bf16", (129, 300, 1000)),
+             ("odd glu", 1000, 512, 0, "glu", (129, 1000)),
+             ("exceptions", 1536, 3072, 0, "bf16", (300, 2048)),
+             ("exceptions glu", 768, 3072, 0, "glu", (300, 2048)))
+    for name, n, k, sp, kind, bms in CASES:
+        def wmat():
+            w = torch.randn(n, k) * 0.02
+            if name.startswith("exceptions"):  # 0.05 % of the values 2^-20 below: exception entries (P774 keeps it)
+                idx = torch.randperm(n * k)[: n * k // 2000]
+                w.view(-1)[idx] *= 2.0 ** -20
+            return w.bfloat16()
+        h = make(wmat(), ONLY, sp)
+        h2 = make(wmat(), ONLY, sp) if kind == "glu" else None
+        S = LM.info(h)[2]
+        x = x_of(k)
+        call = (lambda M: LM.run_glu(h, h2, x, M)) if kind == "glu" else (lambda M: run(h, x, M))
+        bad = []
+        for M in bms:
+            ws(False)
+            ref = call(M)
+            ws(True)
+            LM.p781_force(True)
+            if not same(call(M), ref):
+                bad.append(f"M {M}")
+            LM.p781_force(False)
+        ws(False)
+        check(f"ws {name} {n}×{k} S {S} {kind} == current", not bad,
+              f"M {' / '.join(map(str, bms))}" + (" — differs: " + ", ".join(bad) if bad else ""))
+        if not a.no_time:
+            for M in WS_T.get(name, ()):
+                bench = ((lambda: min(LM.bench_glu(h, h2, x, M, 20) for _ in range(3))) if kind == "glu"
+                         else (lambda: ms([[h]], x, M)))
+                r = []
+                for lab, on, ko in ([("current", False, 0)] if WS_CUR else []) + [("ws", True, 0)] + (
+                        [(l_, True, k_) for l_, k_ in WS_KO] if WS_KO_ON and name in ("ldown", "shared.down") else []):
+                    ws(on, ko)
+                    r.append(f"{lab} {bench():.4f}")
+                ws(False)
+                say(f"ws {name} {n}×{k} S {S} {kind} M {M}: " + " · ".join(r) +
+                    f" ms · floor {fl(M, n, k) * (2 if kind == 'glu' else 1):.4f}")
+        del x
+    ws(False)
 
 say(f"{'all ok' if not fails else 'FAILED: ' + ', '.join(fails)}")
 sys.exit(1 if fails else 0)

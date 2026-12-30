@@ -87,6 +87,21 @@ Exl3Lin load_exl3(const Weights& w, const std::string& k, int in, int out, std::
   bytes += double(tb) + 2.0 * (L.in + L.out);
   return L;
 }
+// P4992: the output columns [c0, c0 + nc) of w as their own linear — per k-tile row a run of nc / 16 tiles (16·bits
+// int16 each) copied into [in/16, nc/16, 16·bits]; svh a pointer into w's, suh w's (exl3_dense.h "TP slices")
+Exl3Lin cols_copy(const Exl3Lin& w, int c0, int nc, std::vector<void*>& allocs, cudaStream_t s) {
+  if (c0 < 0 || nc <= 0 || c0 % 128 || nc % 128 || c0 + nc > w.out) qlog::fail("dspark", "columns %d + %d of %d", c0, nc, w.out);
+  Exl3Lin x = w;
+  const size_t tb = size_t(16) * w.bits * 2;  // one 16 × 16 tile's bytes
+  void* t = nullptr;
+  CUDA_CHECK(cudaMalloc(&t, size_t(w.in / 16) * size_t(nc / 16) * tb));
+  allocs.push_back(t);
+  CUDA_CHECK(cudaMemcpy2DAsync(t, size_t(nc / 16) * tb, reinterpret_cast<const char*>(w.trellis) + size_t(c0 / 16) * tb,
+                               size_t(w.out / 16) * tb, size_t(nc / 16) * tb, size_t(w.in / 16), cudaMemcpyDeviceToDevice, s));
+  CUDA_CHECK(cudaStreamSynchronize(s));
+  x.out = nc, x.trellis = static_cast<const uint16_t*>(t), x.svh = w.svh + c0;
+  return x;
+}
 // an input slice [k0, k0 + n) of w (the in/16 tile rows of a k block are contiguous: a pointer offset)
 Exl3Lin in_slice(const Exl3Lin& w, int k0, int n) {
   Exl3Lin p = w;
@@ -99,6 +114,9 @@ Exl3Lin in_slice(const Exl3Lin& w, int k0, int n) {
 }  // namespace
 
 DsvDraft::~DsvDraft() {
+  if (pfs_) cudaStreamSynchronize(pfs_), cudaStreamDestroy(pfs_);
+  for (cudaEvent_t e : pfe_)
+    if (e) cudaEventDestroy(e);
   for (auto& st : st_) dsp_mhc_free(st.ma), dsp_mhc_free(st.mf);
   if (msc_) moe_scratch_free(msc_);
   for (void* p : allocs_) cudaFree(p);
@@ -146,6 +164,14 @@ void DsvDraft::load(const Weights& w, const Init& in, const Hooks& hk, cudaStrea
   {
     const Exl3Lin mp = load_exl3(w, "mtp.0.main_proj", kMainIn, kHidden, allocs_, s, B);
     mp_[0] = in_slice(mp, 0, kMainHalf), mp_[1] = in_slice(mp, kMainHalf, kMainHalf);
+    if (patch::on(patch::mp_split) && in.world == kWorld) {  // P4992: this rank's columns (the whole's k split: its chains)
+      constexpr int nh = kHidden / kWorld;
+      if (exl3_split(kMainHalf, nh) != exl3_split(kMainHalf, kHidden))
+        qlog::fail("dspark", "P4992: main_proj's column half would take another k split (%d vs %d)",
+                   exl3_split(kMainHalf, nh), exl3_split(kMainHalf, kHidden));
+      for (int h = 0; h < 2; h++) mph_[h] = cols_copy(mp_[h], r * nh, nh, allocs_, s);
+      B += double(kMainIn) * nh * mp.bits / 8;
+    }
   }
   main_norm_ = static_cast<bf16*>(dev_bytes(w, "mtp.0.main_norm.weight", kHidden * 2, allocs_, s));
   norm_ = static_cast<bf16*>(dev_bytes(w, "mtp.2.norm.weight", kHidden * 2, allocs_, s));
@@ -214,7 +240,13 @@ void DsvDraft::load(const Weights& w, const Init& in, const Hooks& hk, cudaStrea
     wsb = std::max(wsb, exl3_ws_bytes(st.wkv, std::max(M, K)));
   }
   for (const Exl3Lin& l : mp_) wsb = std::max(wsb, exl3_ws_bytes(l, K));
+  for (const Exl3Lin& l : mph_)
+    if (l.trellis) wsb = std::max(wsb, exl3_ws_bytes(l, K));
   ws_ = dalloc<uint8_t>(wsb, allocs_), ws_bytes_ = wsb;
+  {  // P4994: the prefetch stream (any priority: it only touches L2) and its events
+    CUDA_CHECK(cudaStreamCreateWithFlags(&pfs_, cudaStreamNonBlocking));
+    for (cudaEvent_t& e : pfe_) CUDA_CHECK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
+  }
   msc_ = moe_scratch(MoeCfg{kDrExperts, kDrTopK, in.moe_split, r}, M);
   dsp_mhc_reserve(M);
   exl3_init();
@@ -285,19 +317,59 @@ void DsvDraft::ctx_dev(const bf16* mh, long ld, int K, const int* pos, const int
   const int P = std::max(1, in_.ctx_rows);
   for (int k0 = 0; k0 < K; k0 += P) {
     const int n = std::min(P, K - k0);
-    // main_proj's input range rule (dspark.h dsp_main_in): one k a row over the whole 15,360 (both halves)
-    dsp_main_in(mh + size_t(k0) * ld, ld, n, kMainIn, mxs_, kMainIn, mrs_, s);
-    lin(mp_[0], mxs_, n, kMainIn, mpo_, s);
-    lin(mp_[1], mxs_ + kMainHalf, n, kMainIn, mpo_, s, true);
-    // main_x = main_norm(main_proj(x / 2^k) · 2^k) (main_proj's output read as bf16)
-    dsp_rms_f32(mpo_, kHidden, n, kHidden, main_norm_, mx_, kHidden, s, mrs_);
-    for (const Stage& st : st_) {
-      lin(st.wkv, mx_, n, kHidden, ckv_, kHeadDim, s);
-      dsp_rms(ckv_, kHeadDim, n, kHeadDim, st.kv_norm, ckvn_, kHeadDim, s);
-      dsp_kv_ring(ckvn_, kHeadDim, n, pos + k0, slot + k0, inv_, st.ring, s);
-    }
+    ctx_mp(mh + size_t(k0) * ld, ld, n, s);
+    if (mp_split()) ctx_gather(*comm_, n, s, false);  // (P4992: the other rank's columns)
+    ctx_rest(n, pos + k0, slot + k0, s);
   }
   chk(s, "draft.ctx", __LINE__);
+}
+
+bool DsvDraft::mp_split() const { return mph_[0].trellis && in_.world > 1 && patch::on(patch::mp_split); }
+
+void DsvDraft::ctx_mp(const bf16* mh, long ld, int n, cudaStream_t s) {
+  if (n > std::max(1, in_.ctx_rows)) qlog::fail("dspark", "ctx_mp: %d rows (a piece is at most %d)", n, in_.ctx_rows);
+  // main_proj's input range rule (dspark.h dsp_main_in): one k a row over the whole 15,360 (both halves)
+  dsp_main_in(mh, ld, n, kMainIn, mxs_, kMainIn, mrs_, s);
+  if (mp_split()) {  // P4992: this rank's columns of both K halves, into their place of the [n][5120] rows
+    float* y = mpo_ + size_t(in_.rank) * (kHidden / kWorld);
+    exl3_linear(mph_[0], kExl3Dec, mxs_, n, kMainIn, y, s, ws_, kHidden);
+    exl3_linear_acc(mph_[1], kExl3Dec, mxs_ + kMainHalf, n, kMainIn, y, s, ws_, kHidden);
+    return;
+  }
+  lin(mp_[0], mxs_, n, kMainIn, mpo_, s);
+  lin(mp_[1], mxs_ + kMainHalf, n, kMainIn, mpo_, s, true);
+}
+
+int DsvDraft::ctx_gather(PComm& pc, int n, cudaStream_t s, bool async) {
+  if (!mp_split() || n <= 0) return -1;
+  const long long rb = (long long)kHidden * 4, hb = rb / kWorld;  // a row · a rank's columns of it (fp32)
+  const AgPiece p{mpo_ + size_t(in_.rank) * (kHidden / kWorld), mpo_, rb, rb, 0, hb, int(hb)};
+  return pc.gather_rows(&p, 1, n, s, async);
+}
+
+void DsvDraft::ctx_rest(int n, const int* pos, const int* slot, cudaStream_t s) {
+  // main_x = main_norm(main_proj(x / 2^k) · 2^k) (main_proj's output read as bf16)
+  dsp_rms_f32(mpo_, kHidden, n, kHidden, main_norm_, mx_, kHidden, s, mrs_);
+  for (const Stage& st : st_) {
+    lin(st.wkv, mx_, n, kHidden, ckv_, kHeadDim, s);
+    dsp_rms(ckv_, kHeadDim, n, kHeadDim, st.kv_norm, ckvn_, kHeadDim, s);
+    dsp_kv_ring(ckvn_, kHeadDim, n, pos, slot, inv_, st.ring, s);
+  }
+}
+
+// P4994: the ranges into L2 on pfs_ after s's work so far (paced: P350's defaults 16 MiB, 3 µs, 230 GB/s)
+void DsvDraft::pf(const L2Range* r, int n, cudaStream_t s) {
+  if (!pf_on_ || !pfs_ || n <= 0) return;
+  CUDA_CHECK(cudaEventRecord(pfe_[0], s));
+  CUDA_CHECK(cudaStreamWaitEvent(pfs_, pfe_[0], 0));
+  l2_prefetch(r, n, size_t(16) << 20, 3000, 230.0, pfs_);
+  pf_open_ = true;
+}
+void DsvDraft::pf_join(cudaStream_t s) {
+  if (!pf_open_) return;
+  CUDA_CHECK(cudaEventRecord(pfe_[1], pfs_));
+  CUDA_CHECK(cudaStreamWaitEvent(s, pfe_[1], 0));
+  pf_open_ = false;
 }
 
 void DsvDraft::ctx(const bf16* mh, long ld, const std::vector<int>& pos, const std::vector<int>& slot, cudaStream_t s) {
@@ -324,6 +396,12 @@ void DsvDraft::attention(Stage& st, int M, cudaStream_t s) {
   dsp_rms(kv_, kHeadDim, M, kHeadDim, st.kv_norm, kvn_, kHeadDim, s);
   dsp_kv_block(kvn_, M, rows_, inv_, kb_, s);
   chk(s, "draft.attn.q", __LINE__);
+  if (pf_on_) {  // P4994: wo_a + wo_b while the core runs
+    L2Range r[kOGroupsR + 1];
+    for (int g = 0; g < kOGroupsR; g++) r[g] = {st.wo_a[g].trellis, size_t(st.wo_a[g].in) * st.wo_a[g].out * st.wo_a[g].bits / 8};
+    r[kOGroupsR] = {st.wo_b.trellis, size_t(st.wo_b.in) * st.wo_b.out * st.wo_b.bits / 8};
+    pf(r, kOGroupsR + 1, s);
+  }
   dsp_attn(q_, kb_, rows_, M, st.ring, st.sink, inv_, o_, s);
   chk(s, "draft.attn.core", __LINE__);
   Exl3Call oc[kOGroupsR];  // wo_a per group: o's 8 heads of group g → 1024 (bf16, model.py's einsum); P1320 one call
@@ -333,12 +411,20 @@ void DsvDraft::attention(Stage& st, int M, cudaStream_t s) {
     for (const Exl3Call& e : oc) lin(*e.w, e.x, M, kQR, e.y, kOLoraR, s);
   lin(st.wo_b, oa_, M, kOLoraR, acc_, s);  // this rank's partial (its 4 groups)
   chk(s, "draft.attn.o", __LINE__);
+  if (pf_on_) {  // P4994: under the all-reduce — the FFN mixer's fn, the shared expert, the router
+    const L2Range r[5] = {{st.mf.fnq, size_t(kHcMix) * kHcDim * 4},
+                          {st.sh1.trellis, size_t(st.sh1.in) * st.sh1.out * st.sh1.bits / 8},
+                          {st.sh3.trellis, size_t(st.sh3.in) * st.sh3.out * st.sh3.bits / 8},
+                          {st.sh2.trellis, size_t(st.sh2.in) * st.sh2.out * st.sh2.bits / 8},
+                          {st.moe.router, size_t(kDrExperts) * kHidden * 2}};
+    pf(r, 5, s);
+  }
   ar(acc_, size_t(M) * kHidden, s);
   chk(s, "draft.coll", __LINE__);
   dsp_to_bf16(acc_, size_t(M) * kHidden, ao_, s);
 }
 
-void DsvDraft::ffn(Stage& st, int M, cudaStream_t s) {
+void DsvDraft::ffn(Stage& st, const Stage* next, int M, cudaStream_t s) {
   const Exl3Call gc[2] = {{&st.sh1, inp_, kHidden, g_, kSharedInterR}, {&st.sh3, inp_, kHidden, u_, kSharedInterR}};
   if (!exl3_linear_n(gc, 2, kExl3Dec, M, s, ws_))  // P1320: w1 + w3 as one call (same bits)
     for (const Exl3Call& e : gc) lin(*e.w, e.x, M, kHidden, e.y, kSharedInterR, s);
@@ -347,6 +433,21 @@ void DsvDraft::ffn(Stage& st, int M, cudaStream_t s) {
   chk(s, "draft.shared", __LINE__);
   moe_forward(st.moe, msc_, inp_, nullptr, M, true, sh_, true, kHidden, acc_, true, kHidden, s);
   chk(s, "draft.moe", __LINE__);
+  if (pf_on_) {  // P4994: under the all-reduce — the next stage's mixer fn, wq_a, wkv, wq_b; after the last the head
+    if (next) {
+      const L2Range r[4] = {{next->ma.fnq, size_t(kHcMix) * kHcDim * 4},
+                            {next->wq_a.trellis, size_t(next->wq_a.in) * next->wq_a.out * next->wq_a.bits / 8},
+                            {next->wkv.trellis, size_t(next->wkv.in) * next->wkv.out * next->wkv.bits / 8},
+                            {next->wq_b.trellis, size_t(next->wq_b.in) * next->wq_b.out * next->wq_b.bits / 8}};
+      pf(r, 4, s);
+    } else if (h2_ok_ && h2_.code) {
+      const L2Range r{h2_.code, dsp_h2_code_bytes(kVocabR)};
+      pf(&r, 1, s);
+    } else if (in_.head_w) {
+      const L2Range r{in_.head_w->trellis, size_t(in_.head_w->in) * in_.head_w->out * in_.head_w->bits / 8};
+      pf(&r, 1, s);
+    }
+  }
   ar(acc_, size_t(M) * kHidden, s);
   chk(s, "draft.coll", __LINE__);
   dsp_to_bf16(acc_, size_t(M) * kHidden, ao_, s);
@@ -399,6 +500,7 @@ void DsvDraft::draft(const std::vector<SpecSeq*>& all, Spec* sp, long max_pos, c
   CUDA_CHECK(cudaMemcpyAsync(prevs_, din_.at(2), size_t(M) * 4, cudaMemcpyDeviceToDevice, s));
   chk(s, "draft.in", __LINE__);
   // stages
+  pf_on_ = patch::on(patch::dsp_l2pf);  // P4994 (this call)
   dsp_embed(ids_, M, embed_, kHidden, x_, s);
   dsp_mhc_first(st_[0].ma, x_, R_, M, post_, comb_, inp_, pre_, s);
   chk(s, "draft.hc", __LINE__);
@@ -407,7 +509,7 @@ void DsvDraft::draft(const std::vector<SpecSeq*>& all, Spec* sp, long max_pos, c
     attention(st, M, s);
     dsp_mhc_mid(st.mf, ao_, R_, M, post_, comb_, inp_, pre_, s);
     chk(s, "draft.hc", __LINE__);
-    ffn(st, M, s);
+    ffn(st, i + 1 < kDrStages ? &st_[i + 1] : nullptr, M, s);
     if (i + 1 < kDrStages) dsp_mhc_mid(st_[i + 1].ma, ao_, R_, M, post_, comb_, inp_, pre_, s);
     else dsp_mhc_tail(R_, ao_, post_, comb_, pre_, norm_, inp_, ol_, M, s);
     chk(s, "draft.hc", __LINE__);
@@ -426,6 +528,7 @@ void DsvDraft::draft(const std::vector<SpecSeq*>& all, Spec* sp, long max_pos, c
   } else {
     hk_.head(inp_, M, base_, s);  // this rank's half [M][kVocabR]
   }
+  pf_join(s);  // (P4994: nothing past the head is prefetched)
   chk(s, "draft.head", __LINE__);
   // the Markov chain: step i over every sequence's row i (rows b·5 + i of base_). P3311: odd steps read the Markov rows
   // from the last down (L2 keeps what the step before read last); P3312: the bias and the draw's part rec in one pass
@@ -569,6 +672,16 @@ class DsparkSeam final : public DraftIface {
     if (n > max_rows_) qlog::fail("dspark", "ctx of %d rows (at most %d)", n, max_rows_);
     glue::pos_slot(rows, n, pos_, slot_, s);
     d_.ctx_dev(mh, 3L * kHidden, n, pos_, slot_, s);
+  }
+  void ctx_mp(const bf16* mh, const CsaRow* rows, int n, cudaStream_t s) override {  // (P4991)
+    if (n <= 0) return;
+    if (n > max_rows_) qlog::fail("dspark", "ctx_mp of %d rows (at most %d)", n, max_rows_);
+    glue::pos_slot(rows, n, pos_, slot_, s);
+    d_.ctx_mp(mh, 3L * kHidden, n, s);
+  }
+  int ctx_gather(PComm& pc, int n, cudaStream_t s, bool async) override { return d_.ctx_gather(pc, n, s, async); }
+  void ctx_rest(int n, cudaStream_t s) override {
+    if (n > 0) d_.ctx_rest(n, pos_, slot_, s);
   }
   void draft(const std::vector<SpecSeq*>& q, Spec* sp, long max_pos, cudaStream_t s) override {
     d_.draft(q, sp, max_pos, s);

@@ -75,6 +75,19 @@
 // destination is no longer read by earlier work) → data WRITEs + flag WRITEs → the proxy waits for the WRITEs'
 // completions and stores `sent`; the stream waits for the peer's flags (and for `sent` when a source is in a region:
 // reusable then). The same bytes land where the receiver reads them.
+// P760 ar_zc — the fp32 all-reduce of a partial that its producer wrote into a zero-copy region (zc_alloc), its sum
+// taken by its reader: no staging copy, no add pass, no separate conversion. A call of rows [M] × N fp32 laid out as
+// `parts` column blocks [parts][M][N / parts] (parts 1: [M][N]); its chunks (≤ 16 KiB of data a chunk, rails
+// alternating) are rung part by part — zar_post(part) for parts 0 … parts − 2 (a 1-thread kernel: the NIC reads the
+// partial where it lies, a doorbell with the region's offset; the proxy's data WRITE + flag WRITE as for a fused
+// all-reduce, into the peer's staging recv[p]), zar_take rings the last part itself, then each block waits for its
+// chunk's flag and writes y[m][c] = bf16(own + peer) (and / or the fp32 sum) at the row-major place of (m, c). The add is
+// all_reduce_f32's fp32 add (commutative: both ranks the same bits), the rounding f32_to_bf16's (round to nearest even):
+// the same bits as all_reduce_f32 followed by f32_to_bf16. One call in flight, as every call: nothing else on this
+// transport between a call's first post and its take (Comm checks). The partial must not be rewritten before a later
+// call has completed on this rank (the peer starts a call only after it has taken the previous one — so by then this
+// rank's partial has been read): e.g. two regions' slots alternating between consecutive calls. Small calls only
+// (≤ the staging, ≤ 64 chunks). The caller picks the call (no patch is read here); calls nobody makes change nothing.
 #pragma once
 #include <cuda_runtime.h>
 
@@ -129,6 +142,12 @@ class RdmaAR final : public Transport {  // "pair": world 2 (core/transport.h)
   bool rows_call(bf16* buf, int M, int ld, int wl, cudaStream_t s,
                  const std::function<void(const ArRowsDesc&, cudaStream_t)>& launch) override;
   void tune_rows(int kb);  // tests: rows_call's chunk KiB (> 0)
+  // P760 (above): own [M · N] fp32 inside one zc_alloc region, 16-byte aligned, N a multiple of 4 · parts, the call
+  // within the staging and 64 chunks — then true (both ranks decide alike: the same regions, sizes and staging)
+  bool zar_ok(const float* own, int M, int N, int parts) const;
+  void zar_post(const float* own, int M, int N, int parts, int part, cudaStream_t s);  // parts ≥ 2: part < parts − 1
+  // y [M][ldy] bf16 and / or y32 [M][ldy32] fp32 (null: not written)
+  void zar_take(const float* own, int M, int N, int parts, bf16* y, long ldy, float* y32, long ldy32, cudaStream_t s);
   int rails() const override;
   size_t max_elems() const override;
   // the stall watch: calls issued (host), the call the proxy follows, the last doorbell this GPU rang and the last flag

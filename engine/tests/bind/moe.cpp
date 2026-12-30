@@ -121,6 +121,16 @@ void combine_into(int s, torch::Tensor ids, torch::Tensor add, torch::Tensor out
   ns::moe_combine(g_w[s], g_s[s], P<int>(ids), int(ids.size(0)), add.numel() ? add.data_ptr() : nullptr, af,
                   ns::kMoeH, out.data_ptr(), of, ns::kMoeH, cur());
 }
+// P4944: experts + combine as one call (moe_experts_comb: the fold when it applies) — out / add as combine_into's
+void experts_comb_into(int s, torch::Tensor y, torch::Tensor ids, torch::Tensor wts, bool dec, torch::Tensor add,
+                       torch::Tensor out) {
+  sl(s), chk(y), chk(ids), chk(wts), chk(out);
+  const bool of = out.dtype() == torch::kFloat32, af = add.numel() && add.dtype() == torch::kFloat32;
+  if (add.numel()) chk(add);
+  ns::moe_experts_comb(g_w[s], g_s[s], P<ns::bf16>(y), P<int>(ids), P<float>(wts), int(y.size(0)), dec,
+                       add.numel() ? add.data_ptr() : nullptr, af, ns::kMoeH, out.data_ptr(), of, ns::kMoeH, cur());
+}
+bool comb_folds(int s, int T, bool dec) { return ns::moe_comb_folds(g_w[sl(s)], T, dec); }
 void forward_into(int s, torch::Tensor y, torch::Tensor img, bool dec, torch::Tensor out) {
   sl(s), chk(y), chk(out);
   ns::moe_forward(g_w[s], g_s[s], P<ns::bf16>(y), img_ptr(img), int(y.size(0)), dec, nullptr, false, ns::kMoeH,
@@ -258,6 +268,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("plan_ids", &plan_ids);
   m.def("experts", &experts);
   m.def("combine_into", &combine_into);
+  m.def("experts_comb_into", &experts_comb_into);
+  m.def("comb_folds", &comb_folds);
   m.def("forward_into", &forward_into);
   m.def("logits", &logits);
   m.def("info", &info);
@@ -286,5 +298,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("route_mask", [](int mask, int r2min) { ns::moe_test_route(mask, r2min); });
   m.def("read_pattern", [](int s, int T, bool up) { ns::moe_read_pattern(g_w[sl(s)], g_s[s], T, up, cur()); });
   m.def("ko_pf", [](int up, int dn) { ns::moe_test_ko_pf(up, dn); });
+  m.def("xh_ext", [](torch::Tensor t, int64_t rows) {  // P4970 tests: an empty tensor = the dq region again
+    if (t.numel()) chk(t);
+    ns::moe_test_xh(t.numel() ? t.data_ptr() : nullptr, long(rows));
+  });
   m.def("q_words", [](int ni, int k2) { return ns::moe_q_words(ni, k2); });
 }

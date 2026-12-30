@@ -23,6 +23,7 @@
 
 void comm_test_stream(const void* src, size_t bytes, void* dst, cudaStream_t s);  // tests/comm_k.cu
 void comm_test_ping(unsigned long long* a, const unsigned long long* b, int n, unsigned long long* out, cudaStream_t s);
+void comm_test_f2b(const float* a, size_t n, void* out, cudaStream_t s);  // tests/comm_k.cu: f32_to_bf16's kernel
 
 namespace {
 std::unique_ptr<PLUS_NS::Comm> C;
@@ -251,6 +252,64 @@ double ping(int n) {
   cudaFreeHost(h);
   return double(ns) / n;
 }
+// ---- P760 ar_zc (core/comm.h): zero-copy rows, the posted all-reduce with its take ----------------------------------
+// n fp32 in a zc_alloc region (both ranks, the same sizes in the same order; freed at close) — empty if none
+torch::Tensor zc_tensor(int64_t n) {
+  void* p = C->zc_alloc(size_t(n) * 4);
+  if (!p) return torch::empty({0}, torch::dtype(torch::kFloat32).device(torch::kCUDA));
+  return torch::from_blob(p, {n}, [](void*) {}, torch::dtype(torch::kFloat32).device(torch::kCUDA));
+}
+bool zar_ok(torch::Tensor own, int M, int N, int parts) { return C->zar_ok(own.data_ptr<float>(), M, N, parts); }
+// own [M·N] as [parts][M][N/parts] → y [M][ldy] bf16 (and y32 [M][ldy32] fp32 when not empty): the posts, then the take;
+// pre_bytes > 0: the weight-stream stand-in over pre_bytes / parts before each part (a producer's column blocks)
+void zar_raw(const float* own, int M, int N, int parts, PLUS_NS::bf16* y, long ldy, float* y32, long ldy32,
+             int64_t pre_bytes, void* pre_src, cudaStream_t s) {
+  for (int p = 0; p < parts; p++) {
+    if (pre_bytes > 0) comm_test_stream(pre_src, size_t(pre_bytes / parts) & ~size_t(15), y, s);
+    if (p + 1 < parts) C->zar_post(own, M, N, parts, p, s);
+  }
+  C->zar_take(own, M, N, parts, y, ldy, y32, ldy32, s);
+}
+void zar(torch::Tensor own, int M, int N, int parts, torch::Tensor y, torch::Tensor y32) {
+  zar_raw(own.data_ptr<float>(), M, N, parts, reinterpret_cast<PLUS_NS::bf16*>(y.data_ptr()), long(y.stride(0)),
+          y32.numel() ? y32.data_ptr<float>() : nullptr, y32.numel() ? long(y32.stride(0)) : 0, 0, nullptr, cur());
+}
+// P708: a graph launch that ran k transport calls (the graph cache's report; tests that replay their own graphs)
+void replayed(int64_t k) { C->rdma_ar()->replayed((unsigned long long)k); }
+// µs per iteration (median, best), each behind the weight-stream stand-in of pre_bytes (split in `parts` column blocks
+// for the zero-copy forms): mode 0 — all_reduce_f32 of the rows then f32_to_bf16's kernel (the base); 1 — the P760
+// call (posts between the column blocks, the take). M × N fp32 rows; own: a zc tensor of ≥ M·N
+std::vector<double> time_zar(torch::Tensor own, int M, int N, int parts, int mode, int iters, int reps, int64_t pre_bytes) {
+  auto base = torch::zeros({int64_t(M) * N}, torch::dtype(torch::kFloat32).device(torch::kCUDA));
+  auto y = torch::zeros({M, N}, torch::dtype(torch::kBFloat16).device(torch::kCUDA));
+  std::vector<torch::Tensor> rot;
+  for (int i = 0; i < 8; i++) rot.push_back(torch::ones({std::max<int64_t>(pre_bytes, 16)}, torch::dtype(torch::kUInt8).device(torch::kCUDA)));
+  CUDA_CHECK(cudaDeviceSynchronize());
+  const cudaStream_t s = cur();
+  std::vector<double> ts;
+  for (int rep = 0; rep < reps + 1; rep++) {
+    C->barrier(s);
+    CUDA_CHECK(cudaEventRecord(E0, s));
+    for (int i = 0; i < iters; i++) {
+      void* src = rot[i % 8].data_ptr();
+      auto* yb = reinterpret_cast<PLUS_NS::bf16*>(y.data_ptr());
+      if (mode == 0) {
+        if (pre_bytes > 0) comm_test_stream(src, size_t(pre_bytes) & ~size_t(15), y.data_ptr(), s);
+        C->all_reduce_f32(base.data_ptr<float>(), size_t(M) * N, s);
+        comm_test_f2b(base.data_ptr<float>(), size_t(M) * N, y.data_ptr(), s);
+      } else {
+        zar_raw(own.data_ptr<float>(), M, N, parts, yb, N, nullptr, 0, pre_bytes, src, s);
+      }
+    }
+    CUDA_CHECK(cudaEventRecord(E1, s));
+    CUDA_CHECK(cudaEventSynchronize(E1));
+    float ms;
+    CUDA_CHECK(cudaEventElapsedTime(&ms, E0, E1));
+    if (rep) ts.push_back(ms * 1000.0 / iters);
+  }
+  std::sort(ts.begin(), ts.end());
+  return {ts[ts.size() / 2], ts.front()};
+}
 // the stand-in alone (pre_bytes) — the baseline the two above add to
 std::vector<double> time_pre(int64_t pre_bytes, int iters, int reps) {
   auto t = torch::zeros({16}, torch::dtype(torch::kUInt8).device(torch::kCUDA));
@@ -283,4 +342,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("ping", &ping);
   m.def("probe_ar", &probe_ar);
   m.def("probe_ag", &probe_ag);
+  m.def("zc_tensor", &zc_tensor);
+  m.def("zar_ok", &zar_ok);
+  m.def("zar", &zar);
+  m.def("replayed", &replayed);
+  m.def("time_zar", &time_zar);
 }

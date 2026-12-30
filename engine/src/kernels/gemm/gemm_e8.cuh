@@ -206,6 +206,10 @@ void launch(const GemmLin& L, const Args& a, cudaStream_t s) {
 #include "kernels/gemm/gemm_e8_ops.cuh"
 #include "kernels/gemm/gemm_e8_dec.cuh"
 #include "kernels/gemm/gemm_e8_pf.cuh"
+#ifndef PLUS_GEMM_E8WS_TEST_FORMS  // (the test TU: P1030's timing knockouts)
+#define PLUS_GEMM_E8WS_TEST_FORMS 0
+#endif
+#include "kernels/gemm/gemm_e8_ws2.cuh"
 // clang-format on
 
 namespace PLUS_NS {
@@ -265,6 +269,11 @@ void forward(const GemmLin& L, const XAct& x0, int M, void* y, int ldy, float* w
     act_quant(x.x, x.ldx, M, L.k, 128, x.q, x.ld, x.s, s);
     x.x = nullptr;
   }
+  // P1030 (e8_ws): bf16 out at M ≥ 256 on the warp-specialized 256 × 128 tiles, before the table and the rule
+  if constexpr (!F32)
+    if (md.e8_ws && ws2::ok(L, M, x, gx, gs, ws) &&
+        ws2::forward(L, x, M, y, ldy, ws, s, md.e8_pdl, md.e8_ws_ko))
+      return;
   // P900: the model's table (core/tune.h kGemmE8) — 10 dec · 21 / 22 / 23 mid at 32 / 64 / 128 token rows · 30 + c seq
   // config c · 40 tile · 50 pf, where that kernel takes the shape and its switch is on (ungrouped): the same chains and
   // split sums as the rule's kernel
@@ -448,6 +457,7 @@ inline const char* path(const GemmLin& L, int M, int epi, const GemmModel& md) {
   float* ws = reinterpret_cast<float*>(uintptr_t(256));
   if (md.e8_dec && dec::ok(L, M)) return "P1000";
   if (mid_takes(L, M, md)) return "P1012";
+  if (epi == kEpiBf16 && md.e8_ws && ws2::ok(L, M, d, 0, 0, ws)) return "P1030";
   if (epi != kEpiBf16) {
     GemmOut o;
     o.L = &L, o.epi = epi;

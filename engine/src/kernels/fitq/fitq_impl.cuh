@@ -3025,8 +3025,23 @@ struct Args8N {
   bf16* gy;
   int gldy;
 };
+// P1427 (gemm8r_k V & 1, FitqModel::pf8m): a block's s8 sums start at 1.5 · 2^23 as fp32 bits (0x4B400000) instead of
+// 0 — the MMA's d then holds fl(Σ) + 1.5 · 2^23's bits (|Σ| ≤ 128 · 127 · 128 < 2^22: exact), and fl(Σ) =
+// fl(bits − 1.5 · 2^23) is one fp32 subtract (exact) instead of the s32 → f32 conversion (the conversion unit's quarter
+// rate): the same value, the same fma chains — same bits
+__device__ __forceinline__ void mma8_m(int (&d)[4], const uint32_t (&a)[4], const uint32_t (&b)[2], int m) {
+  asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
+      : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]), "r"(m));
+}
+#ifdef FITQ_TEST_KO
+// (tests: gemm8r_k KO 8's phase cycles, summed over a launch's CTAs — consumers 0 full waits, 1 main loops, 2
+// epilogues, 3 tiles · warps; producer 0's thread 0: 4 empty waits, 5 the CTA's cycles, 6 CTAs)
+__device__ unsigned long long g_r8p[8];
+#endif
 namespace r8 {
-constexpr int SMEM = c8k::RING + 2 * c8k::ST * 8;
+// the ring, full / empty [ST], the V & 2 B halves' full / empty [2][ST]
+constexpr int SMEM = c8k::RING + 6 * c8k::ST * 8;
 static_assert(SMEM <= kSmemBlock, "gemm8r smem");
 }  // namespace r8
 // P1412: a CTA's scratch — each consumer thread's 64 fp32 epilogue values of the gate's tile (8 column tiles × 2 × 4),
@@ -3050,9 +3065,29 @@ __device__ __forceinline__ void bfly(float& lo, float& hi) {
 // in gemm8c_k's group order over the gate's column blocks; each member's main loop and epilogue operations as below
 // (same bits as each its own member), then the gate's fp32 values to the CTA's scratch, the up's with them through
 // glu_f32 to gy as bf16 (no fp32 output written)
-template <bool GLU>
+// V (the model's forms, each the same bits): 1 P1427's sums from 1.5 · 2^23 (mma8_m) — fl(Σ) by an fp32 subtract;
+// 2 a stage in three parts on barriers of their own — the rows' block + scales (released once the consumers' A
+// fragments and scales are in registers, before the MMAs), the column tiles 0–3's fragments and 4–7's (each released
+// after its MMAs) — so the producers refill a stage's parts as each is read, not after the whole block (P1427 with 1)
+// (P1429 fitq_pf8e retired 12-30: V 4, the epilogue under the next tile's MMAs by a warpgroup of epilogue warps fed the
+// totals through L2-resident slots — same bits, but the slots' traffic cost what the hidden epilogue saved: TP2 chunk
+// @0 1,840 → 1,855 ms, TP1 3,480 → 3,486 (mg15-pf e1); code removed)
+// KO (tests, FITQ_TEST_KO builds: timing only, wrong values): 1 consumers without the block's MMAs / fma (waits and
+// arrives only), 2 producers without copies (arrives only), 4 no epilogue; 8 the phase cycles into g_r8p (right values)
+template <bool GLU, int V = 0, int KO = 0>
 __global__ void __launch_bounds__(c8k::NTH, 1) gemm8r_k(const __grid_constant__ Args8N an) {
   using namespace c8k;
+#ifdef FITQ_TEST_KO
+#define R8P(...) \
+  if constexpr ((KO & 8) != 0) { __VA_ARGS__; }
+#define R8C ((KO & 8) ? clock64() : 0ll)
+#else
+  static_assert(KO == 0, "gemm8r_k knockouts: test builds only");
+#define R8P(...)
+#define R8C 0ll
+#endif
+  [[maybe_unused]] const long long ck0_ = R8C;
+  [[maybe_unused]] unsigned long long pwait_ = 0, cwait_ = 0, cloop_ = 0, cepi_ = 0;
   constexpr int NM = GLU ? 2 : 1;  // members a tile
   extern __shared__ __align__(128) uint4 sm[];
   unsigned char* smb = reinterpret_cast<unsigned char*>(sm);
@@ -3061,13 +3096,21 @@ __global__ void __launch_bounds__(c8k::NTH, 1) gemm8r_k(const __grid_constant__ 
   auto Sof = [&](int b) { return smb + b * STAGE + A_ST + B_ST; };
   uint64_t* full = reinterpret_cast<uint64_t*>(smb + RING);
   uint64_t* empty = full + ST;
+  uint64_t* fullb = empty + ST;      // (V & 2) [2][ST]: the column tiles 0–3 | 4–7's fragments of a stage
+  uint64_t* emptyb = fullb + 2 * ST;
+  static_assert(V >= 0 && V < 4, "gemm8r_k forms: V 0 … 3");
+  constexpr int NPV = NP;  // producer threads
+  static_assert(!(KO & 1) || V == 0, "gemm8r_k: knockout 1 with the base form only");
   const int ncb = GLU ? an.cb[1] : an.cb[an.n], nrb = cdiv(an.a[0].M, kGemmRows), per = kGemmGroup * ncb,
             ntile = nrb * ncb;
   const int M = an.a[0].M, in = an.a[0].in, nkb = in / 128;
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   if (tid == 0) {
 #pragma unroll
-    for (int b = 0; b < ST; ++b) latent::mb_init(&full[b], NP), latent::mb_init(&empty[b], NC / 32);
+    for (int b = 0; b < ST; ++b) latent::mb_init(&full[b], NPV), latent::mb_init(&empty[b], NC / 32);
+    if constexpr ((V & 2) != 0)
+#pragma unroll
+      for (int b = 0; b < 2 * ST; ++b) latent::mb_init(&fullb[b], NPV), latent::mb_init(&emptyb[b], NC / 32);
     latent::mb_fence_init();
   }
   __syncthreads();
@@ -3091,24 +3134,43 @@ __global__ void __launch_bounds__(c8k::NTH, 1) gemm8r_k(const __grid_constant__ 
       const size_t bstep = size_t(out / 16) * 4 * 32 * 16;
       const int ntl = min(8, out / 16 - nb * 8);
       for (int kb = 0; kb < nkb; ++kb, ++kg) {
+        [[maybe_unused]] const long long w0_ = R8C;
         if (kg >= ST) latent::mb_wait(&empty[b], ph);
+        R8P(if (pt == 0) pwait_ += clock64() - w0_);
+        auto cpb = [&](int j0, int j1) {  // the fragments' 16-byte pieces pt + NPV j, j0 ≤ j < j1 (column tile u / 128)
 #pragma unroll
-        for (int j = 0; j < B_ST / 16 / NP; ++j) {
-          const int u = pt + j * NP;
-          const bool ok = u / (4 * 32) < ntl;
-          cp16(Bof(b) + u * 16, ok ? bsrc + size_t(kb) * bstep + u * 16 : bsrc, ok);
-        }
+          for (int j = j0; j < j1; ++j) {
+            const int u = pt + j * NPV;
+            const bool ok = u / (4 * 32) < ntl;
+            cp16(Bof(b) + u * 16, ok ? bsrc + size_t(kb) * bstep + u * 16 : bsrc, ok);
+          }
+        };
+        if constexpr (!(KO & 2)) {
+        if constexpr (!(V & 2)) cpb(0, B_ST / 16 / NPV);
 #pragma unroll
-        for (int j = 0; j < kGemmRows * 8 / NP; ++j) {
-          const int u = pt + j * NP, r = u >> 3, p = u & 7;
+        for (int j = 0; j < kGemmRows * 8 / NPV; ++j) {
+          const int u = pt + j * NPV, r = u >> 3, p = u & 7;
           const bool ok = m0 + r < M;
           cp16(Aof(b) + r * 128 + ((p ^ (r & 7)) << 4), a8 + size_t(ok ? m0 + r : 0) * rb + size_t(kb) * 128 + p * 16, ok);
         }
-        const bool ok = m0 + pt < M;
-        const int r = ok ? m0 + pt : 0, k = ok ? kb : 0;
-        const float* sp = rb8 ? reinterpret_cast<const float*>(a8 + size_t(r) * rb + in) + k : s8 + size_t(r) * nkb + k;
-        w8::cp4(Sof(b) + pt * 4, static_cast<const void*>(sp), ok);
+#pragma unroll
+        for (int sr = pt; sr < kGemmRows; sr += NPV) {
+          const bool ok = m0 + sr < M;
+          const int r = ok ? m0 + sr : 0, k = ok ? kb : 0;
+          const float* sp = rb8 ? reinterpret_cast<const float*>(a8 + size_t(r) * rb + in) + k : s8 + size_t(r) * nkb + k;
+          w8::cp4(Sof(b) + sr * 4, static_cast<const void*>(sp), ok);
+        }
+        }
         latent::cp_arrive(&full[b]);
+        if constexpr ((V & 2) != 0)  // (P1429: each half of the fragments when its slot is read)
+#pragma unroll
+          for (int hb = 0; hb < 2; ++hb) {
+            [[maybe_unused]] const long long w1_ = R8C;
+            if (kg >= ST) latent::mb_wait(&emptyb[hb * ST + b], ph);
+            R8P(if (pt == 0) pwait_ += clock64() - w1_);
+            if constexpr (!(KO & 2)) cpb(hb * (B_ST / 32 / NPV), (hb + 1) * (B_ST / 32 / NPV));
+            latent::cp_arrive(&fullb[hb * ST + b]);
+          }
         if (++b == ST) {
           b = 0;
           if (kg >= 2 * ST - 1) ph ^= 1u;
@@ -3117,6 +3179,8 @@ __global__ void __launch_bounds__(c8k::NTH, 1) gemm8r_k(const __grid_constant__ 
       }
     }
     cp_wait<0>();
+    R8P(if (pt == 0) atomicAdd(&g_r8p[4], pwait_), atomicAdd(&g_r8p[5], (unsigned long long)(clock64() - ck0_)),
+        atomicAdd(&g_r8p[6], 1ull));
     return;
   }
   // ================= consumers =================
@@ -3125,6 +3189,10 @@ __global__ void __launch_bounds__(c8k::NTH, 1) gemm8r_k(const __grid_constant__ 
   int b = 0;
   uint32_t ph = 0;
   bool first = true;
+  [[maybe_unused]] long long el_ = 0;  // (KO 8: the last epilogue's start)
+  [[maybe_unused]] unsigned long long ntl_ = 0;
+  int cq = 0;  // (V & 1: 1.5 · 2^23 a lane, opaque — one register the chains' first MMAs read)
+  if constexpr ((V & 1) != 0) asm volatile("mov.b32 %0, 0x4B400000;\n" : "=r"(cq));
   for (int t = blockIdx.x; t < ntile; t += gridDim.x) {
 #pragma unroll 1
     for (int hm = 0; hm < NM; ++hm) {
@@ -3132,9 +3200,14 @@ __global__ void __launch_bounds__(c8k::NTH, 1) gemm8r_k(const __grid_constant__ 
     tile8(an, t, nrb, per, mi, nb, m0);
     if (GLU) mi = hm;
     float tot[8][2][4] = {}, T[8][2][4] = {};  // [column tile][half][j]: rows 16 w + g (j 0, 1), + 8 (j 2, 3)
+    [[maybe_unused]] const long long l0_ = R8C;
+    R8P(if (el_) cepi_ += l0_ - el_; ++ntl_);
 #pragma unroll 1
     for (int kb = 0; kb < nkb; ++kb) {
+      [[maybe_unused]] const long long w0_ = R8C;
       latent::mb_wait(&full[b], ph);
+      R8P(cwait_ += clock64() - w0_);
+      if constexpr (!(KO & 1)) {
       const unsigned char* S0 = Aof(b);
       const uint4* bq = reinterpret_cast<const uint4*>(Bof(b)) + lane;
       const float* sS = reinterpret_cast<const float*>(Sof(b));
@@ -3145,8 +3218,17 @@ __global__ void __launch_bounds__(c8k::NTH, 1) gemm8r_k(const __grid_constant__ 
         const int r = 16 * warp + (lane & 15), ch = 2 * q + (lane >> 4);
         ldsm4(af[q], S0 + r * 128 + ((ch ^ (r & 7)) << 4));
       }
+      if constexpr ((V & 2) != 0) {  // (P1429: the rows' block and scales read — their slot free)
+        __syncwarp();
+        if (lane == 0) latent::mb_arrive(&empty[b]);
+      }
 #pragma unroll
       for (int hc = 0; hc < 2; ++hc) {
+        if constexpr ((V & 2) != 0) {
+          [[maybe_unused]] const long long w1_ = R8C;
+          latent::mb_wait(&fullb[hc * ST + b], ph);
+          R8P(cwait_ += clock64() - w1_);
+        }
         int c[4][2][4];
 #pragma unroll
         for (int q = 0; q < 4; ++q) {
@@ -3154,23 +3236,37 @@ __global__ void __launch_bounds__(c8k::NTH, 1) gemm8r_k(const __grid_constant__ 
           for (int u = 0; u < 4; ++u) {
             const uint4 v = bq[(4 * hc + u) * 128 + q * 32];
             const uint32_t b0[2] = {v.x, v.y}, b1[2] = {v.z, v.w};
-            if (q == 0) exl3::mma8_0(c[u][0], af[q], b0), exl3::mma8_0(c[u][1], af[q], b1);
-            else exl3::mma8(c[u][0], af[q], b0), exl3::mma8(c[u][1], af[q], b1);
+            if (q == 0) {
+              if constexpr ((V & 1) != 0) mma8_m(c[u][0], af[q], b0, cq), mma8_m(c[u][1], af[q], b1, cq);
+              else exl3::mma8_0(c[u][0], af[q], b0), exl3::mma8_0(c[u][1], af[q], b1);
+            } else exl3::mma8(c[u][0], af[q], b0), exl3::mma8(c[u][1], af[q], b1);
           }
         }
+        // fl(Σ): the conversion, or (V & 1) the sum's bits less 1.5 · 2^23 — the same value
+        auto fl = [&](int v) {
+          if constexpr ((V & 1) != 0) return __fsub_rn(__int_as_float(v), 12582912.0f);
+          else return float(v);
+        };
 #pragma unroll
         for (int u = 0; u < 4; ++u)
 #pragma unroll
           for (int h = 0; h < 2; ++h) {
             float* x = T[4 * hc + u][h];
-            x[0] = __fmaf_rn(float(c[u][h][0]), s0, x[0]);
-            x[1] = __fmaf_rn(float(c[u][h][1]), s0, x[1]);
-            x[2] = __fmaf_rn(float(c[u][h][2]), s1, x[2]);
-            x[3] = __fmaf_rn(float(c[u][h][3]), s1, x[3]);
+            x[0] = __fmaf_rn(fl(c[u][h][0]), s0, x[0]);
+            x[1] = __fmaf_rn(fl(c[u][h][1]), s0, x[1]);
+            x[2] = __fmaf_rn(fl(c[u][h][2]), s1, x[2]);
+            x[3] = __fmaf_rn(fl(c[u][h][3]), s1, x[3]);
           }
+        if constexpr ((V & 2) != 0) {  // (P1429: this half's fragments read)
+          __syncwarp();
+          if (lane == 0) latent::mb_arrive(&emptyb[hc * ST + b]);
+        }
       }
-      __syncwarp();
-      if (lane == 0) latent::mb_arrive(&empty[b]);
+      }
+      if constexpr (!(V & 2)) {
+        __syncwarp();
+        if (lane == 0) latent::mb_arrive(&empty[b]);
+      }
       if (++b == ST) b = 0, ph ^= 1u;
       if ((kb & 7) == 7 || kb + 1 == nkb) {  // a K1024 split ends: total += T, T = +0
 #pragma unroll
@@ -3181,6 +3277,7 @@ __global__ void __launch_bounds__(c8k::NTH, 1) gemm8r_k(const __grid_constant__ 
             for (int j = 0; j < 4; ++j) tot[ct][h][j] = __fadd_rn(tot[ct][h][j], T[ct][h][j]), T[ct][h][j] = 0.f;
       }
     }
+    R8P(el_ = clock64(); cloop_ += el_ - l0_);
     // ---- epilogue from the registers (epi / finish_store's operations): row 16 w + g (j 0, 1), + 8 (j 2, 3); column
     // 16 ct + 8 h + 2 t4 + e of the block
     if (first) {
@@ -3188,6 +3285,7 @@ __global__ void __launch_bounds__(c8k::NTH, 1) gemm8r_k(const __grid_constant__ 
       first = false;
     }
     if (t + int(gridDim.x) >= ntile && hm == NM - 1) pdl_launch();
+    if constexpr ((KO & 4) != 0) continue;
     const Args& a = an.a[mi];
     const int r0 = m0 + 16 * warp + g, c0 = nb * 128 + 2 * t4;
     if (a.c8 != 0.f) {  // (rows past M: computed, not stored — the shuffles below need every lane)
@@ -3317,7 +3415,12 @@ __global__ void __launch_bounds__(c8k::NTH, 1) gemm8r_k(const __grid_constant__ 
     }
     }
   }
+  R8P(if (el_) cepi_ += clock64() - el_;
+      if (lane == 0) atomicAdd(&g_r8p[0], cwait_), atomicAdd(&g_r8p[1], cloop_), atomicAdd(&g_r8p[2], cepi_),
+      atomicAdd(&g_r8p[3], ntl_));
 }
+#undef R8P
+#undef R8C
 
 // ---- host ------------------------------------------------------------------------------------------------------------
 template <class... P, class... A>
@@ -3370,6 +3473,20 @@ void init_once() {
       opt((const void*)gemm8w_k<C, 2>, w8::Lay<C>::SMEM);
       opt((const void*)gemm8c_k, c8k::SMEM), opt((const void*)gemm8r_k<false>, r8::SMEM);
       opt((const void*)gemm8r_k<true>, r8::SMEM);
+      opt((const void*)gemm8r_k<false, 1>, r8::SMEM), opt((const void*)gemm8r_k<true, 1>, r8::SMEM);  // (P1427)
+      auto r8v = [&](auto vv) {  // (P1427: V 1 … 3)
+        constexpr int V = decltype(vv)::value;
+        opt((const void*)gemm8r_k<false, V>, r8::SMEM), opt((const void*)gemm8r_k<true, V>, r8::SMEM);
+      };
+      r8v(std::integral_constant<int, 2>{}), r8v(std::integral_constant<int, 3>{});
+#ifdef FITQ_TEST_KO
+      opt((const void*)gemm8r_k<false, 0, 1>, r8::SMEM), opt((const void*)gemm8r_k<true, 0, 1>, r8::SMEM);
+      opt((const void*)gemm8r_k<false, 0, 2>, r8::SMEM), opt((const void*)gemm8r_k<true, 0, 2>, r8::SMEM);
+      opt((const void*)gemm8r_k<false, 0, 4>, r8::SMEM), opt((const void*)gemm8r_k<true, 0, 4>, r8::SMEM);
+      opt((const void*)gemm8r_k<false, 0, 8>, r8::SMEM), opt((const void*)gemm8r_k<true, 0, 8>, r8::SMEM);
+      opt((const void*)gemm8r_k<false, 1, 8>, r8::SMEM), opt((const void*)gemm8r_k<true, 1, 8>, r8::SMEM);
+      opt((const void*)gemm8r_k<false, 3, 8>, r8::SMEM), opt((const void*)gemm8r_k<true, 3, 8>, r8::SMEM);
+#endif
       auto wc = [&](auto jj) {  // (P1411 form 2: up to 99 KB)
         constexpr int J = decltype(jj)::value;
         opt((const void*)fdk::gemm_wc<C, J>, fdk::dws::kSmem);
@@ -3457,13 +3574,40 @@ int grid8(int tiles) {
   const int sm = fdk::sms(), res = std::clamp(fitq_model().pf_res, 0, sm - 1);
   return std::min(tiles, sm - res);
 }
+// gemm8r_k's form: V from the model (P1427: FitqModel::pf8m → 1, pf8s → 2) — and, tests, either forced or a knockout
+// (fitq_test_r8: −1 the model's)
+int g_r8v = -1, g_r8ko = 0;
+using K8 = void (*)(Args8N);
+int r8form() {
+  const FitqModel fm = fitq_model();
+  return g_r8v >= 0 ? g_r8v & 3 : (fm.pf8m ? 1 : 0) | (fm.pf8s ? 2 : 0);
+}
+template <bool GLU>
+K8 k8r(int v) {
+#ifdef FITQ_TEST_KO
+  switch (g_r8ko) {
+    case 1: return gemm8r_k<GLU, 0, 1>;
+    case 2: return gemm8r_k<GLU, 0, 2>;
+    case 4: return gemm8r_k<GLU, 0, 4>;
+    case 8: return v == 3 ? gemm8r_k<GLU, 3, 8> : v & 1 ? gemm8r_k<GLU, 1, 8> : gemm8r_k<GLU, 0, 8>;
+    default: break;
+  }
+#endif
+  switch (v) {
+    case 1: return gemm8r_k<GLU, 1>;
+    case 2: return gemm8r_k<GLU, 2>;
+    case 3: return gemm8r_k<GLU, 3>;
+    default: return gemm8r_k<GLU, 0>;
+  }
+}
 // P1410: gemm8r_k over members m[0 … n) (one operand, each its decoded fragments in m[i].bf)
 void launch8n(const Args* m, int n, cudaStream_t s) {
   Args8N an{};
   int cb = 0;
   for (int i = 0; i < n; ++i) an.a[i] = m[i], an.cb[i] = cb, cb += cdiv(m[i].out, 128);
   an.n = n, an.cb[n] = cb;
-  launch(gemm8r_k<false>, dim3(grid8(cdiv(m[0].M, kGemmRows) * cb)), dim3(c8k::NTH), r8::SMEM, s, an);
+  const int v = r8form();
+  launch(k8r<false>(v), dim3(grid8(cdiv(m[0].M, kGemmRows) * cb)), dim3(c8k::NTH), r8::SMEM, s, an);
 }
 // P1412: gemm8r_k<true> over a gate ‖ up pair m[0], m[1] (the same out; decoded fragments in m[i].bf) → y bf16 (ldy),
 // the CTAs' scratch at gws (≥ fdk::sms() · kGluWs floats: the grid is at most one CTA an SM)
@@ -3473,7 +3617,8 @@ void launch8g(const Args* m, bf16* y, int ldy, float* gws, cudaStream_t s) {
   const int cb = cdiv(m[0].out, 128);
   an.a[0] = m[0], an.a[1] = m[1], an.n = 2, an.cb[0] = 0, an.cb[1] = cb, an.cb[2] = 2 * cb;
   an.gws = gws, an.gy = y, an.gldy = ldy;
-  launch(gemm8r_k<true>, dim3(grid8(cdiv(m[0].M, kGemmRows) * cb)), dim3(c8k::NTH), r8::SMEM, s, an);
+  const int v = r8form();
+  launch(k8r<true>(v), dim3(grid8(cdiv(m[0].M, kGemmRows) * cb)), dim3(c8k::NTH), r8::SMEM, s, an);
 }
 // dcache_n's conditions for members m[0 … n) without launching anything: true = dcache_n takes them
 bool dcache_takes(const Args* m, int n, cudaStream_t s) {
@@ -3981,11 +4126,206 @@ void fitq_quant8(const FitqLin& w, const bf16* x, int M, int ldx, int8_t* a, flo
   quant_k<bf16><<<M, 128, 0, s>>>(x, ldx, w.sin, w.in, M, a, sc, S, fitq_model().a8_xr);
   CUDA_CHECK(cudaGetLastError());
 }
+// ---- a draft head's shortlist: the rows copy and the chosen columns' logits (fitq_dense.h) ------------------------
+namespace {
+// one warp a tile (kt, nt): frag16's exact q − c (recon_k's values) → the code bytes q in the rows copy's lane order
+// (fitq_dense.h): a lane's column g's word of tile kt = its four bytes at k 2t, 2t + 1, 2t + 8, 2t + 9
+template <int CODE>
+__global__ void __launch_bounds__(256) rows8_k(const uint32_t* t, uint8_t* rows, int in, int out) {
+  const int nt_ = out / 16, tile = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+  if (tile >= (in / 16) * nt_) return;
+  const int kt = tile / nt_, nt = tile % nt_;
+  uint32_t r[FTile<CODE>::VW], b0[2], b1[2];
+  FTile<CODE>::load(t + size_t(tile) * tw<CODE>(), lane, r);
+  FTile<CODE>::frag16(r, FLane<CODE>(a16_step(lane)), lane, b0, b1);
+  constexpr float C = Code<CODE>::C;
+  auto qb = [](uint32_t u, int sh) {  // the two halves of u → bytes q = (q − c) + c (exact integers ≤ 255)
+    const float2 f = __half22float2(*reinterpret_cast<const half2*>(&u));
+    return (uint32_t(__float2int_rn(f.x + C)) | uint32_t(__float2int_rn(f.y + C)) << 8) << sh;
+  };
+  const int g = lane >> 2, t4 = lane & 3;
+  const size_t off = size_t(kt >> 3) * 128 + t4 * 32 + (kt & 7) * 4;
+  *reinterpret_cast<uint32_t*>(rows + size_t(nt * 16 + g) * in + off) = qb(b0[0], 0) | qb(b0[1], 16);
+  *reinterpret_cast<uint32_t*>(rows + size_t(nt * 16 + g + 8) * in + off) = qb(b1[0], 0) | qb(b1[1], 16);
+}
+
+int g_rr_no = 0;  // fitq_test_rerank
+__device__ __forceinline__ uint4 ld_nc16(const uint8_t* p) {
+  uint4 v;
+  asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];\n"
+               : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+  return v;
+}
+// CTA = 8 warps × NO octets of a group's list entries (a warp's octet: the MMA's 8 columns, lane = (column gq, quarter
+// t4)); the group's 16 rows as the A side, one K1024 split's fragments at a time in shared memory (dec_k's layout); a
+// lane's B fragments of a 128-block from its column's rows copy (two 16-byte loads, the next block's in flight); the
+// chains as dec_k's: per 128-block 8 MMAs from +0, T += per block in the split from +0, v += T per split from +0; then
+// z = v · fl(s_row · unit) to every group row
+template <int NO>
+__global__ void __launch_bounds__(kThreads) rerank_k(const uint8_t* __restrict__ rows, const half* __restrict__ xh, int in,
+                                                     int M, int grp, int r0, const int* __restrict__ idx, int K,
+                                                     const float* __restrict__ s_row, float unit, uint32_t csub,
+                                                     bool chalf, float* __restrict__ y, int ldy) {
+  __shared__ uint4 sm[64 * 32];  // one split's A fragments [64 k tiles][32 lanes]
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, gq = lane >> 2, t4 = lane & 3;
+  const int g0 = int(blockIdx.y) * grp, R = min(grp, M - g0), nl = max(0, R - r0) * K;
+  if (int(blockIdx.x) * kWarps * NO * 8 >= nl) return;  // (uniform over the CTA)
+  const int e0 = (int(blockIdx.x) * kWarps + warp) * NO * 8;
+  const int* ib = idx + size_t(g0 + r0) * K;  // the group's list: rows r0 … R − 1 of [M][K], entries e < nl
+  const int first = ib[0];
+  int cid[NO];
+  const uint8_t* rp[NO];
+#pragma unroll
+  for (int o = 0; o < NO; ++o) {
+    const int e = e0 + o * 8 + gq;
+    cid[o] = e < nl ? ib[e] : first;  // (past the list: a valid column, nothing stored)
+    rp[o] = rows + size_t(cid[o]) * in + t4 * 32;
+  }
+  const half2 cs = *reinterpret_cast<const half2*>(&csub), c5 = __float2half2_rn(0.5f);
+  auto bfrag = [&](uint32_t q, uint32_t (&b)[2]) {  // fmt_fitq.cuh qh: q − c exact in fp16
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+      const uint32_t u = __byte_perm(q, 0x64646464u, i ? 0x4342u : 0x4140u);
+      half2 v = __hsub2(*reinterpret_cast<const half2*>(&u), cs);
+      if (chalf) v = __hsub2(v, c5);
+      b[i] = *reinterpret_cast<const uint32_t*>(&v);
+    }
+  };
+  const int NB = in / 128, KT = in / 16;
+  float v[NO][4], T[NO][4];
+#pragma unroll
+  for (int o = 0; o < NO; ++o)
+#pragma unroll
+    for (int j = 0; j < 4; ++j) v[o][j] = 0.f, T[o][j] = 0.f;
+  uint4 cur[NO][2];
+#pragma unroll
+  for (int o = 0; o < NO; ++o) cur[o][0] = ld_nc16(rp[o]), cur[o][1] = ld_nc16(rp[o] + 16);
+#pragma unroll 1
+  for (int kb = 0; kb < NB; ++kb) {
+    if ((kb & 7) == 0) {  // a new K1024 split: the previous one's T into v, the split's fragments
+      if (kb) {
+#pragma unroll
+        for (int o = 0; o < NO; ++o)
+#pragma unroll
+          for (int j = 0; j < 4; ++j) v[o][j] = __fadd_rn(v[o][j], T[o][j]), T[o][j] = 0.f;
+      }
+      __syncthreads();
+      const int kt0 = kb * 8, wpr = min(64, KT - kt0) * 8;  // uint32 words (2 halves) of a row in the split
+      uint32_t* A = reinterpret_cast<uint32_t*>(sm);
+      for (int u = threadIdx.x; u < 16 * wpr; u += kThreads) {
+        const int r = u / wpr, w = u % wpr, kl = 2 * w, kt = kl >> 4, kk = kl & 15;
+        const uint32_t val =
+            r < R ? reinterpret_cast<const uint32_t*>(xh + size_t(g0 + r) * in + size_t(kt0) * 16)[w] : 0u;
+        A[(kt * 32 + (r & 7) * 4 + ((kk & 7) >> 1)) * 4 + (r >> 3) + 2 * (kk >> 3)] = val;
+      }
+      __syncthreads();
+    }
+    uint4 nxt[NO][2];
+    if (kb + 1 < NB) {
+#pragma unroll
+      for (int o = 0; o < NO; ++o)
+        nxt[o][0] = ld_nc16(rp[o] + size_t(kb + 1) * 128), nxt[o][1] = ld_nc16(rp[o] + size_t(kb + 1) * 128 + 16);
+    }
+    float c[NO][4];
+#pragma unroll
+    for (int o = 0; o < NO; ++o)
+#pragma unroll
+      for (int j = 0; j < 4; ++j) c[o][j] = 0.f;
+    const int tb = (kb & 7) * 8;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const uint4 av = sm[(tb + i) * 32 + lane];
+      const uint32_t af[4] = {av.x, av.y, av.z, av.w};
+#pragma unroll
+      for (int o = 0; o < NO; ++o) {
+        const uint4 q4 = cur[o][i >> 2];
+        const uint32_t q = (i & 3) == 0 ? q4.x : (i & 3) == 1 ? q4.y : (i & 3) == 2 ? q4.z : q4.w;
+        uint32_t b[2];
+        bfrag(q, b);
+        exl3::mma(c[o], af, b);
+      }
+    }
+#pragma unroll
+    for (int o = 0; o < NO; ++o) {
+#pragma unroll
+      for (int j = 0; j < 4; ++j) T[o][j] = __fadd_rn(T[o][j], c[o][j]);
+      if (kb + 1 < NB) cur[o][0] = nxt[o][0], cur[o][1] = nxt[o][1];
+    }
+  }
+#pragma unroll
+  for (int o = 0; o < NO; ++o) {
+#pragma unroll
+    for (int j = 0; j < 4; ++j) v[o][j] = __fadd_rn(v[o][j], T[o][j]);
+    // D: rows gq / gq + 8, the octet's columns 2t4 / 2t4 + 1 (lanes 8t4 / 8t4 + 4 hold their ids)
+    const int ca = __shfl_sync(~0u, cid[o], 8 * t4), cb = __shfl_sync(~0u, cid[o], 8 * t4 + 4);
+    const int ea = e0 + o * 8 + 2 * t4;
+    const float za = __fmul_rn(s_row[ca], unit), zb = __fmul_rn(s_row[cb], unit);
+    if (gq < R) {
+      float* yr = y + size_t(g0 + gq) * ldy;
+      if (ea < nl) yr[ca] = __fmul_rn(v[o][0], za);
+      if (ea + 1 < nl) yr[cb] = __fmul_rn(v[o][1], zb);
+    }
+    if (gq + 8 < R) {
+      float* yr = y + size_t(g0 + gq + 8) * ldy;
+      if (ea < nl) yr[ca] = __fmul_rn(v[o][2], za);
+      if (ea + 1 < nl) yr[cb] = __fmul_rn(v[o][3], zb);
+    }
+  }
+}
+}  // namespace
+size_t fitq_rows_bytes(const FitqLin& w) { return size_t(w.in) * w.out; }
+void fitq_rows_make(const FitqLin& w, uint8_t* rows, cudaStream_t s) {
+  check(w);
+  if (w.rot_out != 1) qlog::fail("fitq", "fitq_rows_make: rot_out %d (the head's form: 1)", w.rot_out);
+  const int tiles = (w.in / 16) * (w.out / 16);
+  by_code(w.code, [&](auto c) { rows8_k<decltype(c)::value><<<cdiv(tiles, 8), 256, 0, s>>>(w.streams, rows, w.in, w.out); });
+  CUDA_CHECK(cudaGetLastError());
+}
+void fitq_rerank(const FitqLin& w, const uint8_t* rows, const half* xh, int M, int grp, int r0, const int* idx, int K,
+                 float* y, int ldy, cudaStream_t s) {
+  check(w);
+  if (w.rot_out != 1 || grp < 1 || grp > 16 || r0 < 0 || r0 >= grp || K < 1 || ldy < w.out || ldy % 4)
+    qlog::fail("fitq", "fitq_rerank: rot_out %d, grp %d, r0 %d, K %d, ldy %d", w.rot_out, grp, r0, K, ldy);
+  if (M <= 0) return;
+  const float c = fitq_centre(w.code), cf = floorf(c);
+  const half2 cs = __float2half2_rn(1024.f + cf);
+  const uint32_t csub = *reinterpret_cast<const uint32_t*>(&cs);
+  const int nl = (grp - r0) * K, G = cdiv(M, grp);
+  int no = g_rr_no;
+  if (!no) {  // the most octets a warp with the grid still ≥ one CTA an SM (else 1)
+    no = 1;
+    for (int n : {4, 2})
+      if (long(cdiv(nl, kWarps * 8 * n)) * G >= fdk::sms()) {
+        no = n;
+        break;
+      }
+  }
+  const dim3 grid(cdiv(nl, kWarps * 8 * no), G);
+  const bool ch = c != cf;
+  if (no == 4) rerank_k<4><<<grid, kThreads, 0, s>>>(rows, xh, w.in, M, grp, r0, idx, K, w.s_row, w.unit, csub, ch, y, ldy);
+  else if (no == 2) rerank_k<2><<<grid, kThreads, 0, s>>>(rows, xh, w.in, M, grp, r0, idx, K, w.s_row, w.unit, csub, ch, y, ldy);
+  else rerank_k<1><<<grid, kThreads, 0, s>>>(rows, xh, w.in, M, grp, r0, idx, K, w.s_row, w.unit, csub, ch, y, ldy);
+  CUDA_CHECK(cudaGetLastError());
+}
+void fitq_test_rerank(int no) {
+  if (no != 0 && no != 1 && no != 2 && no != 4) qlog::fail("fitq", "fitq_test_rerank: %d (0, 1, 2 or 4)", no);
+  g_rr_no = no;
+}
+
 void fitq_test_force(int kernel) { g_force = kernel; }
 void fitq_test_dk(int pf, int pfa) { fdk::g_pf = pf, fdk::g_pfa = pfa < 0 ? 4 : pfa; }
 void fitq_test_ring(int slots) { fdk::g_ring = slots; }
 void fitq_test_cfg(int mtb, int mb, int lv) { fdk::g_mtb = mtb, fdk::g_mb = mb, fdk::g_lv = lv; }
 void fitq_test_ws(int ko, int pfa) { fdk::g_wcko = ko, fdk::g_wcpfa = pfa; }
+void fitq_test_r8(int v, int ko) { g_r8v = v, g_r8ko = ko; }
+#ifdef FITQ_TEST_KO
+void fitq_test_r8prof(unsigned long long* out) {  // (g_r8p's 8 counters, then zeroed)
+  CUDA_CHECK(cudaDeviceSynchronize());
+  CUDA_CHECK(cudaMemcpyFromSymbol(out, g_r8p, sizeof(unsigned long long) * 8));
+  static const unsigned long long z[8] = {};
+  CUDA_CHECK(cudaMemcpyToSymbol(g_r8p, z, sizeof(z)));
+}
+#endif
 void fitq_test_wcs(int pb) { fdk::g_wcs_pb = pb; }
 void fitq_test_a8d(int ct) { fdk::a8d::g_ct = ct; }
 void fitq_test_a8d_cfg(int pfa, int pre) { fdk::a8d::g_pfa = pfa, fdk::a8d::g_pre = pre; }

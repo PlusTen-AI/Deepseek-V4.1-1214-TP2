@@ -1,6 +1,8 @@
 // mhc.cu — DeepSeek-V4.1's mHC dispatch (contract: mhc.h) on the common library (kernels/mhc/mhc_lib.cuh) under its
 // policy: decode-kind steps chunk_rows (one block of rows a chunk CTA at decode sizes), prompt chunks pf2 (MODE 3, 4
-// row blocks a CTA) / chunk_rows in 16-row blocks (MODE 0 / 2). Every schedule is the library base's bits; P2417
+// row blocks a CTA; P4965 mhc_pf_col: pf3 NB 2, the collapse in the units — kPrePrev + kNormRounded) / chunk_rows in
+// 16-row blocks (MODE 0 / 2; P4966 mhc_pf_m02: MODE 0 pf3 NB 4, MODE 2 pf2 NB 4 — the faster of the measured forms, with
+// P4919's discard). Every schedule is the library base's bits; P2417
 // mhc_fn_cpa picks the cp.async fn form (the same bytes). The tail and the stream mean: the library's.
 #include "kernels/mhc/mhc.h"
 
@@ -53,7 +55,8 @@ void mhc_first(const MhcW& m, const bf16* e, bf16* R, int r0, int M, float* post
   if (M <= 0) return;
   if (!m.fnb) qlog::fail("mhc", "mhc_first: a mixer without its broadcast fn (upload with broadcast)");
   const auto a = lib::make_args<P>(m.fnb, m.sb, m.nw, e, R, r0, M, post, comb, inp, nullptr, pre);
-  lib::chunk_rows<P, 2>(a, dec ? lib::kDecRB : lib::kPfRB, true, s, cpa());
+  if (!dec && patch::on(patch::mhc_pf_m02)) lib::pf2<P, 2>(a, 4, patch::on(patch::mhc_pf_disc), s, cpa());  // P4966 (pf2)
+  else lib::chunk_rows<P, 2>(a, dec ? lib::kDecRB : lib::kPfRB, true, s, cpa());
 }
 
 void mhc_boundary(const MhcW& m, const bf16* out, bf16* R, int r0, int M, float* post, float* comb, float* pre,
@@ -61,6 +64,7 @@ void mhc_boundary(const MhcW& m, const bf16* out, bf16* R, int r0, int M, float*
   if (M <= 0) return;
   const auto a = lib::make_args<P>(m.fnq, m.sb, m.nw, out, R, r0, M, post, comb, inp, pre, pre);
   if (dec) lib::chunk_rows<P, 3>(a, lib::kDecRB, true, s, cpa());
+  else if (patch::on(patch::mhc_pf_col)) lib::pf3<P, 3>(a, 2, patch::on(patch::mhc_pf_disc), s, cpa());  // P4965 (NB 2)
   else lib::pf2<P, 3>(a, 4, patch::on(patch::mhc_pf_disc), s, cpa());  // (P4919: the library's discard form)
 }
 
@@ -69,14 +73,16 @@ void mhc_boundary32(const MhcW& m, const float* out, bf16* R, int r0, int M, flo
   if (M <= 0) return;
   const auto a = lib::make_args<MhcPolicy32>(m.fnq, m.sb, m.nw, reinterpret_cast<const bf16*>(out), R, r0, M, post, comb,
                                              inp, pre, pre);
-  lib::pf2<MhcPolicy32, 3>(a, 4, patch::on(patch::mhc_pf_disc), s, cpa());  // (P4919)
+  if (patch::on(patch::mhc_pf_col)) lib::pf3<MhcPolicy32, 3>(a, 2, patch::on(patch::mhc_pf_disc), s, cpa());  // P4965 (NB 2)
+  else lib::pf2<MhcPolicy32, 3>(a, 4, patch::on(patch::mhc_pf_disc), s, cpa());  // (P4919)
 }
 
 void mhc_stored(const MhcW& m, bf16* R, int r0, int M, float* post, float* comb, float* pre, bf16* inp, bool dec,
                 cudaStream_t s) {
   if (M <= 0) return;
   const auto a = lib::make_args<P>(m.fnq, m.sb, m.nw, nullptr, R, r0, M, post, comb, inp, pre, pre);
-  lib::chunk_rows<P, 0>(a, dec ? lib::kDecRB : lib::kPfRB, true, s, cpa());
+  if (!dec && patch::on(patch::mhc_pf_m02)) lib::pf3<P, 0>(a, 4, patch::on(patch::mhc_pf_disc), s, cpa());  // P4966
+  else lib::chunk_rows<P, 0>(a, dec ? lib::kDecRB : lib::kPfRB, true, s, cpa());
 }
 
 void mhc_post(const bf16* out, bf16* R, const float* post, const float* comb, int M, cudaStream_t s) {
