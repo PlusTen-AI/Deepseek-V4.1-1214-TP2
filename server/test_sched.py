@@ -876,6 +876,16 @@ def scene_linkdrop():
         check(rd.get() == ("step", (1, [2, 3])), "first call")
         threading.Timer(0.05, lambda: a.sendall(link._frame(("spec_round", ([0], True, [3]))))).start()
         check(rd.get() == ("spec_round", ([0], True, [3])), "call after the spin")
+        if isinstance(rd, link.SpinReader):  # (Linux) link.QUIET: a housekeeping call after an idle gap → no spin
+            a0, link.AWAKE_S = link.AWAKE_S, 0.05
+            try:
+                time.sleep(0.1)
+                a.sendall(link._frame(("mem_free", ())))
+                check(rd.get() == ("mem_free", ()) and rd.nospin, "quiet call while idle: the next read blocks at once")
+                a.sendall(link._frame(("step", (4,))))
+                check(rd.get() == ("step", (4,)) and not rd.nospin, "a step after it: the spin again")
+            finally:
+                link.AWAKE_S = a0
         a.sendall(link.CLOSE_FRAME)
         a.close()
         time.sleep(0.3)  # (the engine thread "inside its call": the close frame still unread)

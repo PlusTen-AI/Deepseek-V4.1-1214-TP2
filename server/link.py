@@ -169,6 +169,12 @@ def reader(f, sock=None, spin_ms=0):
 
 SO_INCOMING_CPU = getattr(socket, "SO_INCOMING_CPU", 49)  # (Linux: the CPU that processed a socket's last packet)
 AWAKE_S = 2.0  # SpinReader: its child keeps the link's interrupt CPU awake while the last call came at most this long ago
+# SpinReader: the server's housekeeping calls (kvguard's memory watch every MEM_POLL_S s — idle too —, its reclaim, the
+# [prefix] job's poll) are not "calls" for the awake timer: an idle server's watch keeps no core spinning (each one kept
+# the child spinning AWAKE_S: ~40 % of a core on Flash's idle rank 1), and after one of them while idle the engine thread
+# blocks at once instead of spinning server.link_spin_ms. Steps refresh the timer as before (a watch read between two
+# rounds changes nothing for them).
+QUIET = frozenset({"mem_free", "mem_reclaim", "disk_poll"})
 
 
 def _proxy_cpus():
@@ -194,6 +200,7 @@ class SpinReader:
 
     def __init__(self, s, spin_s):
         self.s, self.spin_s, self.buf, self.closed = s, spin_s, bytearray(), False
+        self.t_call, self.nospin = time.perf_counter(), False  # (the last call not in QUIET; after a QUIET one while idle)
         self.kid = self._awake()  # (before the watcher thread: the only fork, of a process without threads of ours)
         threading.Thread(target=self._watch, daemon=True, name="link-watch").start()
 
@@ -208,7 +215,9 @@ class SpinReader:
         """The link's interrupt CPU kept awake (GB10: an idle core's wake-up is up to 433 µs, and the call's packet
         waits for it): a child process forked here — before the engine loads, no CUDA in it — spins on the CPU that
         took the link's last packet (SO_INCOMING_CPU, followed when it changes) while calls keep coming (the last within
-        AWAKE_S), else sleeps; not on a transport proxy's CPU (awake already). It ends with this process."""
+        AWAKE_S), else sleeps — blocked on a pipe that get() writes a byte to when a call comes after a longer gap (no
+        polling while idle), at most 1 s between looks at the parent; not on a transport proxy's CPU (awake already). It
+        ends with this process (the pipe's end at EOF)."""
         c = self._cpu()
         if c < 0:
             return None
@@ -216,16 +225,21 @@ class SpinReader:
         self.shm = mmap.mmap(-1, 16)  # [last call (perf_counter s), the CPU]: shared with the child (MAP_SHARED)
         struct.pack_into("<di", self.shm, 0, time.perf_counter(), c)
         parent, avoid = os.getpid(), _proxy_cpus()
+        rd, wr = os.pipe()  # get() → the child: a call after a gap longer than AWAKE_S (the child asleep)
         import warnings
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", DeprecationWarning)  # (3.12's note on fork with threads: none of ours yet)
             pid = os.fork()
         if pid:
+            os.close(rd)
+            os.set_blocking(wr, False)
+            self.wake = wr
             qlog.info("link", f"calls read by the engine thread (spin {1e3 * self.spin_s:g} ms) · CPU {c} kept awake while "
                               f"calls come (the link's interrupts; child {pid})")
             return pid
         try:  # the child: no file of the server's held (the link's socket, logs), nothing but this loop
-            os.closerange(3, 1 << 16)
+            os.closerange(3, rd)  # (all but the pipe's read end: the write end's only holder is the parent)
+            os.closerange(rd + 1, 1 << 16)
             on, mask, n = -1, os.sched_getaffinity(0), 0
             sh = self.shm
             while True:
@@ -233,7 +247,13 @@ class SpinReader:
                 n += 1
                 if n & 0xFFF == 0 and os.getppid() != parent:
                     break
-                if time.perf_counter() - t > AWAKE_S or c in avoid or c not in mask:
+                if time.perf_counter() - t > AWAKE_S:  # asleep until a call comes (get() writes the pipe)
+                    if os.getppid() != parent:
+                        break
+                    if select.select([rd], [], [], 1.0)[0] and not os.read(rd, 4096):
+                        break  # (EOF: the parent is gone)
+                    continue
+                if c in avoid or c not in mask:
                     if os.getppid() != parent:
                         break
                     time.sleep(0.005)
@@ -252,7 +272,7 @@ class SpinReader:
             except BlockingIOError:
                 now = time.perf_counter()
                 if t_end is None:
-                    t_end = now + self.spin_s
+                    t_end = now + (0.0 if self.nospin else self.spin_s)
                 if now < t_end:
                     continue
                 try:
@@ -281,8 +301,18 @@ class SpinReader:
         if m[0] == "__close__":
             self.closed = True
         del self.buf[:4 + n]
+        now = time.perf_counter()
+        if m[0] in QUIET:  # (housekeeping: the timer stays; idle → the next read blocks at once)
+            self.nospin = now - self.t_call > AWAKE_S
+            return m
+        gap, self.t_call, self.nospin = now - self.t_call, now, False
         if self.kid:
-            struct.pack_into("<di", self.shm, 0, time.perf_counter(), self._cpu())
+            struct.pack_into("<di", self.shm, 0, now, self._cpu())
+            if gap > AWAKE_S / 2:  # (the child asleep: woken — half: no race at the edge; a spare byte is harmless)
+                try:
+                    os.write(self.wake, b"\0")
+                except OSError:
+                    pass
         return m
 
     def _pending(self):
