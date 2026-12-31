@@ -131,6 +131,13 @@ void lin_free(Lin& L);
 void lin_forward(const Lin& L, const bf16* x, bf16* y, int M, cudaStream_t s, LinCopy c = LinCopy::kAuto);  // y bf16 [M, n]
 void lin_forward_f32(const Lin& L, const bf16* x, float* y, int M, cudaStream_t s,
                      LinCopy c = LinCopy::kAuto);  // y fp32 [M, n] (logits)
+// lin_forward with a footprint for side streams (MODEL: Mistral 5 Nano P4879 inproj_side): a call of P013's 12-bit
+// decode kernel (M ≤ 64, the 12-bit copy read) launched with its half-size chunks and a padded shared-memory request —
+// at most two CTAs an SM, 30 KB left there for another stream's kernels (a routed-expert CTA) — instead of the 48 KB
+// form's two CTAs that leave 12 KB; the same kernel, chains and split sums: every output bitwise lin_forward's. Any
+// other call (M > 64, no 12-bit copy, an INT8 copy, P115's one-warp grids): lin_forward itself.
+void lin_forward_side(const Lin& L, const bf16* x, bf16* y, int M, cudaStream_t s);
+#define PLUS_LIN_SIDE 1
 // P776 lin12_add (the step assembly's switch): y = bf16(fp32(add) + x · Wᵀ) — one rounding, e.g. vLLM's addmm of a bf16
 // partial — every output bitwise bf16(fadd(float(add), lin_forward_f32's output)), without the fp32 output written and
 // read back: P098's kernel with the addend read in its store (split 1; a K split through P775's cluster). add [M, n]

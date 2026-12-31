@@ -56,6 +56,7 @@
 //             kGate, kGateLB   e^g: Gate::softplus — exp(A·softplus(a + dt_bias)), IEEE expf / logf, A = −exp(A_log)
 //                              | Gate::lbsig — ex2.approx(lb·sigmoid(expA·(g + dt_bias))·log2 e), expA = exp(A_log)
 //             kL2, kL2Eps      l2norm: L2::div — x / sqrtf(Σx² + eps) | L2::rsq — x · rsqrtf(Σx² + eps); q also ·128^-½
+//                              ((q · r) · 128^-½) | L2::cake — L2::rsq with q · (r · 128^-½) (FlashInfer Cake's q_norm)
 //             kSig             sigmoid of β and of the output gate z: Sig::ieee — 1/(1 + expf(−x)) | Sig::fast — __expf
 //             kNormEps         gated RMSNorm eps (see kOGate), o bf16
 //   launch    kPdlAlways       PDL entry (launch_dependents, then wait) always | only when the launch asks (`pdl`)
@@ -73,6 +74,22 @@
 //                              F/gdp_log_decay.py tl.maximum). Absent: no bound — decay<P> compiles to the unbounded
 //                              softplus_eg as before (an `if constexpr` on the field's presence), so a policy without
 //                              it keeps its bits. With it, a value above the bound takes the same multiply and expf.
+//             kSoftplusLog1p (false)  with kDecayLB: softplus = log1pf(expf(x)) (torch F.softplus — Mistral 5 Flash's
+//                              official decode, P4868) instead of logf(1 + expf(x)); a policy for the decode / verify
+//                              launches (the library prefills take the same decay<P>: give them the policy without it
+//                              where the official prefill keeps log(1 + exp))
+//             kGateCake (false)  Gate::softplus without kDecayLB: e^g as FlashInfer 0.7.6.post1's Cake GDP decode
+//                              kernel (cake_gdp_backend/csrc *_kernel.cu, built -O3 without fast math): Consts::a holds
+//                              A_log (not −exp(A_log)); x = a + dt_bias, sp = x ≤ 20 ? lg2.approx.ftz(1 + __expf(x)) ·
+//                              0.6931472f : x, e^g = __expf(−__expf(A_log) · sp) (Mistral 5 Nano's official decode /
+//                              verify, P4876); a policy for the decode / verify launches
+//             kBetaRcp (false)  β (not the output gate z) as Cake's: rcp.approx.ftz(1 + __expf(−b)) instead of sig<P>
+//             kPfcSafeGate (false)  delta_pfc.cuh (P2966) only: the chunk scan's log2 decay as cuDNN Frost's in-kernel
+//                              gate (safe_gate, the fork's prefill of a checkpoint without a decay bound: Consts::a holds
+//                              A_log): a' = −ex2.approx.ftz(A_log · log2 e) · log2 e, sp = x < 20 ? lg2.approx.ftz(__expf(x)
+//                              + 1) · ln 2 : x, g₂ = sp · a' (Frost gdn_prefill_f16.py safe_gate, tile_dsl softplus2; its
+//                              fastmath exp / log lowered as CUDA's __expf / lg2.approx.ftz · ln 2) instead of
+//                              (A · softplus) · log2 e (Mistral 5 Nano P4877)
 // Fixed for every policy: q / k head dim 128, 4 conv taps, conv silu = bf16(c / (1 + __expf(−c))), 256 threads, the S
 // layout and reduction trees above, the commit's 64-row blocks.
 // Rank-local channel order of the pre-conv row (conv taps, conv state, record x): q [HK][128] | k [HK][U][128] |
@@ -92,7 +109,7 @@ namespace delta {
 
 enum class Conv : int { bfp = 0, fma = 1 };
 enum class Gate : int { softplus = 0, lbsig = 1 };
-enum class L2 : int { div = 0, rsq = 1 };
+enum class L2 : int { div = 0, rsq = 1, cake = 2 };
 enum class Sig : int { ieee = 0, fast = 1 };
 enum class OGate : int { sig_after = 0, silu_before = 1 };
 
@@ -131,13 +148,47 @@ __device__ __forceinline__ float softplus_eg(float a, float dtb, float A) {
   return expf(A * sp);
 }
 // Gate::softplus with a log-decay lower bound (policy kDecayLB): g = A · softplus(a + dtb) as softplus_eg, clamped from
-// below to lb (NaN kept, as torch clamp_min), e^g = expf(g)
-__device__ __forceinline__ float softplus_eg_lb(float a, float dtb, float A, float lb) {
+// below to lb (NaN kept, as torch clamp_min), e^g = expf(g). L1P (policy kSoftplusLog1p, off by default): softplus as
+// torch's F.softplus (beta 1, threshold 20: x > 20 ? x : log1pf(expf(x)) — ATen's CUDA softplus kernel, opmath fp32)
+// instead of logf(1 + expf(x))
+template <bool L1P = false>
+__device__ __forceinline__ float softplus_g_lb(float a, float dtb, float A, float lb) {
   const float xa = a + dtb;
-  const float sp = xa <= 20.f ? logf(1.f + expf(xa)) : xa;
+  const float sp = xa <= 20.f ? (L1P ? log1pf(expf(xa)) : logf(1.f + expf(xa))) : xa;
   const float g = A * sp;
-  return expf(g < lb ? lb : g);
+  return g < lb ? lb : g;
 }
+__device__ __forceinline__ float softplus_eg_lb(float a, float dtb, float A, float lb) {
+  return expf(softplus_g_lb(a, dtb, A, lb));
+}
+// the approximate MUFU forms (ftz) the official Cake / Frost kernels spell out (kGateCake, kBetaRcp, kPfcSafeGate)
+__device__ __forceinline__ float lg2_ftz(float x) {
+  float y;
+  asm("lg2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
+  return y;
+}
+__device__ __forceinline__ float ex2_ftz(float x) {
+  float y;
+  asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
+  return y;
+}
+__device__ __forceinline__ float rcp_ftz(float x) {
+  float y;
+  asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
+  return y;
+}
+constexpr float kLn2f = 0.6931472f;  // the Cake kernels' literal (= fl(ln 2))
+// kGateCake: Cake's fused gate — x = a + dtb; softplus threshold 20 (x ≤ 20: lg2.approx.ftz(1 + __expf(x)) · ln 2);
+// e^g = __expf(−__expf(A_log) · softplus) — the kernel's own statements, in its order
+__device__ __forceinline__ float cake_eg(float a, float dtb, float alog) {
+  const float x = a + dtb;
+  float sp = x;
+  if (x <= 20.f) sp = lg2_ftz(1.0f + __expf(x)) * kLn2f;
+  const float ea = __expf(alog);
+  return __expf(-ea * sp);
+}
+// kBetaRcp: Cake's β = approx_rcp(1 + __expf(−b))
+__device__ __forceinline__ float cake_beta(float b) { return rcp_ftz(1.0f + __expf(-b)); }
 // conv1d (4 taps) + silu, rounded to bf16. Conv::fma: fp32 fma chain in tap order; Conv::bfp: products rounded to bf16
 __device__ __forceinline__ float silu_bf(float acc) { return bfr(acc / (1.f + __expf(-acc))); }
 __device__ __forceinline__ float conv_silu_fma(float x0, float x1, float x2, float x3, const float4& w) {
@@ -212,6 +263,10 @@ PLUS_DELTA_OPT(OptNC, kNC, int, kNC)
 PLUS_DELTA_OPT(OptOGate, kOGate, OGate, OGate::sig_after)
 PLUS_DELTA_OPT(OptNormPerHead, kNormPerHead, bool, false)
 PLUS_DELTA_OPT(OptPfTC, kPfTC, int, 8)
+PLUS_DELTA_OPT(OptLog1p, kSoftplusLog1p, bool, false)
+PLUS_DELTA_OPT(OptCake, kGateCake, bool, false)
+PLUS_DELTA_OPT(OptBetaRcp, kBetaRcp, bool, false)
+PLUS_DELTA_OPT(OptPfcSafe, kPfcSafeGate, bool, false)
 #undef PLUS_DELTA_OPT
 // presence-only optional field (no default value: absent = the code path without it)
 template <class P, class = void>
@@ -258,9 +313,34 @@ __device__ __forceinline__ float sig(float x) {
   else return sigm(x);
 }
 template <class P>
+__device__ __forceinline__ float beta_of(float x) {  // β from its logit (the output gate z keeps sig<P>)
+  if constexpr (OptBetaRcp<P>::v) return cake_beta(x);
+  else return sig<P>(x);
+}
+// l2norm of one vector's lane float4 from its sum of squares ss (warp_sum of dot4): q (with 128^-½) or a key
+template <class P>
+__device__ __forceinline__ void l2_apply(float4& x, float ss, bool is_q) {
+  if constexpr (P::kL2 == L2::div) {
+    const float n = sqrtf(ss + P::kL2Eps);
+    if (is_q) x.x = x.x / n * kQScale, x.y = x.y / n * kQScale, x.z = x.z / n * kQScale, x.w = x.w / n * kQScale;
+    else x.x /= n, x.y /= n, x.z /= n, x.w /= n;
+  } else if constexpr (P::kL2 == L2::rsq) {
+    const float r = rsqrtf(ss + P::kL2Eps);
+    if (is_q) x.x = x.x * r * kQScale, x.y = x.y * r * kQScale, x.z = x.z * r * kQScale, x.w = x.w * r * kQScale;
+    else x.x *= r, x.y *= r, x.z *= r, x.w *= r;
+  } else {  // L2::cake: Cake's k · k_norm, q · (rsqrt · scale)
+    const float r = rsqrtf(ss + P::kL2Eps);
+    const float f = is_q ? r * kQScale : r;
+    x.x *= f, x.y *= f, x.z *= f, x.w *= f;
+  }
+}
+template <class P>
 __device__ __forceinline__ float decay(float x, float dtb, float a) {  // e^g from the raw gate input x
   if constexpr (P::kGate == Gate::softplus) {
-    if constexpr (HasDecayLB<P>::value) return softplus_eg_lb(x, dtb, a, P::kDecayLB);
+    if constexpr (OptCake<P>::v) {  // (a = A_log: Consts' contract for such a policy)
+      static_assert(!HasDecayLB<P>::value, "kGateCake: no decay bound (Cake is taken only without one)");
+      return cake_eg(x, dtb, a);
+    } else if constexpr (HasDecayLB<P>::value) return expf(softplus_g_lb<OptLog1p<P>::v>(x, dtb, a, P::kDecayLB));
     else return softplus_eg(x, dtb, a);
   } else {
     static_assert(!HasDecayLB<P>::value, "kDecayLB: Gate::softplus only");
@@ -296,7 +376,7 @@ __device__ __forceinline__ void l2_gram(float* q, float* k, float* sc, int lane)
       const float nk = sqrtf(warp_sum(dot4(kv[u], kv[u])) + P::kL2Eps);
       kv[u].x /= nk, kv[u].y /= nk, kv[u].z /= nk, kv[u].w /= nk;
     }
-  } else {
+  } else if constexpr (P::kL2 == L2::rsq) {
     const float rq = rsqrtf(warp_sum(dot4(qv, qv)) + P::kL2Eps);
     qv.x = qv.x * rq * kQScale, qv.y = qv.y * rq * kQScale, qv.z = qv.z * rq * kQScale, qv.w = qv.w * rq * kQScale;
 #pragma unroll
@@ -304,6 +384,10 @@ __device__ __forceinline__ void l2_gram(float* q, float* k, float* sc, int lane)
       const float rk = rsqrtf(warp_sum(dot4(kv[u], kv[u])) + P::kL2Eps);
       kv[u].x *= rk, kv[u].y *= rk, kv[u].z *= rk, kv[u].w *= rk;
     }
+  } else {  // L2::cake
+    l2_apply<P>(qv, warp_sum(dot4(qv, qv)), true);
+#pragma unroll
+    for (int u = 0; u < U; u++) l2_apply<P>(kv[u], warp_sum(dot4(kv[u], kv[u])), false);
   }
   reinterpret_cast<float4*>(q)[lane] = qv;
 #pragma unroll
@@ -589,11 +673,11 @@ __global__ void __launch_bounds__(kThreads, P::kMinBlocks)
       sm.egs[tid][0] = decay<P>(word_bf(sm.aw[tid], h), gdt, ga);
     }
     if constexpr (U == 1) {
-      if (tid < n) sm.beta[tid][0] = sig<P>(word_bf(sm.bw[tid][0], h));
+      if (tid < n) sm.beta[tid][0] = beta_of<P>(word_bf(sm.bw[tid][0], h));
     } else {
       for (int e = tid; e < n * U; e += kThreads) {  // β of each update
         const int i = e / U, u = e % U;
-        sm.beta[i][u] = sig<P>(word_bf(sm.bw[i][u], h * U + u));
+        sm.beta[i][u] = beta_of<P>(word_bf(sm.bw[i][u], h * U + u));
       }
     }
     __syncthreads();
@@ -604,10 +688,13 @@ __global__ void __launch_bounds__(kThreads, P::kMinBlocks)
           const float nq = sqrtf(warp_sum(dot4(q, q)) + P::kL2Eps), nk = sqrtf(warp_sum(dot4(k, k)) + P::kL2Eps);
           q.x = q.x / nq * kQScale, q.y = q.y / nq * kQScale, q.z = q.z / nq * kQScale, q.w = q.w / nq * kQScale;
           k.x /= nk, k.y /= nk, k.z /= nk, k.w /= nk;
-        } else {
+        } else if constexpr (P::kL2 == L2::rsq) {
           const float rq = rsqrtf(warp_sum(dot4(q, q)) + P::kL2Eps), rk = rsqrtf(warp_sum(dot4(k, k)) + P::kL2Eps);
           q.x = q.x * rq * kQScale, q.y = q.y * rq * kQScale, q.z = q.z * rq * kQScale, q.w = q.w * rq * kQScale;
           k.x *= rk, k.y *= rk, k.z *= rk, k.w *= rk;
+        } else {  // L2::cake
+          l2_apply<P>(q, warp_sum(dot4(q, q)), true);
+          l2_apply<P>(k, warp_sum(dot4(k, k)), false);
         }
         reinterpret_cast<float4*>(sm.qs[i])[lane] = q;
         reinterpret_cast<float4*>(sm.ks[i])[lane] = k;

@@ -197,12 +197,14 @@ bidirectional SDPA over the image, 16 heads × 64, 2D RoPE on halves: h position
 the whole span is an image position for the router (`bias_vl`) and the Engram (DEAD, gate 0).
 
 ## TP2 (tools/tensor_table.py --world 2; engine/src/model/consts.h)
-- Heads 32 / 32 (wq_b columns, attn_sink, wo_a groups 4 / 4) → wo_b input half → fp32 all-reduce.
+- Heads 32 / 32 (wq_b columns, attn_sink, wo_a groups 4 / 4) → wo_b input half → fp32 all-reduce of the fp32 partials
+  (model.py at its MP 8 rounds each rank's partial to bf16 first; that form at our world 2 failed the reference gate).
 - Replicated: wq_a / q_norm / wkv / kv_norm (one latent row), compressor, indexer (all 32 heads on each rank: no
   all-reduce of the scores), router, mHC, norms, embed, Engram wkv / q / k, every cache (window, compressed, index keys).
 - Experts and the shared expert: half of every intermediate (1152) a rank → routed + shared partials summed in fp32, one
-  all-reduce (model.py: expert-parallel routed sum, all-reduce, then + the replicated shared expert — the same terms in
-  another fixed order).
+  all-reduce (model.py: expert-parallel routed sum with each expert's w2 output rounded to bf16, all-reduce, then + the
+  replicated shared expert's bf16 output — ours keeps the fp32 partials of the intermediate halves: the same terms
+  without those roundings).
 - Head: vocabulary halves → all-gather of the fp32 logits. Engram tables by head (heads 0–3 / 4–7 of every n-gram size).
 - Collectives a layer: attention out, MoE out (+ the two Engram layers, the head's gather). Each a fixed rank order.
 

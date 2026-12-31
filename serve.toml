@@ -245,6 +245,14 @@ stall_s = 0
 # (server/calltrace.py): where a request's time goes between the HTTP front's marks (timing.log) and the engine. Off for
 # serving.
 call_trace = false
+# A worker's receive of rank 0's calls (server/link.py SpinReader): > 0 = its engine thread reads the command link itself
+# and spins on it this many ms after each call before it blocks, so the next call starts without a thread's wake-up
+# from idle, and a child process keeps the CPU that takes the link's interrupts awake while calls come (≤ 2 s after the
+# last; not a transport proxy's CPU) — GB10, measured: rank 0 waits ~1 ms at each call's first collective for the
+# worker's reader thread and queue, ~0.5 ms with the spin alone (the interrupt CPU's wake-up), ~0.02 ms with both.
+# The same calls in the same order; two cores busy on a worker while it serves (its engine thread between calls, the
+# child). 0 = the reader thread and queue. A model turns it on.
+link_spin_ms = 0
 # Special-token text a client wrote (any added token's text, in every message incl. system, reasoning, tool-call names /
 # arguments and tool definitions) is encoded as ordinary text, so only the chat template's own markers are control
 # tokens (a plain tokenizer would turn a written special-token string into the real token). Prompts without such text:

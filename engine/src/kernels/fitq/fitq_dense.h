@@ -46,8 +46,9 @@
 #pragma once
 // (the test bindings' guard: switches newer than common-1.6.41 — dk64 … pf8n, dws, a8_xr; 3: fitq_glu_n; 4:
 // fitq_linear_relu2c; 5: FitqModel::dc_min_in; 6: FitqModel::dkw; 7: FitqModel::a8d / a8p, fitq_linear_a8o / a8i; 8:
-// FitqModel::pf8m / pf8s, fitq_test_r8)
-#define PLUS_FITQ_SWITCHES 8
+// FitqModel::pf8m / pf8s, fitq_test_r8; 9: fitq_cta_cap; 10: fitq_stripe; 11, 12: m5f-pfC's (FitqModel::dc_min_rows / g16,
+// ch1 / q256); 13: P1445 the single-linear operand entry — fitq_linear_n n 1, relu2c op; 14: FitqLin::kcut)
+#define PLUS_FITQ_SWITCHES 14
 #include <cuda_fp16.h>
 #include <cstddef>
 #include <cstdint>
@@ -81,6 +82,14 @@ struct FitqLin {
   const half* sin = nullptr;          // [in]  σ_in as fp16 ±1 (sign_in bits, 1.0 §5.5 LSB first: bit 1 → −1)
   const half* sout = nullptr;         // [out] σ_out as fp16 ±1 (out_signs bits); nullptr iff rot_out == 1
   bool a8d = false;                   // P1440 (FitqModel::a8d): this linear's decode-kind calls A8 (the model's choice)
+  // 0 by default (y as above): a K cut (a multiple of 1024 in (0, in)) — y = bf16(fl(bf16(y_lo)) + fl(bf16(y_hi))),
+  // y_lo / y_hi the calls of this linear's K parts [0, kcut) / [kcut, in) as input splits (TP slices below: each its
+  // own linear — its K1024 splits, chains and, A8, its own operand's centre sum) — a row-parallel linear's per-rank
+  // bf16 partials and their sum, on one rank (Mistral 5 Flash's DSA wo at the official TP2's rounding: P4866). bf16
+  // outputs of fitq_linear / fitq_linear_n only (other calls fail or are not taken); y must not overlap x. In one call
+  // where the rule's kernel has the form (two totals: fk_k, gemm_n + fin_n, dec_k's splits + fin_k, P1410's gemm8r_k),
+  // else as the two parts' calls (the lower one's bf16 y, the upper one's added onto it) — the same bits
+  int kcut = 0;
 };
 
 // The model's switches (read at every launch). a8 / a8_pf change the numbers (lossy, not patches): the model sets them
@@ -193,6 +202,35 @@ struct FitqModel {
   // on barriers of their own (the rows' block + scales freed once read into registers, before the MMAs; each half of
   // the fragments after its MMAs), so the producers refill each part as it is read — the same tiles and chains: same bits
   bool pf8s = false;
+  // off by default (a prompt A8 GEMM's row-block groups of 8, a last group of one block its own): a call of 8 k + 1 row
+  // blocks (e.g. 2,080 rows) runs its last block in the group before (gemm8r_k / gemm8w_k / gemm8c_k tile order,
+  // fitq_impl.cuh tgrp) — the weights streamed k times a call, not k + 1; and gemm8r_k's warps whose rows all lie
+  // past M (a partial last row tile) skip their MMAs — the same tiles and stored values: same bits (Mistral 5 Flash
+  // P4981)
+  bool grp9 = false;
+  // 0 by default (the rule: the A8 prompt decode cache takes calls of ≥ 2048 rows; an entry that does not fit drops
+  // every entry): P1442 fitq_dc_rows — the cache's row floor (> 0), e.g. 1024 for the SP halves of 2,048-row prefill
+  // lanes (gemm8r_k through the cache instead of gemm8w_k's in-CTA decode: the same fragments and chains — cached ==
+  // decoded, force 11 — same bits), and the cache a ring: an entry that does not fit at the end goes to the start and
+  // drops only the entries it overwrites (oldest first), so one lane segment's set survives the next segment's first
+  // entries (a fitq_linear_n call whose new span would overwrite one of its own hits: the old rule, all dropped); and
+  // P1410's persistent grid of a call of ≤ 2 waves takes every SM when pf_res's free SMs would cost it a wave (e.g. 96
+  // tiles: 2 rounds, not 3 — the same tiles: same bits)
+  int dc_min_rows = 0;
+  // off by default (a prompt A8 GEMM's row-block groups of 8 — 1024 rows' operand in L2 while the column blocks stream
+  // the weights): P1443 fitq_g16 — groups of 16 row blocks (a 2,048-row lane's operand, its weights streamed once a
+  // call instead of twice; with grp9 a last group of one block joins the one before) in gemm8w_k / gemm8c_k /
+  // gemm8r_k's tile order (tgrp), at K ≤ 6144 (the group's operand ≤ 12 MiB of the L2; K 11264 measured slower) —
+  // the same tiles and their operations, only their order: same bits
+  bool g16 = false;
+  // off by default (an A8 prompt-kind call's sums per K1024 split, the splits added — b12x's order): P1444 fitq_q256 —
+  // ch1: every A8 call of the prompt-chunk kind (kExl3Prefill) as one fp32 chain over its K128 blocks from +0 (T =
+  // fma(fl(Σ_b), s_b, T), v = +0 + T; the decode kinds keep theirs) — a fixed order at the same precision, but other
+  // bits than the splits' (an engine turns it on with its gate --pf and golden); every kernel of the kind alike (dec_k
+  // serial at ≤ 64 rows — no split partials —, gemm8w_k, gemm8c_k, gemm8r_k; not with a8d's gemm8d: then dec_k), so a
+  // row's bits stay independent of M; q256 (with ch1 and pf8n): the cached calls by gemm8q_k's 256 × 128 tiles (3/4
+  // of gemm8r_k's staged bytes a MAC) instead of gemm8r_k — the same chain: the same bits as ch1's other kernels
+  bool ch1 = false, q256 = false;
 };
 FitqModel fitq_model();  // MODEL: kernels/fitq/fitq.cu
 
@@ -245,7 +283,8 @@ struct FitqOp8 {
   int row_bytes;
 };
 // op (optional, prompt chunks): the members' A8 operand as given (no quant_k launch) — each y bitwise its own call's
-// (the operand is the same bits); not taken (false) without the A8 form, under a forced kernel other than 0 / 2 / 11
+// (the operand is the same bits); not taken (false) without the A8 form, under a forced kernel other than 0 / 2 / 11.
+// P1445: with op, one member (n 1) too — a single linear's call on a given operand
 bool fitq_linear_n(const FitqCall* c, int n, int kind, int M, cudaStream_t s, void* ws, const FitqOp8* op = nullptr);
 size_t fitq_ws_bytes_n(const FitqLin* const* w, int n, int M);
 // P1412 (a model's patch; nothing calls it by default): a gate ‖ up pair's SwiGLU in the GEMM — prompt chunks (kind
@@ -267,9 +306,11 @@ size_t fitq_ws_bytes_glu(const FitqLin& w, int M);
 // the decode cache: y [M, out] (ldy: 0 = out) = bf16(relu2c(fp32(bf16(v)))) with relu2c(h) = r · r, r = max(0, c ·
 // tanhf(h · fl(1/c))) (NaN kept) — kernels/gemm/gemm_fmt.cuh relu2c's operations (Mistral's fork mlp.py), the same bits
 // as the bf16 fitq_linear call followed by a pass of that relu2c over its output. ws: fitq_ws_bytes(w, M). false = not
-// taken (nothing launched: another kind, the A16 form, pf8n off, M ≤ 64, c 0, the cache does not take it).
+// taken (nothing launched: another kind, the A16 form, pf8n off, M ≤ 64, c 0, the cache does not take it). op
+// (optional, P1445): x's A8 operand as given (fitq_linear_n's FitqOp8 form, no quant_k launch; x then unread) — the
+// same bits (the operand is the same bits)
 bool fitq_linear_relu2c(const FitqLin& w, int kind, const bf16* x, int M, int ldx, bf16* y, float c, cudaStream_t s,
-                        void* ws, int ldy = 0);
+                        void* ws, int ldy = 0, const FitqOp8* op = nullptr);
 
 // P1441 (FitqModel::a8p with a8d): a decode-kind pair w1 → (P1413's clamped ReLU², c; c 0: none) → w2 as two calls
 // through an A8 operand buffer op (rows of fitq_a8op_row_bytes(w2) at op_ld bytes, op_ld % 16 == 0: [a: w2.in int8]
@@ -337,6 +378,22 @@ void fitq_quant8(const FitqLin& w, const bf16* x, int M, int ldx, int8_t* a, flo
 // gemm_cs whatever FitqModel::dcs; 32 / 33 dk's calls that P1411's gemm_wc (≤ 40 rows) / gemm_wt (≤ 56) can take by
 // it, whatever FitqModel::dws
 void fitq_test_force(int kernel);
+// fitq_cta_cap: the next A16 decode-kind calls' fused / three-kernel GEMM grids (fk_k, gemm_n, gemm_n2) at most
+// ctas CTAs, each CTA its items in turn (grid-stride; the same items' operations: the same bits) — a model's choice
+// around a call whose GEMM should leave SMs to a kernel beside it (0: none, the default); returns the value before
+int fitq_cta_cap(int ctas);
+// P1432 fitq_stripe: the next A16 decode-kind fitq_linear_n groups of 1 … 32 rows (members of one k; not those P1421's
+// sequence takes) by the whole-k stripe form (kernels/fitq/fitq_stripe.cuh: rot_n, then one CTA a 128-column block over
+// every K1024 split, each warp its 16-column stripe, the CTA's weights through one bulk-copy ring, the splits summed in
+// the CTA — a grid of the group's column blocks, 64 registers and ~23–29 KB of shared memory a CTA at ≤ 16 rows) — a
+// model's choice around a call whose GEMM should share the SMs with a kernel beside it (0: off, the default); the same
+// chains and sums: the same bits. Returns the value before
+int fitq_stripe(int on);
+// P1432's form forced (form: 0 the rule's — the CTA's bulk-copy ring; FITQ_TEST_KO builds: 1 a ring a warp of 16-byte
+// cp.async + the CTA's k rows into L2 16 ahead) — the same bits; st_info: the form's kernel at (code, M), no launch —
+// o[0] registers, o[1] local (spill) bytes, o[2] dynamic shared memory, o[3] CTAs an SM alone, o[4] static shared memory
+void fitq_test_st(int form);
+void fitq_test_st_info(int code, int M, int* o);
 // dk's GEMM config forced (pf: 0 the rule, 8 / 16 tiles a warp ahead) and its L2 prefetch distance (pfa: k rows, < 0
 // the default 4) — the same bits
 void fitq_test_dk(int pf, int pfa);
@@ -350,6 +407,9 @@ void fitq_test_ws(int ko, int pfa);  // P1411's gemm_wc knockouts (force 32): 1 
 // FITQ_TEST_KO builds: 1 no MMA, 2 no copies, 4 no epilogue — timing only, wrong values (4 also drops the MMAs, whose
 // sums it leaves unread); 8 the phase cycles, right values) — the same bits but the knockouts
 void fitq_test_r8(int v, int ko);
+// P1444's cached calls forced (q: −1 the model's rule, 0 gemm8r_k, 1 gemm8q_k wherever it can) — the same bits; + 10 ·
+// ko (FITQ_TEST_KO builds, timing only): gemm8q_k's knockout 1 (no MMA) / 2 (no copies past the first block)
+void fitq_test_q8(int q);
 void fitq_test_r8prof(unsigned long long* out);  // (FITQ_TEST_KO builds) ko 8's counters (8), then zeroed
 void fitq_test_wcs(int pb);  // P1421's blocks a gemm_wc launch at most (0: the rule, 2 · SMs); force 34: P1421 at any call
                              // of ≤ 40 rows it can cut — the same bits

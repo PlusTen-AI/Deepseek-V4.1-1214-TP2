@@ -10,7 +10,7 @@
 </p>
 
 **DeepSeek's DeepSeek-V4.1-Flash-1214 — every expert, its Engram memory, its own drafter and its vision tower —
-computed the way DeepSeek's own code computes it, on two DGX Sparks, at its full 1M-token context.** Nothing dropped,
+computed in DeepSeek's own formats, on two DGX Sparks, at its full 1M-token context.** Nothing dropped,
 nothing approximated: an engine written for this one model, from DeepSeek's reference code, with every kernel built
 for the Spark.
 
@@ -21,17 +21,17 @@ for the Spark.
 > **Installing this with an AI agent?** Point it at [AGENTS.md](AGENTS.md): every step, how to check it, and when to
 > stop and ask you. Agents: start there.
 
-<!-- NUMBERS: server/bench_lite.py, 2026-12-17, engine 1.0.0 on one pair, served defaults + effort max; the cold-prompt read
-     from a prefill run on the same day and server; the KL from the pack's card (Weights). A new version adds a column and
-     keeps the earlier ones. 1.0.13 (2026-12-25, same pair): the cold-prompt read and the next turn measured again the
-     same way; the outputs are the same bits as 1.0 (same KL), the decode step unchanged (not re-measured). -->
-| DeepSeek-V4.1-Flash on 2× DGX Spark (2.8 pack · 1M · served defaults · effort max) | 1.0 | 1.0.13 |
-| :--- | ---: | ---: |
-| quality: KL from the original checkpoint, final answers | **0.0143** | **0.0143** |
-| reading a cold 131K-token prompt | 3,577 tok/s · 36.6 s | **3,962 tok/s** · 33.1 s |
-| the next turn (+8,006 new tokens), first token | 3.31 s | **3.04 s** |
-| one agent writing code, tok/s | **84.8** | unchanged |
-| four agents at once, total, tok/s | **154.2** | unchanged |
+<!-- NUMBERS: server/bench_lite.py, 2026-12-30, engine 1.0.29 on one pair, served defaults, effort max, T 1.0, seed 1,
+     8K context, full replies (cap 8192); decode and prefill each on a fresh start; the cold-prompt read is the 128K row
+     (130,405 tokens) of the prefill table, the next turn follows it (+9,114 new tokens); the KL from the pack's card
+     (Weights). -->
+| DeepSeek-V4.1-Flash on 2× DGX Spark (2.8 pack · 1M · served defaults · effort max) | 1.0.29 |
+| :--- | ---: |
+| quality: KL from the original checkpoint, final answers | **0.0143** |
+| reading a cold 128K-token prompt (130,405 tokens) | **4,313 tok/s** · 30.2 s |
+| the next turn (+9,114 new tokens), first token | **3.36 s** |
+| one agent writing code, tok/s | **90.2** |
+| four agents at once, total, tok/s | **163.7** |
 
 ```sh
 git clone https://github.com/PlusTen-AI/Deepseek-V4.1-1214-TP2.git \
@@ -44,7 +44,7 @@ cp serve.local.toml.example serve.local.toml   # the worker, its CX7 address, th
 
 > Cloned before 2026-12-29? The repository history was rewritten that day (how the engine works is unchanged), so `git pull` stops with "unrelated histories". Run `git fetch origin && git reset --hard origin/main` once. Your git-ignored local files (`serve.local.toml`, `tools/site.local.sh`, …) stay.
 
-**Engine: Plus 1.0.29** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
+**Engine: Plus 1.0.30** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
 
 ## Why this engine
 
@@ -92,27 +92,46 @@ original run with DeepSeek's `inference/model.py`.
   `SHA256SUMS` replaced by `ablit/`'s, plus its shard and `ABLIT.json`, sha256 checked; `./start.sh --ablit` serves it.
   Refusals are removed: what you generate and how you use it is your own responsibility (see `ablit/README.md`).
 
+| Precision, per part | Official (DeepSeek's `inference/model.py`) | Ours |
+| :--- | :--- | :--- |
+| routed experts | FP4 weights, FP8 activations (W4A8); each expert's output rounded to BF16, fp32 sum | EXL3 weights (each expert at its own width), 16-bit activations; each rank's half of every expert summed in fp32, no per-expert BF16 rounding² |
+| shared expert | FP8 weights, FP8 activations (W8A8); its output BF16 | EXL3 weights, 16-bit activations; summed in fp32 with the routed experts² |
+| attention, indexer query | FP8 weights, FP8 activations (W8A8); the output projection's partial rounded to BF16 on each of 8 ranks, fp32 all-reduce | EXL3 weights, 16-bit activations; the two ranks' fp32 partials summed, one rounding³ |
+| head | BF16 weights in an fp32 GEMM, fp32 logits | EXL3 weights, fp32 logits |
+| router, compressors, indexer keys, mHC, norms, embedding, vision tower | as stored | the same |
+| Engram tables | FP8 as published | the same |
+| caches | window K/V FP8, compressed K/V and index keys FP4 | the same |
+| DSpark drafter | FP8 linears (W8A8), FP4 experts (W4A8), as the checkpoint stores them | 4-bit EXL3 from the pack, 16-bit activations — drafts only: the target checks every token |
+
+² Ours splits every expert's intermediate in halves across the two Sparks; matching the per-expert rounding would mean a
+per-expert exchange or whole experts a rank, at a decode cost, for no expected gain in quality. ³ DeepSeek runs this model on 8
+GPUs; rounding our two partials the same way failed our reference gate, so the fp32 form stays. FP8 prompt activations
+are an option ([below](#fp8-prompt-chunks)).
+
 ## Performance
 
 Every number here is measured the way the engine is used: served defaults, **reasoning always at max**, full replies.
 Benchmark figures that mean nothing in real use, such as short runs with reasoning turned off, are not shown.
 
-<!-- NUMBERS (continued): server/bench_lite.py, the same runs; the prefill table from a prefill run on the same day and
-     server; the needle line from checks/server_check.py. -->
+<!-- NUMBERS (continued): server/bench_lite.py, the same runs as the summary table (engine 1.0.29, 2026-12-30); the
+     prefill table from a prefill run on a fresh start of the same pair; the needle line from checks/server_check.py; the 8K row
+     re-measured at exactly 8,192 tokens on the 1.0.30 tree (2026-12-30). -->
 | Decode (bench_lite · 8K context · effort max · T 1.0 · seed 1) | tok/s | accepted drafts |
 | :--- | ---: | ---: |
-| 1 agent writing code | **84.8** | 75 % |
-| 4 at once writing code (total) | **154.2** | 81 % |
-| 1 agent writing prose | 62.7 | 63 % |
-| 4 at once writing prose (total) | 139.0 | 71 % |
+| 1 agent writing code | **90.2** | 72 % |
+| 4 at once writing code (total) | **163.7** | 75 % |
+| 1 agent writing prose | 61.7 | 54 % |
+| 4 at once writing prose (total) | 131.9 | 59 % |
 
-| Prefill (a cold prompt · one request) | 1.0 · tok/s | 1.0 · first token | 1.0.13 · tok/s | 1.0.13 · first token |
-| :--- | ---: | ---: | ---: | ---: |
-| 8,192 tokens | 2,757 | 2.97 s | 3,025 | 2.71 s |
-| 32,768 tokens | 3,252 | 10.07 s | 3,677 | 8.91 s |
-| 65,536 tokens | 3,464 | 18.92 s | 3,976 | 16.48 s |
-| 131,072 tokens | 3,577 | 36.64 s | **3,962** | 33.08 s |
-| 262,144 tokens | 3,534 | 74.17 s | **4,020** | 65.21 s |
+| Prefill (a cold prompt · one request) | tokens read | tok/s | first token |
+| :--- | ---: | ---: | ---: |
+| 8K | 8,192 | 3,234 | 2.53 s |
+| 32K | 42,530 | 3,758 | 11.32 s |
+| 64K | 65,169 | 4,104 | 15.88 s |
+| 128K | 130,405 | **4,313** | 30.24 s |
+| 256K | 260,852 | **4,468** | 58.38 s |
+
+The next turn, after the 128K read (+9,114 new tokens, 93 % reused): first token in **3.36 s**.
 
 A prompt near the 1M limit (998,935 tokens) is read and answered in 366 s (engine 1.0).
 

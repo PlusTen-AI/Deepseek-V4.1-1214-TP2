@@ -122,6 +122,10 @@ def main():
                     "input's four as one call vs four)")
     ap.add_argument("--codes", default="", help="only these codes (comma list)")
     ap.add_argument("--m5f-pf", action="store_true", help="P1410 at Mistral 5 Flash's shapes only (bits off == on, ms)")
+    ap.add_argument("--m5f-q256", action="store_true", help="P1444 (one chain, 256 × 128 tiles) at Mistral 5 Flash's "
+                    "prompt shapes only (bits gemm8q_k == gemm8r_k, small-M rows, ms)")
+    ap.add_argument("--m5f-pfc", action="store_true", help="P1442 / P1427 / P1443 at Mistral 5 Flash's prompt shapes "
+                    "only (bits vs the first arm, ms; quant_k alone)")
     ap.add_argument("--glim", action="store_true", help="P1410 at Muse Glimmer's shapes only (bits off == on, ms)")
     ap.add_argument("--time-codes", default="", help="--time at Glimmer's 6656 → 9984 for these codes (comma list)")
     ap.add_argument("--glu", action="store_true", help="P1412 at Muse Glimmer's gate ‖ up only (bits, ms) + the decode "
@@ -150,6 +154,15 @@ def main():
         sys.exit(1 if bad else 0)
     if a.a8d:
         a8d_test(X, F2, gen, bad)
+        print("PASS" if not bad else "FAIL:\n  " + "\n  ".join(bad))
+        sys.exit(1 if bad else 0)
+    if a.m5f_q256:
+        X.test_r8(3, 0)  # (P1427's V 3: Flash's form)
+        m5f_q256(X, bad)
+        print("PASS" if not bad else "FAIL:\n  " + "\n  ".join(bad))
+        sys.exit(1 if bad else 0)
+    if a.m5f_pfc:
+        m5f_pfc(X, bad)
         print("PASS" if not bad else "FAIL:\n  " + "\n  ".join(bad))
         sys.exit(1 if bad else 0)
     if a.m5f_pf:
@@ -699,6 +712,295 @@ def m5f_pf(X, bad):
             print(f"m5f-pf {name:9s} {K:5d}→{N:5d} M {M:4d}: off {ts[0]:7.4f} → on {ts[1]:7.4f} ms ({ts[0] / fl:.2f}× → "
                   f"{ts[1] / fl:.2f}×)  floor {fl:7.4f}  y {'== (bits)' if same else 'DIFFERS'}", flush=True)
     X.set_model(True, False)
+    torch.cuda.empty_cache()
+
+
+def m5f_pfc(X, bad):
+    """m5f-pfC (12-30) at Mistral 5 Flash's TP2 A8 prompt calls (a8_xr off; P1410 pf8n, P4798 pf_res 1, P4981 grp9 —
+    the engine's form): bits of every arm == the case's first arm, ms a call with the decode cache warm vs the int8 floor.
+      P1442  FitqModel::dc_min_rows / dc_min_in 1024 (the cache at the SP halves and short K: gemm8r_k instead of
+             gemm8w_k) — gdp.wo (fq5 1280 → 5632, M 2048 / 2080), the latent up's halves (1536 → 2816 × 2), moe.down's
+             (5632 → 768 × 2) and dsa.wo's (8192 → 2816 × 2) at M 1024 / 1040 (a lane's SP half); then with P1427 (V 3)
+      P1427  V 0 vs V 3 where it was not measured: sh.w1 relu2c (5632 → 3584), sh.w2 (3584 → 5632) at M 2048, and the
+             GDP input / sh.w2 at M 2080 (grp9's dead warps under V 3's part barriers)
+      P1443  FitqModel::g16 (row-block groups of 16) with V 3: the GDP input, sh.w2, dense w2 (K 11264) at M 2048 / 2080
+      quant_k  the A8 operand alone (M 2048, K 5632) vs its bytes at 237 GB/s"""
+    X.set_model(True, True)
+    X.set_a8_xr(False)
+    X.set_pf8n(True)
+    X.set_pf_grp(True, False, 1)
+    X.dcache(480 << 20)
+
+    def mk(code, K, N, si=None):
+        cv, W, c, unit, wide = CODES[code]
+        st = torch.randint(-2**31, 2**31 - 1, (K // 16, N // 16, W), dtype=torch.int32, device="cuda")
+        sr = torch.rand(N, device="cuda") * 0.02 + 0.005
+        si = si if si is not None else (torch.randint(0, 2, (K,), device="cuda") * 2 - 1).half()
+        so = (torch.randint(0, 2, (N,), device="cuda") * 2 - 1).half()
+        return st, sr, si, so, cv, unit
+
+    sig = lambda K: (torch.randint(0, 2, (K,), device="cuda") * 2 - 1).half()  # noqa: E731
+
+    def group(K, Ns):
+        s_ = sig(K)
+        return [mk("fq5", K, n, s_) for n in Ns]
+
+    def case_n(name, L, x):  # a fitq_linear_n group on one x (bf16 out)
+        a_ = ([l[0] for l in L], [l[1] for l in L], [l[2] for l in L], [l[3] for l in L], L[0][4], L[0][5], 128)
+        K, N = int(x.shape[1]), sum(l[0].shape[1] * 16 for l in L)
+        return (name, K, N, lambda: X.linear_n(*a_, [x] * len(L), 1, False),
+                lambda it: X.bench_n(*a_[:4], len(L), *a_[4:], x, True, 1, it))
+
+    def case_1(name, L, x):
+        K, N = int(x.shape[1]), L[0].shape[1] * 16
+        return (name, K, N, lambda: [X.linear(*L, 128, x, 1, None, 1, True, 0)],
+                lambda it: X.bench(*L, 128, x, 1, 1, it))
+
+    def case_r(name, L, x):  # P1413's fused relu2c (sh.w1)
+        K, N = int(x.shape[1]), L[0].shape[1] * 16
+        return (name, K, N, lambda: X.relu2c(*L, 128, x, 16.0, 0), lambda it: X.relu2c(*L, 128, x, 16.0, it)[1].item())
+
+    def arms(tag, cs, M, aa):  # aa: (name, setter) — each case's y == its first arm's
+        for name, K, N, run, tm in cs:
+            it = max(3, int(40 * 2048 / M))
+            fl = 2 * M * K * N / 206e12 * 1e3
+            ref, line = None, []
+            for an, setf in aa:
+                setf()
+                X.dcache_clear()
+                y = [t.cpu() for t in run()]
+                ms = tm(it)
+                ok = len(y) > 0 and (ref is None or (len(y) == len(ref) and all(torch.equal(p, q) for p, q in zip(ref, y))))
+                if ref is None:
+                    ref = y
+                if not ok:
+                    bad.append(f"m5f-pfc {tag} {name} M {M} {an}: y {'not taken' if not y else '!= ' + aa[0][0]}")
+                line.append(f"{an} {ms:.4f} ({ms / fl:.2f}×){'' if ok else ' DIFFERS'}")
+            print(f"pfc {tag} {name:9s} {K:5d}→{N:5d} M {M}: floor {fl:.4f} · " + " · ".join(line), flush=True)
+            X.dcache_clear()
+
+    def dc(rows, v, g16=False):
+        def f():
+            X.set_dc_rows(rows, rows)
+            X.test_r8(v, 0)
+            X.set_pf_grp(True, g16, 1)
+        return f
+
+    # ---- P1442's ring: a cache of 60 MiB through calls past it (eviction from the start, a pair whose span would
+    # overwrite its own hit) — each y == the same call on a cleared cache
+    X.set_dc_rows(1024, 1024)
+    X.dcache(60 << 20)
+    M = 1024
+    wo = group(8192, (2816, 2816))
+    dn = group(5632, (768, 768))
+    s1, s2 = mk("fq5", 5632, 3584), mk("fq5", 3584, 5632)
+    xo = (torch.randn(M, 8192, device="cuda") * 2).bfloat16()
+    xd = (torch.randn(M, 5632, device="cuda") * 2).bfloat16()
+    xh = (torch.randn(M, 3584, device="cuda") * 2).bfloat16()
+    c_wo1 = case_1("wo[0]", wo[0], xo)
+    c_wo = case_n("wo pair", wo, xo)
+    seq = [case_n("down pair", dn, xd), case_1("s1", s1, xd), case_1("s2", s2, xh), c_wo, case_1("s1", s1, xd), c_wo,
+           c_wo1, case_1("s1", s1, xd), c_wo, case_n("down pair", dn, xd), case_1("s2", s2, xh), case_1("s1", s1, xd),
+           c_wo1, c_wo, case_n("down pair", dn, xd), case_1("s2", s2, xh)]
+    refs = {}
+    for name, _, _, run, _ in seq:
+        if name not in refs:
+            X.dcache_clear()
+            refs[name] = [t.cpu() for t in run()]
+    X.dcache_clear()
+    nring = 0
+    for name, _, _, run, _ in seq:
+        y = [t.cpu() for t in run()]
+        if not (len(y) == len(refs[name]) and all(torch.equal(p, q) for p, q in zip(refs[name], y))):
+            bad.append(f"m5f-pfc ring: {name} (call {nring}) != the cleared cache's")
+        nring += 1
+    print(f"pfc ring 60 MiB: {nring} calls, y {'== (bits)' if not any('ring' in b for b in bad) else 'DIFFERS'}",
+          flush=True)
+    del wo, dn, s1, s2, xo, xd, xh, seq, refs
+    X.dcache(480 << 20)
+    torch.cuda.empty_cache()
+    # ---- P1442 (+ P1427): the short-K and SP-half calls
+    gwo = [mk("fq5", 1280, 5632)]
+    up = group(1536, (2816, 2816))
+    down = group(5632, (768, 768))
+    wo = group(8192, (2816, 2816))
+    a1442 = [("today", dc(0, 0)), ("P1442", dc(1024, 0)), ("P1442+V3", dc(1024, 3))]
+    for M in (2048, 2080):
+        x = (torch.randn(M, 1280, device="cuda") * 2).bfloat16()
+        arms("P1442", [case_1("gdp.wo", gwo[0], x)], M, a1442)
+    for M in (1024, 1040):
+        xu = (torch.randn(M, 1536, device="cuda") * 2).bfloat16()
+        xd = (torch.randn(M, 5632, device="cuda") * 2).bfloat16()
+        xo = (torch.randn(M, 8192, device="cuda") * 2).bfloat16()
+        arms("P1442", [case_n("moe.up", up, xu), case_n("moe.down", down, xd), case_n("dsa.wo", wo, xo)], M, a1442)
+        del xu, xd, xo
+    del gwo, up, down, wo
+    torch.cuda.empty_cache()
+    # ---- P1427 where not on record, and with grp9's dead warps (M 2080)
+    w1, w2 = mk("fq5", 5632, 3584), mk("fq5", 3584, 5632)
+    gdp = group(5632, (2560, 7680, 3840, 1280))
+    a1427 = [("V0", dc(0, 0)), ("V3", dc(0, 3))]
+    x = (torch.randn(2048, 5632, device="cuda") * 4).bfloat16()
+    xh = (torch.randn(2048, 3584, device="cuda") * 2).bfloat16()
+    arms("P1427", [case_r("sh.w1 r2c", w1, x), case_1("sh.w2", w2, xh)], 2048, a1427)
+    x = (torch.randn(2080, 5632, device="cuda") * 2).bfloat16()
+    xh = (torch.randn(2080, 3584, device="cuda") * 2).bfloat16()
+    arms("P1427", [case_n("gdp.in", gdp, x), case_1("sh.w2", w2, xh)], 2080, a1427)
+    # ---- P1443 (with V 3): row-block groups of 16
+    dw2 = mk("fq5", 11264, 5632)
+    a1443 = [("G8", dc(1024, 3)), ("G16", dc(1024, 3, True))]
+    for M in (2048, 2080):
+        x = (torch.randn(M, 5632, device="cuda") * 2).bfloat16()
+        xh = (torch.randn(M, 3584, device="cuda") * 2).bfloat16()
+        xw = (torch.randn(M, 11264, device="cuda") * 2).bfloat16()
+        arms("P1443", [case_n("gdp.in", gdp, x), case_1("sh.w2", w2, xh), case_1("dense.w2", dw2, xw)], M, a1443)
+        del x, xh, xw
+    # ---- quant_k alone: the A8 operand of a lane's GDP input (bf16 2048 × 5632 → int8 + scales)
+    x = (torch.randn(2048, 5632, device="cuda") * 2).bfloat16()
+    L = gdp[0]
+    for _ in range(3):
+        X.quant8(*L, 128, x)
+    e0, e1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+    e0.record()
+    for _ in range(20):
+        X.quant8(*L, 128, x)
+    e1.record()
+    torch.cuda.synchronize()
+    ms = e0.elapsed_time(e1) / 20
+    by = 2048 * 5632 * 3 + 2048 * 44 * 4
+    print(f"pfc quant_k 5632 M 2048: {ms:.4f} ms · bytes {by / 1e6:.1f} MB → {by / ms / 1e6:.0f} GB/s (DRAM floor "
+          f"{by / 237e9 * 1e3:.4f} ms)", flush=True)
+    del x, gdp, w1, w2, dw2
+    X.dcache_clear()
+    X.test_r8(-1, 0)
+    X.set_dc_rows(0, 0)
+    X.set_pf_grp(False, False, 0)
+    X.set_pf8n(False)
+    X.set_a8_xr(True)
+    X.set_model(True, False)
+    torch.cuda.empty_cache()
+
+
+def m5f_q256(X, bad):
+    """P1444 fitq_q256 at Mistral 5 Flash's TP2 A8 prompt calls (a8_xr off; P1410 pf8n, P4798 pf_res 1, P4981 grp9,
+    P1442 dc rows 1024, P1427 V 3 — the engine's form): ch1 (one fp32 chain over the K128 blocks) by gemm8r_k vs by
+    gemm8q_k (256 × 128 tiles) — y bitwise equal; the rows of M 40 (dec_k serial) and M 200 (gemm8w_k) calls == the
+    same rows of the big call (a row's bits independent of M); ms a call (cache warm) for the split chain (today), ch1
+    gemm8r_k, ch1 gemm8q_k vs the int8 floor; max |Δ| / max |y| of ch1 vs the splits (information)"""
+    X.set_model(True, True)
+    X.set_a8_xr(False)
+    X.set_pf8n(True)
+    X.set_pf_grp(True, False, 1)
+    X.set_dc_rows(1024, 1024)
+    X.dcache(480 << 20)
+
+    def mk(code, K, N, si=None):
+        cv, W, c, unit, wide = CODES[code]
+        st = torch.randint(-2**31, 2**31 - 1, (K // 16, N // 16, W), dtype=torch.int32, device="cuda")
+        sr = torch.rand(N, device="cuda") * 0.02 + 0.005
+        si = si if si is not None else (torch.randint(0, 2, (K,), device="cuda") * 2 - 1).half()
+        so = (torch.randint(0, 2, (N,), device="cuda") * 2 - 1).half()
+        return st, sr, si, so, cv, unit
+
+    def group(K, Ns, code="fq5"):
+        s_ = (torch.randint(0, 2, (K,), device="cuda") * 2 - 1).half()
+        return [mk(code, K, n, s_) for n in Ns]
+
+    def runner(kind, L, x):  # → (run, timed) on rows x
+        if kind == "n":
+            a_ = ([l[0] for l in L], [l[1] for l in L], [l[2] for l in L], [l[3] for l in L], L[0][4], L[0][5], 128)
+            return (lambda: X.linear_n(*a_, [x] * len(L), 1, False),
+                    lambda it: X.bench_n(*a_[:4], len(L), *a_[4:], x, True, 1, it))
+        if kind == "r":
+            return (lambda: X.relu2c(*L[0], 128, x, 16.0, 0), lambda it: X.relu2c(*L[0], 128, x, 16.0, it)[1].item())
+        return (lambda: [X.linear(*L[0], 128, x, 1, None, 1, True, 0)], lambda it: X.bench(*L[0], 128, x, 1, 1, it))
+
+    def small(kind, L, x):  # the call at M ≤ 64 / ≤ 1023 (relu2c's fused form needs the cache: the bf16 call + glue pass)
+        if kind == "r":
+            h = X.linear(*L[0], 128, x, 1, None, 1, True, 0)
+            return [X.relu2c_ref(h, 16.0, 0)[0]]
+        return [X.linear(*l, 128, x, 1, None, 1, True, 0) for l in L]  # (members one by one: any M)
+
+    def arm(ch1, q):
+        X.set_ch1(ch1, q == 1)
+        X.test_q8(q)
+
+    cases = [  # name, kind (n: fitq_linear_n group, 1: single, r: P1413 relu2c), linear(s), K, M list, invariance check
+        ("gdp.in", "n", group(5632, (2560, 7680, 3840, 1280)), 5632, (2048, 2080), True),
+        ("dsa.qkv", "n", group(5632, (8192, 256, 256)), 5632, (2048, 1024), False),
+        ("dsa.iq", "1", [mk("fq6", 5632, 1024)], 5632, (2048, 1024), False),
+        ("dsa.wo", "n", group(8192, (2816, 2816)), 8192, (2048,), False),
+        ("gdp.wo", "1", [mk("fq5", 1280, 5632)], 1280, (2048,), True),
+        ("sh.w1 r2c", "r", [mk("fq5", 5632, 3584)], 5632, (2048,), True),
+        ("sh.w2", "1", [mk("fq5", 3584, 5632)], 3584, (2048,), True),
+        ("dense.w1 r2c", "r", [mk("fq5", 5632, 11264)], 5632, (2048,), False),
+        ("dense.w2", "1", [mk("fq5", 11264, 5632)], 11264, (2048,), False),
+        ("moe.up", "n", group(1536, (2816, 2816)), 1536, (1024,), False),
+        ("moe.down", "n", group(5632, (768, 768)), 5632, (1024, 1040), True),
+    ]
+    tot = {"split": 0.0, "ch1 r8": 0.0, "ch1 q256": 0.0}
+    for name, kind, L, K, Ms, inv in cases:
+        N = sum(l[0].shape[1] * 16 for l in L)
+        for M in Ms:
+            x = (torch.randn(M, K, device="cuda") * (4 if kind == "r" else 2)).bfloat16()
+            run, tm = runner(kind, L, x)
+            it = max(3, int(40 * 2048 / M))
+            fl = 2 * M * K * N / 206e12 * 1e3
+            ys, line = {}, []
+            for an, ch1, q in (("split", False, 0), ("ch1 r8", True, 0), ("ch1 q256", True, 1)):
+                arm(ch1, q)
+                X.dcache_clear()
+                ys[an] = [t.cpu() for t in run()]
+                ms = tm(it)
+                tot[an] += ms if M in (2048, 1024) and (M == 2048 or name.startswith("moe")) else 0.0
+                line.append(f"{an} {ms:.4f} ({ms / fl:.2f}×)")
+            same = len(ys["ch1 r8"]) > 0 and all(torch.equal(p, q) for p, q in zip(ys["ch1 r8"], ys["ch1 q256"]))
+            if not same:
+                bad.append(f"q256 {name} M {M}: gemm8q_k y != gemm8r_k's (ch1)")
+            d = max(float((p.float() - q.float()).abs().max()) / max(float(p.float().abs().max()), 1e-30)
+                    for p, q in zip(ys["split"], ys["ch1 r8"]))
+            iv = ""
+            if inv and M == Ms[0]:  # the rows of small calls (ch1, the rule) == the big call's
+                arm(True, -1)
+                X.set_ch1(True, True)
+                X.dcache_clear()
+                ok = True
+                for m in (40, 200):
+                    ysm = [t.cpu() for t in small(kind, L, x[:m].contiguous())]
+                    ok = ok and len(ysm) == len(ys["ch1 q256"]) and all(torch.equal(p[:m], q) for p, q in
+                                                                          zip(ys["ch1 q256"], ysm))
+                if not ok:
+                    bad.append(f"q256 {name}: rows of M 40 / 200 != the M {M} call's (ch1)")
+                iv = f" · rows of M 40 / 200 {'== (bits)' if ok else 'DIFFER'}"
+            print(f"q256 {name:12s} {K:5d}→{N:5d} M {M}: floor {fl:.4f} · " + " · ".join(line) +
+                  f" · y q256 {'== r8' if same else 'DIFFERS'} · ch1 vs split max|Δ|/max|y| {d:.2e}{iv}", flush=True)
+            del x, ys
+            X.dcache_clear()
+    print("q256 sum (M 2048, moe.* at 1024; a lane each): " + " · ".join(f"{k} {v:.3f} ms" for k, v in tot.items()),
+          flush=True)
+    # gemm8q_k's knockouts (timing only): 1 no MMA (copies + barriers), 2 no copies past the first block
+    for name, kind, L, K, Ms, inv in cases[:1] + [c_ for c_ in cases if c_[0] == "sh.w2"]:
+        N = sum(l[0].shape[1] * 16 for l in L)
+        x = (torch.randn(2048, K, device="cuda") * 2).bfloat16()
+        run, tm = runner(kind, L, x)
+        line = []
+        for an, q in (("q256", 1), ("ko1 no-MMA", 11), ("ko2 no-copy", 21)):
+            X.set_ch1(True, True)
+            X.test_q8(q)
+            X.dcache_clear()
+            run()
+            line.append(f"{an} {tm(20):.4f}")
+        print(f"q256 ko {name:9s} M 2048: " + " · ".join(line), flush=True)
+        del x
+    X.test_q8(-1)
+    X.set_ch1(False, False)
+    X.set_dc_rows(0, 0)
+    X.set_pf_grp(False, False, 0)
+    X.test_r8(-1, 0)
+    X.set_pf8n(False)
+    X.set_a8_xr(True)
+    X.set_model(True, False)
+    X.dcache_clear()
     torch.cuda.empty_cache()
 
 

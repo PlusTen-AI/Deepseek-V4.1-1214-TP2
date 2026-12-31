@@ -24,7 +24,8 @@ struct PomArgs {
   long ldo = 0;
 };
 
-template <int NH, int D, class Ex2, int NT = 1024>
+// RCP (off by default): lse_mix<2, true> — the merge's · sp_rcp(den) form (core/split.h), as the model's merge kernel
+template <int NH, int D, class Ex2, int NT = 1024, bool RCP = false>
 struct PomPol {
   static_assert(NH % 4 == 0 && D % 4 == 0, "persist pom: 16-byte pieces");
   using Args = PomArgs;
@@ -55,8 +56,8 @@ struct PomPol {
       float w[2];
       const float den = lse_weights(L, w, Ex2{});
       const float v0[2] = {x0.x, x1.x}, v1[2] = {x0.y, x1.y}, v2[2] = {x0.z, x1.z}, v3[2] = {x0.w, x1.w};
-      const float z0 = lse_mix(v0, w, den), z1 = lse_mix(v1, w, den), z2 = lse_mix(v2, w, den),
-                  z3 = lse_mix(v3, w, den);
+      const float z0 = lse_mix<2, RCP>(v0, w, den), z1 = lse_mix<2, RCP>(v1, w, den), z2 = lse_mix<2, RCP>(v2, w, den),
+                  z3 = lse_mix<2, RCP>(v3, w, den);
       *reinterpret_cast<uint2*>(orow + h * D + d) = make_uint2(latent::pack2(z0, z1), latent::pack2(z2, z3));
     }
   }

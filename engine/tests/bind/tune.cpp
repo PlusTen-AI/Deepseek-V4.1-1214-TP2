@@ -256,6 +256,36 @@ double bench_glu(int64_t g, int64_t u, torch::Tensor x, int M, int iters) {
   return ms / iters;
 }
 #endif
+#ifdef PLUS_LIN_SIDE  // lin_forward_side (Mistral 5 Nano test_lin12.py --side): bf16 out; every output byte 0xFF first
+torch::Tensor run_side(int64_t h, torch::Tensor x, int M) {
+  TORCH_CHECK(x.is_cuda() && x.dtype() == torch::kBFloat16 && x.is_contiguous());
+  auto y = outs({h}, x, M, false)[0];
+  C10_CUDA_CHECK(cudaMemsetAsync(y.data_ptr(), 0xFF, y.numel() * y.element_size(), cur()));
+  lin_forward_side(g_lin.at(h), reinterpret_cast<const bf16*>(x.data_ptr()), static_cast<bf16*>(y.data_ptr()), M, cur());
+  return y;
+}
+// ms per lin_forward_side call (bench's form: copy i % copies)
+double bench_side(std::vector<int64_t> hs, torch::Tensor x, int M, int iters) {
+  auto st = cur();
+  auto y = outs({hs.at(0)}, x, M, false)[0];
+  const bf16* xp = reinterpret_cast<const bf16*>(x.data_ptr());
+  bf16* yp = static_cast<bf16*>(y.data_ptr());
+  const int ng = int(hs.size());
+  for (int i = 0; i < std::max(ng, 3); i++) lin_forward_side(g_lin.at(hs[i % ng]), xp, yp, M, st);
+  cudaEvent_t e0, e1;
+  C10_CUDA_CHECK(cudaEventCreate(&e0));
+  C10_CUDA_CHECK(cudaEventCreate(&e1));
+  C10_CUDA_CHECK(cudaStreamSynchronize(st));
+  C10_CUDA_CHECK(cudaEventRecord(e0, st));
+  for (int i = 0; i < iters; i++) lin_forward_side(g_lin.at(hs[(i + 1) % ng]), xp, yp, M, st);
+  C10_CUDA_CHECK(cudaEventRecord(e1, st));
+  C10_CUDA_CHECK(cudaEventSynchronize(e1));
+  float ms = 0;
+  C10_CUDA_CHECK(cudaEventElapsedTime(&ms, e0, e1));
+  cudaEventDestroy(e0), cudaEventDestroy(e1);
+  return ms / iters;
+}
+#endif
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -286,6 +316,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("run_q8", &run_q8);
   m.def("q8_tile", &q8_tile);
   m.def("bench", &bench);
+#ifdef PLUS_LIN_SIDE
+  m.def("run_side", &run_side);
+  m.def("bench_side", &bench_side);
+#endif
 #ifdef PLUS_LIN_ADD
   m.def("add_takes", &add_takes);
   m.def("run_add", &run_add);

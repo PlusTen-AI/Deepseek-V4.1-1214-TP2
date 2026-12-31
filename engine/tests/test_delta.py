@@ -23,7 +23,8 @@ Nano / Flash — the one this engine has):
             frost_core — cuDNN Frost's chunked prefill (the official Blackwell server path) in torch with its rounding
             points —, judged by the official form's own distance from the fp32 recurrence (mean ≤ ¼, max ≤ ½ of it),
             bitwise batch invariance / splits on the 64-token grid / restore, an off-grid split vs frost_core split the
-            same way, µs at 8192 rows. --pfc: only those; with --old (an engine/src-like folder holding the reference
+            same way, µs at 8192 rows. --l1p: the checks up to the bound's (with P4868 gdp_dec_log1p where the
+            binding has log_decay: its device g == torch F.softplus's bitwise, the records' e^g == exp(g)). --pfc: only those; with --old (an engine/src-like folder holding the reference
             revision's kernels/delta/ and kernels/gdp/gdp.cu) every output of B 3 / B 4 / B 1 8192 rows / the grid splits
             bitwise the reference build's (a speed change of delta_pfc.cuh keeps the bits).
             --stamp: the -DPLUS_DELTA_STAMP build (delta_stamp.cuh, test only): stage clocks of delta_pfw at 8192 rows
@@ -348,11 +349,22 @@ def gdp_shape(m):
     print(f"[delta] gdp shape from the binding: {GH} heads, pre-conv {GQKV}, test row {GN}, log-decay bound {GLB}")
 
 
-def gdp(mods, gen, ck, drafts, pf_only=None, stamp=False, pf_var=False, pfc=False):
+def gdp(mods, gen, ck, drafts, pf_only=None, stamp=False, pf_var=False, pfc=False, l1p_only=False):
     import torch.nn.functional as F
     torch.backends.cuda.matmul.allow_tf32 = False
     m, old = mods["new"], mods.get("old")
     gdp_shape(m)
+    # (a binding with log_decay: P4868 gdp_dec_log1p — the decode policy's softplus log1p(exp), the prefill's log(1 +
+    # exp): the dec == prefill contracts below with it off, then both forms against torch at the bound's section)
+    l1p = hasattr(m, "log_decay")
+    if l1p:
+        l1p_dflt = m.patch_on("gdp_dec_log1p")
+        m.set_patch("gdp_dec_log1p", False)
+    # (a binding with dec_forms(): its official kernels' gate-form patches — Mistral 5 Nano P4876 gdp_dec_cake, P4877
+    # gdp_pf_safe — off for every check here: the contracts and torch forms below are the base's; the forms themselves
+    # against the official statements: the model's engine/tests/test_gdp_forms.py)
+    for n in (list(m.dec_forms()) if hasattr(m, "dec_forms") else []):
+        m.set_patch(n, False)
     rows = 4  # a verify round: the last token + 3 MTP drafts (kGdpRecRows)
     cw = rnd(gen, GQKV, 4, sc=0.3).bfloat16()
     A_log = (torch.rand(GH, generator=gen, device=dev) * 2 - 1).bfloat16().float()  # stored bf16 in the checkpoint
@@ -567,7 +579,16 @@ def gdp(mods, gen, ck, drafts, pf_only=None, stamp=False, pf_var=False, pfc=Fals
     # bitwise expected; the unbounded value would be < 1e-15); the others: torch's exp of the unbounded g within 1e-5
     # relative (the kernel's softplus is log(1 + e^x) — the fork's kernels' form —, torch's log1p(e^x): a few ulp
     # apart at small e^x), all > expf(−20).
-    if GLB is not None:
+    # P4868 (a binding with log_decay): both forms through the verify records as above (the e^g that differ from torch's
+    # exp(g) counted — torch.exp is not libdevice expf bit for bit: 12-31 unit-u1 1 of 40 with g bitwise equal; the
+    # official e^g is FLA's tl.exp, outside P4868), and g itself (log_decay: the policy's device function on 2^20 inputs
+    # — the decay input over [−110, 40] with the threshold's and the bound's edges) == the fork's compute_log_decay in
+    # torch fp32 bitwise (P4868's form); the off form (log(1 + e^x)) against the same: the elements that differ
+    for on in ((False, True) if l1p else (None,)):
+        if GLB is None:
+            break
+        if on is not None:
+            m.set_patch("gdp_dec_log1p", on)
         yb = ys(rows)
         yb[:, GD0:GB0:2] = 100.0
         stb, recb = st.clone(), rec0.clone()
@@ -583,9 +604,28 @@ def gdp(mods, gen, ck, drafts, pf_only=None, stamp=False, pf_var=False, pfc=Fals
         ok_f = bool((er <= 1e-5).all()) and bool((eg[free] > lb_v).all())
         if not (ok_c and ok_f):
             ck.bad += 1
-        print(f"[delta] gdp log-decay bound {GLB}: {int(clamped.sum())} clamped e^g == expf({GLB}) bitwise {ok_c} · "
-              f"{int(free.sum())} unclamped within 1e-5 of exp(g), above the bound {ok_f} "
-              f"(max rel {float(er.max()) if er.numel() else 0.0:.1e}) · {'ok' if ok_c and ok_f else 'FAIL'}")
+        tag = "" if on is None else f" (P4868 {'on' if on else 'off'})"
+        print(f"[delta] gdp log-decay bound {GLB}{tag}: {int(clamped.sum())} clamped e^g == expf({GLB}) bitwise {ok_c} · "
+              f"{int(free.sum())} unclamped within 1e-5 of torch's exp(g), above the bound "
+              f"{ok_f} (max rel {float(er.max()) if er.numel() else 0.0:.1e}, differ "
+              f"{int((eg[free] != torch.exp(g[free])).sum())}) · {'ok' if ok_c and ok_f else 'FAIL'}")
+    if l1p:
+        n = 1 << 20
+        x = torch.cat([torch.linspace(-110.0, 40.0, n - 4096, device=dev),
+                       torch.tensor([19.999998, 20.0, 20.000002, -20.0, 0.0, -0.0, -87.5, -103.9], device=dev).repeat(512)])
+        x = x[torch.randperm(n, device=dev)].contiguous()
+        dtb, Ah = dt.contiguous(), A.contiguous()
+        ref = (Ah.repeat(n // GH + 1)[:n] * F.softplus(x + dtb.repeat(n // GH + 1)[:n])).clamp_min(GLB)
+        gn, go = m.log_decay(x, dtb, Ah, True), m.log_decay(x, dtb, Ah, False)
+        ok = torch.equal(gn.view(torch.int32), ref.view(torch.int32))
+        nd, ndn = int((go != ref).sum()), int((gn != ref).sum())
+        if not ok:
+            ck.bad += 1
+        print(f"[delta] gdp P4868 log decay on {n} inputs: decode policy (log1p) == the fork's torch F.softplus g "
+              f"bitwise {ok} ({ndn} differ) · log(1 + exp) form differs in {nd} ({nd / n:.3%}) · {'ok' if ok else 'FAIL'}")
+        m.set_patch("gdp_dec_log1p", l1p_dflt)
+    if l1p_only:
+        return
 
     # ---- P2960 gdp_pf_wide (delta_pfw: a head on 4 CTAs), P2962 gdp_pf_two (on 2) vs the base prefill (delta_pf) ----
     gdp_pf_wide(m, ys, cum, emp, bl0, same, yA, ssA, None, (2048, 8192), base_us=True)
@@ -887,6 +927,8 @@ def main():
                     "wide prefill: bits vs delta_pf, µs of base and variant at 8192 rows")
     ap.add_argument("--pfc", action="store_true", help="gdp: only P2966 gdp_pf_chunk (cuDNN Frost's chunked form): "
                     "against its torch form, bitwise batch / grid-split / restore, µs at 8192 rows")
+    ap.add_argument("--l1p", action="store_true", help="gdp: the plain / verify / commit checks and the log-decay "
+                    "bound's (P4868 gdp_dec_log1p both ways where the binding has it), no prefill-form sections")
     a = ap.parse_args()
     src = os.path.join(ROOT, "src")
     fams = [f for f, (k, _) in FAM.items() if os.path.exists(os.path.join(src, k))]
@@ -910,7 +952,7 @@ def main():
     gen.manual_seed(a.seed)
     ck = Check()
     if fam == "gdp":
-        gdp(mods, gen, ck, model.DRAFTS, a.pf_only, a.stamp, a.pf_var, a.pfc)
+        gdp(mods, gen, ck, model.DRAFTS, a.pf_only, a.stamp, a.pf_var, a.pfc, a.l1p)
     else:
         {"gdn": gdn, "kda": kda}[fam](mods, gen, ck, model.DRAFTS)
     torch.cuda.synchronize()

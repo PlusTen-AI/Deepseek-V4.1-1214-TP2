@@ -195,6 +195,9 @@ struct POp {
   bool early = false;   // … forked as early as its inputs allow, past its layer's start (into an earlier part too)
   int stream = 0;       // side stream wanted (0: the first free)
   int gate = 0;         // a patch id (patches.def) its side placement also needs (0: none)
+  // when set, its side placement also needs side_at(M) at a plan's M rows (read as the plan is built: plans are keyed
+  // by M and the patch state — a model's patch may move the placement by rows; null: as before)
+  std::function<bool(int M)> side_at;
   std::function<bool(int M)> pdl;  // its first launch at M rows is a programmatic dependent (cuts before joins)
   // prefill lanes
   bool sp = true;          // kRep: sequence parallel allowed
@@ -227,6 +230,13 @@ struct POp {
   bool prompt_none = false; // an op that does nothing in prompt steps (one run only in decode / verify, e.g. a side op of
                             // a decode-only form): a lanes plan leaves its reads and writes out (no SP gather, join or
                             // order for them) — its call still runs there (and does nothing). false: as before
+  // patch ids (patches.def; 0: none): prompt_none while the first is on / while the second is off (a lanes plan's
+  // reads and writes of an op one form of a model patch uses and the other not). 0, 0: as before
+  int prompt_none_on = 0, prompt_none_off = 0;
+  // an op that does nothing in decode / verify steps (a prompt-only form): a decode-path plan (build_dec) leaves its
+  // reads, writes and weights out (no side placement, join, async join or L2 prefetch range for it) — its call stays in
+  // the table's order on the main stream (a prompt step of the decode path's rows runs it there). false: as before
+  bool dec_none = false;
 };
 
 struct PMode {

@@ -324,7 +324,7 @@ __global__ void __launch_bounds__(PfwShape<P, NC>::THREADS, 1)
         if (pe < n) sm.rows[s][pe].sc[Row::EG] = decay<P>(word_bf(sm.aws[bx][pe], h), gdt, ga);
         for (int e = pe; e < n * U; e += 32) {
           const int i = e / U, u = e % U;
-          sm.rows[s][i].sc[u] = sig<P>(word_bf(sm.bws[bx][i][u], h * U + u));
+          sm.rows[s][i].sc[u] = beta_of<P>(word_bf(sm.bws[bx][i][u], h * U + u));
         }
       }
       pf_sync(kBarProd, PROD);
@@ -341,13 +341,15 @@ __global__ void __launch_bounds__(PfwShape<P, NC>::THREADS, 1)
           } else {
             x.x /= nx, x.y /= nx, x.z /= nx, x.w /= nx;
           }
-        } else {
+        } else if constexpr (P::kL2 == L2::rsq) {
           const float rx = rsqrtf(warp_sum(dot4(x, x)) + P::kL2Eps);
           if (vv == 0) {
             x.x = x.x * rx * kQScale, x.y = x.y * rx * kQScale, x.z = x.z * rx * kQScale, x.w = x.w * rx * kQScale;
           } else {
             x.x *= rx, x.y *= rx, x.z *= rx, x.w *= rx;
           }
+        } else {  // L2::cake (l2_gram's)
+          l2_apply<P>(x, warp_sum(dot4(x, x)), vv == 0);
         }
         reinterpret_cast<float4*>(vec)[lane] = x;
       }

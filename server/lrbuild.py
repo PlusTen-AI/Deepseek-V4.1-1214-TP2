@@ -109,7 +109,7 @@ def _fetch(model_dir, fin, say):
     shutil.rmtree(tmp, ignore_errors=True)
     os.makedirs(tmp)
     try:
-        src = os.path.join(model_dir, M.LR_DEST)  # (./start.sh download's copy)
+        src = os.path.join(model_dir, getattr(M, "LR_DEST", sub))  # (./start.sh download's copy: the model's LR_DEST, else the repo folder's path)
         if all(os.path.isfile(os.path.join(src, f)) and os.path.getsize(os.path.join(src, f)) == n
                for f, (n, _) in files.items()):
             for f in files:

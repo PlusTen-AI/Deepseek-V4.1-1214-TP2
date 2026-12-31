@@ -259,6 +259,23 @@ long Program::key(const Plan& p) const {
 // Decode / verify plan: side placement, then the items part by part.
 std::unique_ptr<Program::Plan> Program::build_dec(int M, const PMode& m) {
   using It = Plan::Item;
+  // POp::dec_none: those ops' reads and writes left out while this plan is built (put back after it)
+  struct NoKeys {
+    std::vector<Inst>& v;
+    std::vector<std::array<std::vector<int>, 3>> kept;
+    explicit NoKeys(std::vector<Inst>& x) : v(x) {
+      for (Inst& in : v)
+        if (in.op->dec_none) {
+          kept.push_back({std::move(in.rk), std::move(in.wk), std::move(in.dk)});
+          in.rk.clear(), in.wk.clear(), in.dk.clear();
+        }
+    }
+    ~NoKeys() {
+      size_t j = 0;
+      for (Inst& in : v)
+        if (in.op->dec_none) in.rk = std::move(kept[j][0]), in.wk = std::move(kept[j][1]), in.dk = std::move(kept[j][2]), j++;
+    }
+  } no_keys(insts_);
   auto P = std::make_unique<Plan>();
   P->M = M;
   const int N = int(insts_.size()), nl = nlayers();
@@ -280,7 +297,7 @@ std::unique_ptr<Program::Plan> Program::build_dec(int M, const PMode& m) {
   for (int i = 0; i < N && m.sides; i++) {
     const POp& o = *insts_[i].op;
     if (!o.side || !o.run || issued(o.coll) || (o.side_rows > 0 && M > o.side_rows) ||
-        (o.gate && !patch::on(patch::Id(o.gate))))
+        (o.gate && !patch::on(patch::Id(o.gate))) || (o.side_at && !o.side_at(M)))
       continue;
     int f = o.early ? 0 : std::max(layer_first_[insts_[i].layer + 1], ps[part[i]]);
     // P672 side_chain: the one side op it depends on that would be joined right here (its first later conflict is
@@ -417,7 +434,7 @@ std::unique_ptr<Program::Plan> Program::build_dec(int M, const PMode& m) {
         int seen = 0;
         for (int j = pos + 1; j < ps[p + 1] && seen < 2 && int(r.size()) < kL2pfMax; j++) {
           if (sid[j] && fork[j] <= pos) continue;
-          if (insts_[j].op->weights) {
+          if (insts_[j].op->weights && !insts_[j].op->dec_none) {  // (POp::dec_none: no range)
             w.clear();
             insts_[j].op->weights(insts_[j].layer, w);
             for (const L2Range& x : w)
@@ -437,7 +454,7 @@ std::unique_ptr<Program::Plan> Program::build_dec(int M, const PMode& m) {
         int seen = 0;
         for (int j = pos + 1; j < ps[p + 1] && seen < 2 && int(r.size()) < kL2pfMax; j++) {
           if (sid[j] && fork[j] <= pos) continue;
-          if (insts_[j].op->weights) {
+          if (insts_[j].op->weights && !insts_[j].op->dec_none) {  // (POp::dec_none: no range)
             w.clear();
             insts_[j].op->weights(insts_[j].layer, w);
             for (const L2Range& x : w)
@@ -464,13 +481,18 @@ std::unique_ptr<Program::Plan> Program::build_dec(int M, const PMode& m) {
 // Lanes plan (one prefill sequence): SP analysis, segments, then lane by lane with tickets joined where touched.
 std::unique_ptr<Program::Plan> Program::build_lanes(int M, const PMode& m) {
   using It = Plan::Item;
-  // POp::prompt_none: those ops' reads and writes left out while this plan is built (put back after it)
+  // POp::prompt_none (or its prompt_none_on patch on): those ops' reads and writes left out while this plan is built
+  // (put back after it)
   struct NoKeys {
     std::vector<Inst>& v;
     std::vector<std::array<std::vector<int>, 3>> kept;
+    static bool none(const POp& o) {
+      return o.prompt_none || (o.prompt_none_on && patch::on(patch::Id(o.prompt_none_on))) ||
+             (o.prompt_none_off && !patch::on(patch::Id(o.prompt_none_off)));
+    }
     explicit NoKeys(std::vector<Inst>& x) : v(x) {
       for (Inst& in : v)
-        if (in.op->prompt_none) {
+        if (none(*in.op)) {
           kept.push_back({std::move(in.rk), std::move(in.wk), std::move(in.dk)});
           in.rk.clear(), in.wk.clear(), in.dk.clear();
         }
@@ -478,7 +500,7 @@ std::unique_ptr<Program::Plan> Program::build_lanes(int M, const PMode& m) {
     ~NoKeys() {
       size_t j = 0;
       for (Inst& in : v)
-        if (in.op->prompt_none) in.rk = std::move(kept[j][0]), in.wk = std::move(kept[j][1]), in.dk = std::move(kept[j][2]), j++;
+        if (none(*in.op)) in.rk = std::move(kept[j][0]), in.wk = std::move(kept[j][1]), in.dk = std::move(kept[j][2]), j++;
     }
   } no_keys(insts_);
   auto P = std::make_unique<Plan>();

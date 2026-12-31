@@ -35,6 +35,13 @@ void fitqd_tune_force(int fam, int v);
 #if defined(PLUS_FITQ_SWITCHES) && PLUS_FITQ_SWITCHES >= 8
 void fitqd_set_pf8(bool m, bool s);
 #endif
+#if defined(PLUS_FITQ_SWITCHES) && PLUS_FITQ_SWITCHES >= 11
+void fitqd_set_pf_grp(bool grp9, bool g16, int pf_res);
+void fitqd_set_dc_rows(int rows, int min_in);
+#endif
+#if defined(PLUS_FITQ_SWITCHES) && PLUS_FITQ_SWITCHES >= 12
+void fitqd_set_ch1(bool ch1, bool q256);
+#endif
 #if defined(PLUS_FITQ_SWITCHES) && PLUS_FITQ_SWITCHES >= 3
 void fitqd_swiglu(const float* g, const float* u, size_t n, bf16* out, cudaStream_t s);
 #endif
@@ -51,6 +58,7 @@ using P::bf16;
 
 cudaStream_t cur() { return c10::cuda::getCurrentCUDAStream().stream(); }
 bool g_lin_a8d = true;  // (P1440: the test linears' FitqLin::a8d — every one marked)
+int g_lin_kcut = 0;     // (FitqLin::kcut of the test linears made after set_lin_kcut — test_fitq_kcut.py)
 P::FitqLin lin(const torch::Tensor& st, const torch::Tensor& sr, const torch::Tensor& si, const torch::Tensor& so,
                int code, double unit, int rot_out) {
   TORCH_CHECK(st.is_cuda() && st.is_contiguous() && st.scalar_type() == torch::kInt32 && st.dim() == 3, "streams");
@@ -59,6 +67,9 @@ P::FitqLin lin(const torch::Tensor& st, const torch::Tensor& sr, const torch::Te
   w.in = int(st.size(0)) * 16, w.out = int(st.size(1)) * 16, w.code = code, w.rot_out = rot_out, w.unit = float(unit);
 #if defined(PLUS_FITQ_SWITCHES) && PLUS_FITQ_SWITCHES >= 7
   w.a8d = g_lin_a8d;
+#endif
+#if defined(PLUS_FITQ_SWITCHES) && PLUS_FITQ_SWITCHES >= 14
+  w.kcut = g_lin_kcut;
 #endif
   TORCH_CHECK(int(st.size(2)) == P::fitq_words(code), "words a tile");
   TORCH_CHECK(sr.numel() == w.out && si.numel() == w.in, "s_row / sin sizes");
@@ -288,15 +299,27 @@ double timed_loop(F&& f, int iters) {
 // P1413 (test_fitqd.py --relu2c): fitq_linear_relu2c on one linear (kind 1, the operand made inside) — y bf16 [M, out]
 // (empty: not taken); iters > 0: + ms a call (the decode cache warm after the first calls)
 std::vector<torch::Tensor> relu2c(torch::Tensor st, torch::Tensor sr, torch::Tensor si, torch::Tensor so, int code,
-                                  double unit, int rot_out, torch::Tensor x, double c, int iters) {
+                                  double unit, int rot_out, torch::Tensor x, double c, int iters,
+                                  c10::optional<torch::Tensor> op) {
   auto w = lin(st, sr, si, so, code, unit, rot_out);
   const int M = int(x.size(0));
   auto y = torch::zeros({M, w.out}, x.options().dtype(torch::kBFloat16));
   auto ws = torch::empty({int64_t(P::fitq_ws_bytes(w, M)) + 256}, x.options().dtype(torch::kUInt8));
+#if defined(PLUS_FITQ_SWITCHES) && PLUS_FITQ_SWITCHES >= 13
+  P::FitqOp8 o8{};
+  if (op) o8 = P::FitqOp8{op->data_ptr(), int(op->stride(0))};  // (P1445: a given packed A8 operand)
+  auto run = [&] {
+    return P::fitq_linear_relu2c(w, 1, reinterpret_cast<const bf16*>(x.data_ptr()), M, int(x.stride(0)),
+                                 reinterpret_cast<bf16*>(y.data_ptr()), float(c), cur(), ws.data_ptr(), 0,
+                                 op ? &o8 : nullptr);
+  };
+#else
+  TORCH_CHECK(!op, "a given operand: a newer library");
   auto run = [&] {
     return P::fitq_linear_relu2c(w, 1, reinterpret_cast<const bf16*>(x.data_ptr()), M, int(x.stride(0)),
                                  reinterpret_cast<bf16*>(y.data_ptr()), float(c), cur(), ws.data_ptr());
   };
+#endif
   if (!run()) return {};
   if (iters <= 0) return {y};
   const double ms = timed_loop(run, iters);
@@ -510,6 +533,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 #if defined(PLUS_FITQ_SWITCHES) && PLUS_FITQ_SWITCHES >= 7
   m.def("set_a8p", [](bool on) { PLUS_NS::fitqd_set_a8p(on); });  // (P1441)
   m.def("set_lin_a8d", [](bool on) { g_lin_a8d = on; });  // (the linears made after it: FitqLin::a8d)
+  m.def("set_lin_kcut", [](int k) { g_lin_kcut = k; });   // (the linears made after it: FitqLin::kcut; older: no-op)
   m.def("a8pair", &a8pair);
   m.def("bench_a8pair", &bench_a8pair);
   m.def("set_a8d", [](bool on) { PLUS_NS::fitqd_set_a8d(on); });  // (P1440)
@@ -518,6 +542,27 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("a8d_rule", [](int in, int out, int M) { return PLUS_NS::fitq_test_a8d_rule(in, out, M); });
   m.def("set_tune", [](bool on) { PLUS_NS::fitqd_set_tune(on); });
   m.def("tune_force", [](int fam, int v) { PLUS_NS::fitqd_tune_force(fam, v); });
+#endif
+#if defined(PLUS_FITQ_SWITCHES) && PLUS_FITQ_SWITCHES >= 9
+  m.def("cta_cap", [](int c) { return PLUS_NS::fitq_cta_cap(c); });  // (fitq_cta_cap)
+#endif
+#if defined(PLUS_FITQ_SWITCHES) && PLUS_FITQ_SWITCHES >= 10
+  m.def("stripe", [](int on) { return PLUS_NS::fitq_stripe(on); });  // (P1432)
+  m.def("test_st", [](int form) { PLUS_NS::fitq_test_st(form); });
+  m.def("st_info", [](int code, int M) {  // (regs, local bytes, dynamic smem, CTAs an SM alone, static smem)
+    int o[5] = {};
+    PLUS_NS::fitq_test_st_info(code, M, o);
+    return std::vector<int>(o, o + 5);
+  });
+  m.def("dev_limits", [] {  // (this GPU's per-SM limits: regs, shared memory, reserved a block, threads, blocks, SMs)
+    int d = 0;
+    cudaGetDevice(&d);
+    cudaDeviceProp p{};
+    cudaGetDeviceProperties(&p, d);
+    return std::vector<int>{p.regsPerMultiprocessor, int(p.sharedMemPerMultiprocessor),
+                            int(p.reservedSharedMemPerBlock), p.maxThreadsPerMultiProcessor, p.maxBlocksPerMultiProcessor,
+                            p.multiProcessorCount};
+  });
 #endif
 #if defined(PLUS_FITQ_SWITCHES) && PLUS_FITQ_SWITCHES >= 8
   m.def("set_pf8", [](bool m, bool s) { PLUS_NS::fitqd_set_pf8(m, s); });  // (P1427)
@@ -528,6 +573,15 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     std::vector<int64_t> r(o, o + 8);
     return r;
   });
+#endif
+#if defined(PLUS_FITQ_SWITCHES) && PLUS_FITQ_SWITCHES >= 11
+  // (FitqModel::grp9 / P1443 g16 / pf_res, P1442 dc_min_rows + dc_min_in)
+  m.def("set_pf_grp", [](bool grp9, bool g16, int pf_res) { PLUS_NS::fitqd_set_pf_grp(grp9, g16, pf_res); });
+  m.def("set_dc_rows", [](int rows, int min_in) { PLUS_NS::fitqd_set_dc_rows(rows, min_in); });
+#endif
+#if defined(PLUS_FITQ_SWITCHES) && PLUS_FITQ_SWITCHES >= 12
+  m.def("set_ch1", [](bool ch1, bool q256) { PLUS_NS::fitqd_set_ch1(ch1, q256); });  // (P1444)
+  m.def("test_q8", [](int q) { PLUS_NS::fitq_test_q8(q); });
 #endif
   m.def("test_ws", [](int ko, int pfa) { PLUS_NS::fitq_test_ws(ko, pfa); });
   m.def("probe_seq", [](std::vector<torch::Tensor> st, int iters) {
@@ -552,7 +606,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("swiglu_ref", &swiglu_ref);
 #endif
 #if defined(PLUS_FITQ_SWITCHES) && PLUS_FITQ_SWITCHES >= 4
-  m.def("relu2c", &relu2c);
+  m.def("relu2c", &relu2c, py::arg("st"), py::arg("sr"), py::arg("si"), py::arg("so"), py::arg("code"), py::arg("unit"),
+        py::arg("rot_out"), py::arg("x"), py::arg("c"), py::arg("iters"), py::arg("op") = py::none());
   m.def("relu2c_ref", &relu2c_ref);
 #endif
 #ifdef PLUS_FITQ_SWITCHES

@@ -562,8 +562,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     CUDA_CHECK(cudaStreamSynchronize(E->stream()));
     return t;
   });
-  // tests: the last step's logit rows (a verify's: spec_round verifies inside the engine)
-  m.def("spec_logits", [] { return rows_out(E->step_logits(), E->logit_rows_last()); }, nogil());
+  // tests: the last step's logit rows (a verify's: spec_round verifies inside the engine; a P812 part-only verify's
+  // gathered now — every rank calls it)
+  m.def("spec_logits", [] { return rows_out(E->step_logits_full(), E->logit_rows_last()); }, nogil());
   m.def("ckpt_on", [] { return E->ckpt_on(); });
   m.def("ckpt_init", [](int n) { E->ckpt_init(n); }, nogil());
   m.def("ckpt_save", [](int s, int id) { return E->ckpt_save(s, id); }, nogil());

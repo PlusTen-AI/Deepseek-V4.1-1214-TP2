@@ -6,13 +6,20 @@ every other rank replays the stream.
 Results are not sent back: every rank computes the same logits and draws the same tokens (sampling keys depend only on
 seed and position), so a worker needs nothing from rank 0 but the calls. The link is opened before the engine loads:
 the ranks first compare their settings and sources (hello). Any rank gone stops them all.
-Frames: 4-byte length + pickle (both ends are this file; a worker binds that one address only)."""
+Frames: 4-byte length + pickle (both ends are this file; a worker binds that one address only).
+server.link_spin_ms > 0 (a worker's receive, SpinReader): the worker's engine thread reads the link itself and spins on
+it for that long after each call before it blocks — the next call starts without a thread's wake-up from idle (GB10:
+~1 ms a call from rank 0's send to the worker's start with the reader thread and queue; rank 0 waits that long at the
+call's first collective). The same calls in the same order; one core busy between a worker's calls."""
+import fcntl
 import os
 import pickle
 import queue
+import select
 import socket
 import struct
 import sys
+import termios
 import threading
 import time
 
@@ -28,6 +35,9 @@ REQUEST_ERRORS = ("KV pool full", "request error")
 def _frame(obj):
     b = pickle.dumps(obj, protocol=pickle.HIGHEST_PROTOCOL)
     return struct.pack("<I", len(b)) + b
+
+
+CLOSE_FRAME = _frame(("__close__", ()))  # (Mirror.close's frame: a SpinReader's watcher looks for it)
 
 
 def _send(s, obj):
@@ -131,9 +141,14 @@ def watch(s, closing, on_gone):
         threading.Thread(target=run, args=(x, i + 1), daemon=True, name=f"link-watch{i + 1}").start()
 
 
-def reader(f):
+def reader(f, sock=None, spin_ms=0):
     """A worker: a thread reads rank 0's calls into a queue (so a dropped link is seen even while the main thread is
-    inside an engine call). Ends with ("__close__", ()) on a clean close; leaves the process if the link drops."""
+    inside an engine call). Ends with ("__close__", ()) on a clean close; leaves the process if the link drops.
+    spin_ms > 0 (server.link_spin_ms) and sock (the link's socket; f's buffer is empty after hello — rank 0 sends
+    nothing until the worker's answer): a SpinReader instead, its get() reads the socket in the calling thread (Linux;
+    elsewhere — a test on a Mac — the reader thread)."""
+    if spin_ms > 0 and sock is not None and hasattr(select, "POLLRDHUP"):  # (Linux: the watcher's hang-up event)
+        return SpinReader(sock, spin_ms / 1e3)
     calls = queue.Queue()
 
     def run():
@@ -144,11 +159,151 @@ def reader(f):
                 m = None
             if m is None:
                 gone("rank 0 is gone (link dropped) — stopping")
+                return  # (gone() returned: only a test's stand-in does)
             calls.put(m)
             if m[0] == "__close__":
                 return
     threading.Thread(target=run, daemon=True, name="link-read").start()
     return calls
+
+
+SO_INCOMING_CPU = getattr(socket, "SO_INCOMING_CPU", 49)  # (Linux: the CPU that processed a socket's last packet)
+AWAKE_S = 2.0  # SpinReader: its child keeps the link's interrupt CPU awake while the last call came at most this long ago
+
+
+def _proxy_cpus():
+    """the CPUs the engine's transport proxies spin on (kernels/comm rdma_ar.cu / ring.cu): XX_RDMA_CPU / XX_RING_CPU
+    when set, else the first by capacity (the highest, ties by the higher index)"""
+    env = {int(v) for k, v in os.environ.items() if k.endswith(("_RDMA_CPU", "_RING_CPU")) and v.lstrip("-").isdigit()}
+    cap = []
+    for i in range(os.cpu_count() or 0):
+        try:
+            with open(f"/sys/devices/system/cpu/cpu{i}/cpu_capacity") as f:
+                cap.append((-int(f.read().strip() or 0), -i))
+        except (OSError, ValueError):
+            cap.append((0, -i))
+    return {c for c in env if c >= 0} | ({-min(cap)[1]} if cap else set())
+
+
+class SpinReader:
+    """A worker's calls read by the engine thread itself (server.link_spin_ms): get() takes the next frame from the
+    socket — a non-blocking read in a loop for up to spin_s from the first miss (the gap between two of rank 0's calls),
+    then a blocking one; a child process keeps the CPU that takes the link's packets awake meanwhile (_awake). A watcher thread waits for the link's hang-up or error only (no data wakes it): a clean close
+    leaves rank 0's close frame last among the unread bytes (the engine thread reaches it after its call); else the
+    process leaves at once, as reader()'s thread does on a dropped link — also while the engine thread is inside a call."""
+
+    def __init__(self, s, spin_s):
+        self.s, self.spin_s, self.buf, self.closed = s, spin_s, bytearray(), False
+        self.kid = self._awake()  # (before the watcher thread: the only fork, of a process without threads of ours)
+        threading.Thread(target=self._watch, daemon=True, name="link-watch").start()
+
+    def _cpu(self):
+        try:
+            c = self.s.getsockopt(socket.SOL_SOCKET, SO_INCOMING_CPU)
+        except OSError:
+            return -1
+        return c if 0 <= c < (os.cpu_count() or 0) else -1
+
+    def _awake(self):
+        """The link's interrupt CPU kept awake (GB10: an idle core's wake-up is up to 433 µs, and the call's packet
+        waits for it): a child process forked here — before the engine loads, no CUDA in it — spins on the CPU that
+        took the link's last packet (SO_INCOMING_CPU, followed when it changes) while calls keep coming (the last within
+        AWAKE_S), else sleeps; not on a transport proxy's CPU (awake already). It ends with this process."""
+        c = self._cpu()
+        if c < 0:
+            return None
+        import mmap
+        self.shm = mmap.mmap(-1, 16)  # [last call (perf_counter s), the CPU]: shared with the child (MAP_SHARED)
+        struct.pack_into("<di", self.shm, 0, time.perf_counter(), c)
+        parent, avoid = os.getpid(), _proxy_cpus()
+        import warnings
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)  # (3.12's note on fork with threads: none of ours yet)
+            pid = os.fork()
+        if pid:
+            qlog.info("link", f"calls read by the engine thread (spin {1e3 * self.spin_s:g} ms) · CPU {c} kept awake while "
+                              f"calls come (the link's interrupts; child {pid})")
+            return pid
+        try:  # the child: no file of the server's held (the link's socket, logs), nothing but this loop
+            os.closerange(3, 1 << 16)
+            on, mask, n = -1, os.sched_getaffinity(0), 0
+            sh = self.shm
+            while True:
+                t, c = struct.unpack_from("<di", sh, 0)
+                n += 1
+                if n & 0xFFF == 0 and os.getppid() != parent:
+                    break
+                if time.perf_counter() - t > AWAKE_S or c in avoid or c not in mask:
+                    if os.getppid() != parent:
+                        break
+                    time.sleep(0.005)
+                    continue
+                if c != on:
+                    os.sched_setaffinity(0, {c})
+                    on = c
+        finally:
+            os._exit(0)
+
+    def _fill(self, need):
+        s, buf, t_end = self.s, self.buf, None
+        while len(buf) < need:
+            try:
+                d = s.recv(1 << 20, socket.MSG_DONTWAIT)
+            except BlockingIOError:
+                now = time.perf_counter()
+                if t_end is None:
+                    t_end = now + self.spin_s
+                if now < t_end:
+                    continue
+                try:
+                    d = s.recv(1 << 20)
+                except OSError:
+                    d = b""
+            except OSError:
+                d = b""
+            if not d:
+                gone("rank 0 is gone (link dropped) — stopping")
+                return False
+            buf += d
+        return True
+
+    def get(self):
+        try:
+            if not self._fill(4):
+                return ("__close__", ())  # (gone() returned: only a test's stand-in does)
+            n = struct.unpack_from("<I", self.buf)[0]
+            if not self._fill(4 + n):
+                return ("__close__", ())
+            m = pickle.loads(bytes(self.buf[4:4 + n]))
+        except (EOFError, pickle.UnpicklingError, struct.error):
+            gone("rank 0 is gone (link dropped) — stopping")
+            return ("__close__", ())
+        if m[0] == "__close__":
+            self.closed = True
+        del self.buf[:4 + n]
+        if self.kid:
+            struct.pack_into("<di", self.shm, 0, time.perf_counter(), self._cpu())
+        return m
+
+    def _pending(self):
+        try:
+            n = struct.unpack("i", fcntl.ioctl(self.s.fileno(), termios.FIONREAD, b"\0\0\0\0"))[0]
+            return self.s.recv(n, socket.MSG_PEEK | socket.MSG_DONTWAIT) if n > 0 else b""
+        except OSError:
+            return b""
+
+    def _watch(self):
+        p = select.poll()
+        p.register(self.s, select.POLLRDHUP | select.POLLHUP | select.POLLERR)
+        try:
+            p.poll()
+        except OSError:
+            pass
+        for _ in range(2):  # (twice, 0.1 s apart: the engine thread may be between taking the close frame and marking it)
+            if self.closed or self._pending().endswith(CLOSE_FRAME) or bytes(self.buf).endswith(CLOSE_FRAME):
+                return
+            time.sleep(0.1)
+        gone("rank 0 is gone (link dropped) — stopping")
 
 
 class Mirror:
@@ -169,7 +324,7 @@ class Mirror:
         return call
 
     def close(self):
-        b = _frame(("__close__", ()))
+        b = CLOSE_FRAME
         for x in self.s:
             x.sendall(b)
             x.close()

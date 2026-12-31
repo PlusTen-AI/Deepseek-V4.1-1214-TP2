@@ -2,6 +2,13 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.0.30 — 2026-12-30
+- prompts: odd-length prompt steps now split across both ranks too (P4998, on): an 8,191-token prompt 2,644 → 2,354 ms, as fast as an even one; 16,383 tokens 4,756 → 4,462 ms; bitwise.
+- tests: the test binding's draft logits after a part-only verify (P812) are that verify's rows (serving never read the stale ones).
+- common: the server's start objects are frozen out of Python's garbage collector (`gc.freeze`, as vLLM and SGLang do): no ~35 ms collector pauses between prompt chunks or inside a round.
+- common: `serve.local.toml` `[patches]` now reach the engine (they were read but not passed on; `XX_PATCHES` was the only way).
+- common: `bench_lite` sizes each prompt to the exact token count (an "8K" prompt was about 10.6K before).
+
 ## 1.0.29 — 2026-12-30
 - prompts: prefill experts, attention, indexer and mHC kernels (P4960–P4966, P4970–P4976): an 8,192-token chunk about 2,228 → 2,110 ms at position 0, bitwise.
 - decode: routed experts at 1.00–1.06× their byte floor (P4941–P4944), fused indexer passes (P4950, P4951), zero-copy attention / MoE partial sums (P760), L2 prefetch in the drafter and the attention core (P4994, P4996); bitwise.

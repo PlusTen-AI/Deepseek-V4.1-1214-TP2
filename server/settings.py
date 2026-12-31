@@ -194,6 +194,8 @@ def load(root=REPO, overrides=(), env=None):
                         raise SettingsError(f"{where}: unknown patch '{k2}' (see engine/src/model/patches.def)")
                     if not isinstance(v, bool):
                         raise SettingsError(f"{where}: patches.{k2} must be true or false")
+                    s.setdefault("patches", {})[k2] = v  # (patches_env turns the files' [patches] into XX_PATCHES)
+                    given.add(("patches", k2))
                 elif k2 not in s[sec2]:
                     raise SettingsError(f"{where}: unknown key {sec}.{k} (known: {', '.join(s[sec2])})")
                 else:

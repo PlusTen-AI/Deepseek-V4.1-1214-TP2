@@ -1,7 +1,7 @@
 """Bench-like measurement against the running server (stdlib only; from the Mac): python3 server/bench_lite.py [URL]
 Mirrors the bench's settings (llm docs bench §3–§4): thinking on (reasoning_effort unset → high, the template's default), no sampling values
 sent (server defaults), seed 1 (1..n at once), answers run to their natural end (max_tokens cap 8192).
-  decode 1 … 4 at once — context ≈ --ctx tokens (a fixed document + one question), decode tok/s per stream = completion
+  decode 1 … 4 at once — context = --ctx tokens exactly (a fixed document + one question), decode tok/s per stream = completion
                           tokens after the first one / time after the first token; decode steps from /metrics
   read                  — cold prompts of --read tokens, max_tokens 1 → prompt tokens / time to first token (the first
                           reasoning / content piece, or the reply's end when its token is one the parser hides — as
@@ -37,15 +37,16 @@ import json
 import socket
 import threading
 import time
+import urllib.error
 import urllib.request
 import uuid
 
 ap = argparse.ArgumentParser()
 ap.add_argument("url", nargs="?", default="http://localhost:8888/v1")
 ap.add_argument("--doc", required=True, help="text file to build prompts from (e.g. the model's README + template)")
-ap.add_argument("--ctx", type=int, default=8192, help="approx. prompt tokens for the decode cases")
+ap.add_argument("--ctx", type=int, default=8192, help="prompt tokens for the decode cases (sized exactly)")
 ap.add_argument("--streams", default="1,2,3,4", help="decode: streams at once, one case each (comma list)")
-ap.add_argument("--read", type=int, default=131072, help="approx. prompt tokens for the read / next-turn cases")
+ap.add_argument("--read", type=int, default=131072, help="prompt tokens for the read / next-turn cases (sized exactly)")
 ap.add_argument("--cap", type=int, default=8192)
 ap.add_argument("--only", default="decode,read", help="decode, read, prefill, agent, together, items, complete (comma list)")
 ap.add_argument("--prefill", default="16384x3,32768,65536,131072",
@@ -173,21 +174,53 @@ def stream(messages, max_tokens, seed, out, i):
     out[i] = {"t0": t0, "first": first or end, "end": end, "usage": usage, "chars": len(txt)}
 
 
+def counted(m):
+    """The prompt's token count as the server renders it for the chat request (/tokenize with this run's
+    reasoning_effort, which the template can see); 0 if the server has no /tokenize."""
+    body = {"messages": m}
+    if a.effort:
+        body["reasoning_effort"] = a.effort
+    req = urllib.request.Request(BASE.rsplit("/v1", 1)[0] + "/tokenize", json.dumps(body).encode(),
+                                 hdr({"Content-Type": "application/json"}))
+    try:
+        return json.loads(urllib.request.urlopen(req, timeout=600).read()).get("count", 0)
+    except urllib.error.HTTPError:
+        return 0
+
+
 def fitted(prompt_tokens, nonce, q):
-    """One user message of at most prompt_tokens (counted by /tokenize: CH_PER_TOK is only this document's average,
-    so a long prompt from another text could pass the context)."""
-    t = prompt_tokens
-    for _ in range(4):
-        m = [{"role": "user", "content": text(t, nonce) + q}]
-        if prompt_tokens < 65536:
-            return m
-        req = urllib.request.Request(BASE.rsplit("/v1", 1)[0] + "/tokenize", json.dumps({"messages": m}).encode(),
-                                     hdr({"Content-Type": "application/json"}))
-        c = json.loads(urllib.request.urlopen(req, timeout=600).read()).get("count", 0)
-        if not c or c <= prompt_tokens:
-            return m
-        t = int(t * prompt_tokens / c * 0.995)
-    return m
+    """One user message of exactly prompt_tokens, template included, as /tokenize counts it (CH_PER_TOK only gives the
+    first guess: it ran ≈30 % long, so an "8K" prompt was ≈10.6K — a full 8192 chunk plus a short one). The document's
+    character count is moved until the count is the target: proportional steps, then within the bracket. Where one
+    character more jumps past the target (two tokens at once), the longest prompt under it is used, with a warning."""
+    def msg(n):
+        return [{"role": "user", "content": f"[{nonce}]\n" + (DOC * (n // len(DOC) + 1))[:n] + q}]
+    n, lo, hi = int(prompt_tokens * CH_PER_TOK), None, None  # lo / hi = (chars, count) under / over the target
+    for _ in range(40):
+        c = counted(msg(n))
+        if not c:
+            warn("fit", f"no /tokenize: prompt sized by the {CH_PER_TOK} chars/token guess")
+            return msg(n)
+        if c == prompt_tokens:
+            return msg(n)
+        if c < prompt_tokens and (lo is None or n > lo[0]):
+            lo = (n, c)
+        if c > prompt_tokens and (hi is None or n < hi[0]):
+            hi = (n, c)
+        if lo and hi:
+            if hi[0] - lo[0] <= 1:
+                break
+            g = lo[0] + (prompt_tokens - lo[1]) * (hi[0] - lo[0]) // max(1, hi[1] - lo[1])
+            n = min(max(g, lo[0] + 1), hi[0] - 1)
+            if n in (lo[0] + 1, hi[0] - 1) and hi[0] - lo[0] > 8:
+                n = (lo[0] + hi[0]) // 2  # interpolation stuck at an edge: halve instead
+        else:
+            n = max(1, n + int((prompt_tokens - c) * CH_PER_TOK))
+    if lo is None:
+        return msg(n)
+    if lo[1] != prompt_tokens:
+        warn("fit", f"{prompt_tokens:,} not reachable: {lo[1]:,} used")
+    return msg(lo[0])
 
 
 def run(n, prompt_tokens, max_tokens, nonce_each=True):

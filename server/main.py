@@ -17,6 +17,7 @@ If another rank goes away, a watcher thread fails the running requests (503 / an
 import os
 import argparse
 import contextlib
+import gc
 import glob
 import hashlib
 import json
@@ -295,6 +296,24 @@ def init_engine(eng, rank):
     return facts
 
 
+def freeze_heap(rank):
+    """What start made (the imports — torch's —, the tokenizer, the engine's tables) out of the cyclic collector's
+    reach, as vLLM and SGLang do after start (gc.freeze): Python's full collection otherwise walks it all — 33–42 ms on
+    Mistral 5 Flash's rank 0 —, holding the GIL wherever the allocations trigger it: between two prompt chunks, inside
+    a round's bookkeeping (12-30 m5f-intake: the ~36 ms gaps every ~5 s of a long prompt). The collector still runs
+    on what serving makes; a start object is freed by its count as before (only a cycle among start objects would
+    stay). One line: a full collection's ms before → after."""
+    t0 = time.perf_counter()
+    gc.collect()
+    t1 = time.perf_counter()
+    gc.freeze()
+    t2 = time.perf_counter()
+    gc.collect()
+    t3 = time.perf_counter()
+    qlog.ok("serve", f"rank{rank} · gc · {gc.get_freeze_count():,} start objects frozen · a full collection "
+                     f"{1e3 * (t1 - t0):.1f} → {1e3 * (t3 - t2):.1f} ms")
+
+
 def close_engine(eng, who):
     """Destroy the engine; if that hangs (a peer stuck mid-collective), leave anyway after 20 s."""
     t = threading.Timer(20, lambda: (qlog.error(who, "engine close hung — leaving"), os._exit(1)))
@@ -307,11 +326,12 @@ def close_engine(eng, who):
 # ---- the workers (rank 1 … world − 1) -----------------------------------------------------------------------------
 if a.rank > 0:
     sock = link.accept(peers[a.rank - 1], cl["link_port"])
-    calls = link.reader(link.hello(sock, a.rank, digest()))
+    calls = link.reader(link.hello(sock, a.rank, digest()), sock, sv["link_spin_ms"])  # (server.link_spin_ms: SpinReader)
     eng = load_engine(a.rank)
     init_engine(eng, a.rank)
     # (model.INIT_CALLS, draft_init, then kv_pool_init come from rank 0 as its first calls)
     W = stall.start(eng, a.rank, sv["stall_s"])  # server.stall_s: a call without progress logged (0: off)
+    freeze_heap(a.rank)
     n = link.replay((W.track if W else (lambda x: x))(calltrace.wrap(model.wrap(eng, a.rank, S) if WRAP else eng,
                                                                      sv["call_trace"], f"{LOG}/calls{a.rank}.log")),
                     calls)
@@ -488,6 +508,7 @@ if JGUIDE is not None:
     qlog.ok("grammar", f"response_format · {why}")
 front.app = build(chat, sched, SERVED, kv.max_tokens(), S["thinking"], int(sv["max_tokens"]), guide=GUIDE,
                   vocab=int(facts["vocab"]), jguide=JGUIDE, store=STORE)
+freeze_heap(0)
 d = chat.defaults
 pool = (f"KV pool {kv.total * 2 / 1024:.1f} GiB · ≤ {kv.max_tokens():,} tokens a request" if kv.pool else
         f"{sv['context'] // 1024}K each")

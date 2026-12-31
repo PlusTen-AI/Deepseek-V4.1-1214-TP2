@@ -575,7 +575,8 @@ Engine::Call Engine::call(const PCtx& c, int layer, bool clip) {
   if (B_ != 1) qlog::fail("step", "a row view of a %d-sequence step", B_);
   CsaRow* r = vrows_ + size_t(c.sid) * c_.max_rows;
   glue::call_view(d_rows_, v.a, v.n, lo, r, vseq_ + c.sid, c.s);
-  v.rows = r, v.seq = vseq_ + c.sid, v.B = 1, v.maxp = pos_[e - 1];
+  // (P4998: rank 1's part of an odd last lane ends at the scratch row M — its position is row M − 1's)
+  v.rows = r, v.seq = vseq_ + c.sid, v.B = 1, v.maxp = pos_[std::min(e, M_) - 1];
   return v;
 }
 int Engine::ek() const { return !pf_ ? kExl3Dec : pf8_ ? kExl3PrefillF8U : kExl3Prefill; }
@@ -1435,6 +1436,16 @@ const float* Engine::step(int kind, const std::vector<int>& ids, const std::vect
   lmax_.clear();
   if (lanes) lanes_.b = {0, (M / 2 + 63) / 64 * 64, M};
   else lanes_.clear();
+  // P4998 pf_odd_sp: an odd M's last lane is odd (lane 0 is a multiple of 64) — Lanes::odd_last keeps P261 SP: each
+  // rank ⌈rows / 2⌉ rows of it, rank 1's part running one scratch row M past the step (M < max_rows: every row buffer
+  // holds it). Row M gets row M − 1's CsaRow (the same position, slot, step start and window floor), so every index an
+  // SP op derives from its row (the indexer's keys, the attention's window / ring / compressed entries, the packed
+  // rows of P4960) is one row M − 1 reads; its values (computed from whatever the step's buffers hold there) are never
+  // read by a real row: SP ops are row-wise, the gathers / reduce-scatters move it only into the peer's row M, no SP op
+  // writes a cache (cmp / attn.ring run [0, M)), and the kWhole ops / layers ≥ 20 / the head take rows [0, M). Off (or
+  // M even): no SP for the whole chunk when M is odd (core/program: Lanes::even) — the same calls per real row: same bits
+  lanes_.odd_last = lanes && M % 2 && M < c_.max_rows && patch::on(patch::pf_sp) && patch::on(patch::pf_odd_sp);
+  if (lanes_.odd_last) crow.push_back(crow[size_t(M) - 1]);
   tlb_.clear();  // P4618: the tail's lane bounds (rows_of)
   if (lanes && replay && patch::on(patch::pf_tail_ab)) tlb_ = {0, M - kTailLane, M};
   sr.lanes = lanes, sr.graph = graph;
@@ -1445,7 +1456,7 @@ const float* Engine::step(int kind, const std::vector<int>& ids, const std::vect
   d_img_ = si_.at(small ? 6 : 10);
   const uint64_t want[2] = {eseq_[0], eseq_[1]};
   const StepInputs::Up up[] = {{d_ids_, ids.data(), size_t(M) * 4},
-                               {d_rows_, crow.data(), size_t(M) * sizeof(CsaRow)},
+                               {d_rows_, crow.data(), crow.size() * sizeof(CsaRow)},  // (P4998: M + 1 rows)
                                {d_iseq_, iseq.data(), size_t(B) * sizeof(idxsel::Seq)},
                                {d_lrow_, lrow.data(), size_t(R) * 4},
                                {d_want_, want, sizeof want},
@@ -1499,6 +1510,7 @@ const float* Engine::step(int kind, const std::vector<int>& ids, const std::vect
   // P812 dist_sample: a round's verify that the parts decide (Spec::part_only, target() part) keeps this rank's part
   const bool part = kind == kVerify && spec && spec->part_only;
   if (!skip && !part) head_gather(R);  // (P4630: no logits — a fill's are never read)
+  if (!skip && part) lg_part_ = true;  // (step_logits_full: the gather a part-only verify skipped)
   if (!skip && tl_ && !tl_->idle()) {  // *opt* logit_bias / tok_lp (kernels/lp/tok_lp.h): before anything draws from them
     std::vector<int> rs(static_cast<size_t>(R));  // (logit row r: step row lrow[r], of the sequence whose rows hold it)
     for (int r = 0; r < R; r++)
@@ -1525,7 +1537,13 @@ void Engine::head(cudaStream_t s) {
   if (spec && spec->pen_on) spec->pen_rows(mine, kVocabR, c_.rank * kVocabR, kVocabR, R_, s);
 }
 
+const float* Engine::step_logits_full() {
+  if (lg_part_) head_gather(R_);
+  return lg_;
+}
+
 void Engine::head_gather(int R) {
+  lg_part_ = false;  // (lg_ = these rows: SpecTarget::full inside a round, last_load's row)
   float* mine = lg_half_ + size_t(c_.rank) * R * kVocabR;
   comm_->all_gather_f32(mine, lg_half_, size_t(R) * kVocabR, s_);
   for (int r = 0; r < kWorld; r++)

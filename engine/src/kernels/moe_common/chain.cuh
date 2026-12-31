@@ -26,11 +26,23 @@
 // pol_last().
 #pragma once
 #include <cstdint>
+#include <type_traits>
 
 #include "kernels/moe_common/sync.cuh"
 
 namespace PLUS_NS {
 namespace moe_common {
+
+// a policy with kYB true (Mistral 5 Nano's lat_a8 DnChain<Ybf>): FlashInfer's deterministic finalize — each y (staged or
+// parked) read as bf16(y), slot 0 a multiply w_0 · y_0 instead of fma(w_0, y_0, 0); a policy without the field: the base
+template <class P, class = void>
+struct ChainYB : std::false_type {};
+template <class P>
+struct ChainYB<P, std::void_t<decltype(P::kYB)>> : std::bool_constant<P::kYB> {};
+__device__ __forceinline__ float4 chain_bf4(float4 y) {
+  return make_float4(__bfloat162float(__float2bfloat16_rn(y.x)), __bfloat162float(__float2bfloat16_rn(y.y)),
+                     __bfloat162float(__float2bfloat16_rn(y.z)), __bfloat162float(__float2bfloat16_rn(y.w)));
+}
 
 template <int K, int N, int YS, bool Fence, class Pol>
 __device__ __forceinline__ void chain16(const Pol& pol, float* ysw, int col, int lane, bool valid, int pj, int rowj,
@@ -58,14 +70,17 @@ __device__ __forceinline__ void chain16(const Pol& pol, float* ysw, int col, int
   const unsigned om = __ballot_sync(0xffffffffu, own);
   if (!om) return;
   __syncwarp();  // the state acquires before the running-sum loads
+  constexpr bool YB = ChainYB<Pol>::value;
 #pragma unroll
   for (int i0 = 0; i0 < 8; i0 += 4) {  // 4 pairs a lane at a time (register pressure)
     float4 v[4];
+    bool k0[4];
 #pragma unroll
     for (int u = 0; u < 4; u++) {
       const int jj = 2 * (i0 + u) + half;
       const int rii = __shfl_sync(0xffffffffu, rowj, jj), kii = __shfl_sync(0xffffffffu, kj, jj);
       v[u] = make_float4(0.f, 0.f, 0.f, 0.f);
+      k0[u] = kii == 0;
       if ((om >> jj & 1u) && kii != 0) v[u] = ldcg4p(run + size_t(rii) * N + col + 4 * c4, pl);
     }
 #pragma unroll
@@ -73,7 +88,15 @@ __device__ __forceinline__ void chain16(const Pol& pol, float* ysw, int col, int
       const int jj = 2 * (i0 + u) + half;
       const float wii = __shfl_sync(0xffffffffu, wj, jj);
       float4& y = y4[jj * (YS / 4)];
-      if (om >> jj & 1u) y = fma4(wii, y, v[u]);
+      if constexpr (YB) {
+        if (om >> jj & 1u) {
+          const float4 yb = chain_bf4(y);
+          y = k0[u] ? make_float4(__fmul_rn(wii, yb.x), __fmul_rn(wii, yb.y), __fmul_rn(wii, yb.z), __fmul_rn(wii, yb.w))
+                    : fma4(wii, yb, v[u]);
+        }
+      } else {
+        if (om >> jj & 1u) y = fma4(wii, y, v[u]);
+      }
     }
   }
   int nx = kj + 1;
@@ -98,7 +121,11 @@ __device__ __forceinline__ void chain16(const Pol& pol, float* ysw, int col, int
           const int jj = 2 * (i0 + u) + half;
           const float swi = __shfl_sync(0xffffffffu, sw, jj);
           float4& y = y4[jj * (YS / 4)];
-          if (nm >> jj & 1u) y = fma4(swi, v[u], y);
+          if constexpr (YB) {
+            if (nm >> jj & 1u) y = fma4(swi, chain_bf4(v[u]), y);  // (a parked slot is never slot 0)
+          } else {
+            if (nm >> jj & 1u) y = fma4(swi, v[u], y);
+          }
         }
       }
       if (need) nx++;

@@ -8,6 +8,7 @@
 //                L = max_r L_r, w_r = ex2(L_r − L), den = ((w_0 + w_1) + w_2) + …, o = (((o_0·w_0 + o_1·w_1) + o_2·w_2)
 //                + …) / den — rank order, no fused multiply-add, so every rank gets the same bits; world 2 = GLM's
 //                k_merge / k_merge_v (a·w0 + b·w1 over w0 + w1). ex2 is the model's (its exp2 is part of its numerics).
+//                lse_mix<N, true>: · sp_rcp(den) instead of / den (a fast-math reference's form; default off)
 //   topk_key     a selection key with one total order for indexer candidates: higher score first, then lower position
 //                — the union of the ranks' candidate lists has one top k whatever order they arrive in.
 //   merged_rank  a candidate's place in the merge of N lists, each sorted by topk_key descending (keys unique): its
@@ -74,6 +75,19 @@ SP_HD float sp_div(float a, float b) {
 #endif
 }
 
+// the approximate reciprocal of an fp32 (RCP forms below): device rcp.approx.ftz.f32 — what `__fdividef(1.0f, x)` /
+// `1.0f / x` compile to in a --use_fast_math build (FlashMLA's: its output scale and split combine); host: 1 / x
+// (not those bits — the RCP forms have no host reference)
+SP_HD float sp_rcp(float x) {
+#ifdef __CUDA_ARCH__
+  float y;
+  asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
+  return y;
+#else
+  return 1.0f / x;
+#endif
+}
+
 // the weights of N partial results (rank order) → den; den 0 (and every w 0) when no rank had a key (every L −inf)
 template <int N>
 SP_HD float lse_max(const float (&L)[N]) {
@@ -97,14 +111,16 @@ SP_HD float lse_weights(const float (&L)[N], float (&w)[N], Ex2 ex2) {
   for (int r = 1; r < N; r++) den = sp_add(den, w[r]);
   return den;
 }
-// one output element from the ranks' values a (rank order); 0 when den is 0
-template <int N>
+// one output element from the ranks' values a (rank order); 0 when den is 0. RCP (off by default: x / den, IEEE): x ·
+// sp_rcp(den) — a fast-math split combine's `acc · (1.0f / Σ)` (FlashMLA's; Mistral 5 Flash P4867)
+template <int N, bool RCP = false>
 SP_HD float lse_mix(const float (&a)[N], const float (&w)[N], float den) {
   if (den == 0.f) return 0.f;
   float x = sp_mul(a[0], w[0]);
 #pragma unroll
   for (int r = 1; r < N; r++) x = sp_add(x, sp_mul(a[r], w[r]));
-  return sp_div(x, den);
+  if constexpr (RCP) return sp_mul(x, sp_rcp(den));
+  else return sp_div(x, den);
 }
 // the merged log2-sum-exp (for a further merge): max + log2(den), −inf when empty. log2 is the caller's (as ex2).
 template <int N, class Log2>

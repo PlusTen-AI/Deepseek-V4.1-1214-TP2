@@ -107,6 +107,9 @@ class Engine {
                     const std::vector<int>& seq_start, bool all_logits, const std::vector<int>& rows = {});
   int logit_rows_last() const { return R_; }
   const float* step_logits() const { return lg_; }
+  // tests (binding spec_logits): the last step's full logit rows [R][kVocab] — after a P812 part-only verify (its rows
+  // were never gathered: lg_ holds an older step's) the gather it skipped, now (SpecTarget::full; every rank calls it)
+  const float* step_logits_full();
   // the last decode-kind step: keep[b] of its rows of sequence b (histories only: every cache row is positional)
   void commit(const std::vector<int>& slots, const std::vector<int>& keep);
   void reset(int slot);
@@ -329,6 +332,7 @@ class Engine {
   CsaRow* vrows_ = nullptr;      // per-call row views [kMaxSides + 1][R] (lanes, bounded replay: model.cc call_view)
   idxsel::Seq* vseq_ = nullptr;  // … their one sequence [kMaxSides + 1]
   float *lg_half_ = nullptr, *lg_ = nullptr;
+  bool lg_part_ = false;  // P812: the last step was a part-only verify (lg_half_ holds its rows, lg_ does not)
   float *dlg_half_ = nullptr, *dlg_ = nullptr;  // draft_logits (tests; made at its first call)
   // the step's device inputs (StepInputs: decode-size arrays first, then prefill-size)
   int *d_ids_ = nullptr, *d_seq_ = nullptr, *d_lrow_ = nullptr;

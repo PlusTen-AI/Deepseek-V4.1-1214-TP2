@@ -63,7 +63,9 @@ Scenes:
   drain    drain(): a running and a waiting request are cut at the deadline, run() returns
   world3   world 3 through link.hello / Mirror / replay over socketpairs: every worker's engine calls = rank 0's
            mirrored ones, the reads rank 0 makes alone are peeks only; mem_free has 3 values
-  world4   the same with 4 ranks (a ring's world)
+  world4   the same with 4 ranks (a ring's world), the workers reading through link.SpinReader (server.link_spin_ms)
+  linkdrop link.SpinReader: calls in order through the spin and the blocking read; a clean close is no drop (also while
+           the engine thread is inside its call), a link dropped inside a call or between calls leaves
   world1   one rank (cluster.world 1, server/main.py's rank-0 path with no workers): link.hello / Mirror over no
            connections, the same scheduler rounds (copy, checkpoint restore); mem_free has 1 value
   media    a model's media hooks (a stand-in server/media.py): place for every placement (its plan, or None — the slot's
@@ -856,10 +858,52 @@ def scene_drain():
     R.stop()
 
 
+def scene_linkdrop():
+    """server.link_spin_ms (link.SpinReader): the calls in order through the spin and the blocking read; a clean close
+    (the close frame last) is not a drop, also while the engine thread is still inside its call; a link dropped while
+    it is inside a call is seen by the watcher, one dropped between calls by the read"""
+    g0, lost = link.gone, []
+    link.gone = lost.append
+    try:
+        keep = []
+
+        def pair():  # (a Mac: no POLLRDHUP — the reader thread over the same socket, the same checks)
+            a, b = socket.socketpair()
+            keep.append(b)
+            return a, link.reader(b.makefile("rb"), b, 1)
+        a, rd = pair()  # calls in order: one at once, one after the spin (the blocking read), then the clean close
+        a.sendall(link._frame(("step", (1, [2, 3]))))
+        check(rd.get() == ("step", (1, [2, 3])), "first call")
+        threading.Timer(0.05, lambda: a.sendall(link._frame(("spec_round", ([0], True, [3]))))).start()
+        check(rd.get() == ("spec_round", ([0], True, [3])), "call after the spin")
+        a.sendall(link.CLOSE_FRAME)
+        a.close()
+        time.sleep(0.3)  # (the engine thread "inside its call": the close frame still unread)
+        check(rd.get() == ("__close__", ()), "close")
+        time.sleep(0.3)
+        check(not lost, f"clean close taken as a drop: {lost}")
+        a, rd = pair()  # dropped while the engine thread is inside a call: the watcher
+        a.sendall(link._frame(("step", (1,))))
+        check(rd.get() == ("step", (1,)), "call")
+        a.close()
+        time.sleep(0.5)
+        check(len(lost) == 1, f"drop inside a call: gone {len(lost)}×")
+        a, rd = pair()  # dropped between calls, a call left unread: the read reaches its end
+        lost.clear()
+        a.sendall(link._frame(("step", (2,))))
+        a.close()
+        check(rd.get() == ("step", (2,)) or len(lost) > 0, "unread call before the drop")
+        time.sleep(0.5)
+        check(len(lost) >= 1, "drop between calls not seen")
+    finally:
+        link.gone = g0
+
+
 def scene_world(W):
     """W ranks: the workers replay exactly rank 0's mirrored calls"""
     pairs = [socket.socketpair() for _ in range(W - 1)]
-    workers, done = [], {}
+    workers, done, lost, g0 = [], {}, [], link.gone
+    link.gone = lost.append  # (the real one leaves the process)
     dig = {"settings": "s", "sources": "x"}
 
     def worker(r, sock):
@@ -867,7 +911,7 @@ def scene_world(W):
         f = link.hello(sock, r, dig)
         e.init(iface.cfg("/models/fake", "/work/table.tsv", r, W, "10.0.0.1", 29000, 2, 8192, 256, 10, True,
                          {"kind": "fake", "n": 4}))
-        done[r] = (e, link.replay(e, link.reader(f)))
+        done[r] = (e, link.replay(e, link.reader(f, sock, 1 if W == 4 else 0)))  # (world 4: SpinReader, 1 ms spin)
 
     for r, (a, b) in enumerate(pairs, 1):
         t = threading.Thread(target=worker, args=(r, b), daemon=True)
@@ -891,6 +935,9 @@ def scene_world(W):
     for t in workers:
         t.join(10.0)
     check(len(done) == W - 1, "a worker did not finish its replay")
+    time.sleep(0.3)  # (a SpinReader's watcher: the clean close is not a dropped link)
+    check(not lost, f"world {W}: the link taken as dropped on a clean close: {lost}")
+    link.gone = g0
     mirrored = [x for x in e0.log if x[0] not in fake_engine.PEEK and x[0] != "init"]
     for r, (e, n) in sorted(done.items()):
         theirs = [x for x in e.log if x[0] != "init"]
@@ -4384,7 +4431,7 @@ def scene_msgs():
 
 SCENES = {"align": scene_align, "big": scene_big, "same": scene_same, "pack": scene_pack, "packrows": scene_packrows, "gather": scene_gather, "inside": scene_inside, "last": scene_last, "resend": scene_resend, "packpos": scene_packpos, "firstrnd": scene_firstrnd, "b1": scene_b1, "b2": scene_b2, "e2": scene_e2, "place": scene_place,
           "forced": scene_forced, "forcedopen": scene_forcedopen, "header": scene_header, "grammar": scene_grammar, "drain": scene_drain, "world1": lambda: scene_world(1), "world3": lambda: scene_world(3),
-          "world4": lambda: scene_world(4), "ckdraft": scene_ckdraft, "media": scene_media, "mfree": scene_mfree,
+          "world4": lambda: scene_world(4), "linkdrop": scene_linkdrop, "ckdraft": scene_ckdraft, "media": scene_media, "mfree": scene_mfree,
           "pred": scene_pred, "sse": scene_sse, "lp": scene_lp, "api": scene_api, "reclaim": scene_reclaim, "idlerecl": scene_idlerecl, "hard": scene_hard, "mem503": scene_mem503, "norecl": scene_noreclaim, "ckroom": scene_ckroom,
           "stagger4": scene_stagger4, "sharedprefix": scene_sharedprefix, "pool8": scene_pool8,
           "drounds": scene_drounds, "idlefloor": scene_idlefloor, "engines": scene_engines, "more": scene_more,

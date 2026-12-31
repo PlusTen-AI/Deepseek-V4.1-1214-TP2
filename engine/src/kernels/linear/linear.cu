@@ -393,7 +393,9 @@ __global__ void __launch_bounds__(kThreads) lin_kernel(Args a) {
   if (S > 1) cl.sync();  // keep shared memory alive until every rank has read it
 }
 
-template <int FMT, int NT, bool F32, int CK, int BUDGET>
+// PAD: the launch's dynamic shared memory at least PAD bytes (lin_forward_side: the residency a side stream's kernels
+// need — the kernel and its arithmetic are the unpadded instantiation's)
+template <int FMT, int NT, bool F32, int CK, int BUDGET, int PAD = 0>
 void launch(const Lin& L, const bf16* x, void* y, int M, cudaStream_t s) {
   using C = Cfg<FMT, NT, CK, BUDGET>;
   const uint8_t* w = FMT == kPack12 ? L.pk : FMT == kInt8 ? L.q8 : static_cast<const uint8_t*>(L.w);
@@ -403,7 +405,7 @@ void launch(const Lin& L, const bf16* x, void* y, int M, cudaStream_t s) {
   cudaLaunchConfig_t cfg = {};
   cfg.gridDim = dim3(L.npad / kRows, S);
   cfg.blockDim = dim3(kThreads);
-  cfg.dynamicSmemBytes = C::SMEM;
+  cfg.dynamicSmemBytes = std::max(C::SMEM, PAD);
   cfg.stream = s;
   cudaLaunchAttribute at[2];
   int na = 0;
@@ -525,22 +527,29 @@ void pick(const Lin& L, const bf16* x, void* y, int M, cudaStream_t s, bool half
   pick_ck<FMT, NT, F32, Fmt<FMT>::CK>(L, x, y, M, s);
 }
 
-// Shared-memory opt-in for every instantiation, once, at upload (not inside a later graph capture).
-template <int FMT, int NT, bool F32, int CK, int BUDGET>
+// lin_forward_side's dynamic shared memory a CTA (the 12-bit copy's half-size chunks in 32 KB, padded): two CTAs an SM
+// (3 × (35,840 + 1 KiB reserve) > GB10's 100 KiB) leaving 30,720 B — room for one routed-expert CTA of
+// kernels/expert lat_a8 (decode up 17,408 / down 17,920 B + its 1 KiB) beside them
+constexpr int kSideSmem = 35 * 1024;
+// Shared-memory opt-in for every instantiation, once, at upload (not inside a later graph capture). AT: the opt-in at
+// least AT bytes (a padded launch of the same kernel)
+template <int FMT, int NT, bool F32, int CK, int BUDGET, int AT = 0>
 void set_smem() {
   using C = Cfg<FMT, NT, CK, BUDGET>;
-  CUDA_CHECK(cudaFuncSetAttribute(lin_kernel<FMT, NT, F32, C, CK>, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM));
+  constexpr int SM = C::SMEM > AT ? C::SMEM : AT;
+  CUDA_CHECK(cudaFuncSetAttribute(lin_kernel<FMT, NT, F32, C, CK>, cudaFuncAttributeMaxDynamicSharedMemorySize, SM));
   if constexpr (NT <= 4)  // P061
     CUDA_CHECK(cudaFuncSetAttribute(lin_kernel<FMT, NT, F32, C, CK, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                    C::SMEM));
+                                    SM));
   CUDA_CHECK(cudaFuncSetAttribute(lin_kernel<FMT, NT, F32, C, CK, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                  C::SMEM));  // P773
+                                  SM));  // P773
 }
 template <int FMT, bool F32, int... I>
 void set_smem_fmt(std::integer_sequence<int, I...>) {
   constexpr int CK = Fmt<FMT>::CK;
   (set_smem<FMT, I + 1, F32, CK, 48 * 1024>(), ...);
-  (set_smem<FMT, I + 1, F32, CK / 2, 32 * 1024>(), ...);
+  // (the 12-bit copy's half chunks: opted in up to lin_forward_side's padded launch too)
+  (set_smem<FMT, I + 1, F32, CK / 2, 32 * 1024, FMT == kPack12 ? kSideSmem : 0>(), ...);
   if constexpr (FMT == kPack12) {  // pick(): the chunk-2 fallback; P777's deep budget
     (set_smem<FMT, I + 1, F32, 2, 48 * 1024>(), ...);
     (set_smem<FMT, I + 1, F32, 1, 32 * 1024>(), ...);
@@ -937,6 +946,38 @@ void lin_free(Lin& L) {
 }
 
 void lin_forward(const Lin& L, const bf16* x, bf16* y, int M, cudaStream_t s, LinCopy c) { forward<false>(L, x, y, M, s, c); }
+
+namespace {
+// lin_forward_side's launch: the 12-bit copy's half-size chunks in 32 KB (pick()'s own instantiation for 97 … 144
+// CTAs), the launch padded to kSideSmem — scheduling only, the same kernel: the same bits
+template <int NT>
+void side_nt(const Lin& L, const bf16* x, bf16* y, int M, cudaStream_t s) {
+  launch<kPack12, NT, false, Fmt<kPack12>::CK / 2, 32 * 1024, kSideSmem>(L, x, y, M, s);
+}
+}  // namespace
+void lin_forward_side(const Lin& L, const bf16* x, bf16* y, int M, cudaStream_t s) {
+  const bool only12 = L.pk && !L.w;
+  if (M <= 0 || M > kDecodeRows || !L.pk || !(only12 || patch::on(patch::lin_pack12)) || L.q8 ||
+      (L.k / 32 / L.split) % (Fmt<kPack12>::CK / 2))
+    return lin_forward(L, x, y, M, s);  // (not the 12-bit decode kernel's call: the base's choice)
+  {  // forward()'s earlier branches (P115 / P791 small grids) keep their calls
+    const Lin* Ls[1] = {&L};
+    if (M <= p114::max_rows() && patch::on(patch::lin_small) && p114::takes(Ls, 1, M) && p114::warps_of(Ls, 1, M) < 4)
+      return lin_forward(L, x, y, M, s);
+    if (M <= 32 && patch::on(patch::lin_dec_w2) && p114::w2_takes(L) && p114::takes(Ls, 1, M))
+      return lin_forward(L, x, y, M, s);
+  }
+  switch ((M + 7) / 8) {
+    case 1: return side_nt<1>(L, x, y, M, s);
+    case 2: return side_nt<2>(L, x, y, M, s);
+    case 3: return side_nt<3>(L, x, y, M, s);
+    case 4: return side_nt<4>(L, x, y, M, s);
+    case 5: return side_nt<5>(L, x, y, M, s);
+    case 6: return side_nt<6>(L, x, y, M, s);
+    case 7: return side_nt<7>(L, x, y, M, s);
+    default: return side_nt<8>(L, x, y, M, s);
+  }
+}
 void lin_forward_f32(const Lin& L, const bf16* x, float* y, int M, cudaStream_t s, LinCopy c) {
   forward<true>(L, x, y, M, s, c);
 }

@@ -243,7 +243,7 @@ __global__ void __launch_bounds__(kPfThreads, 1)
     if (pt < n) sm.eg[s][pt] = decay<P>(word_bf(sm.aws[bx][pt], h), gdt, ga);
     for (int e = pt; e < n * U; e += kPfProd) {
       const int i = e / U, u = e % U;
-      sm.sc[s][i][u] = sig<P>(word_bf(sm.bws[bx][i][u], h * U + u));
+      sm.sc[s][i][u] = beta_of<P>(word_bf(sm.bws[bx][i][u], h * U + u));
     }
     pf_sync(kPfBarProd, kPfProd);
     for (int i = pw; i < n; i += kPfProd / 32) l2_gram<P>(sm.qs[s][i], sm.ks[s][i], sm.sc[s][i], lane);

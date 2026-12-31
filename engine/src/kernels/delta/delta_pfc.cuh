@@ -213,6 +213,18 @@ __device__ __forceinline__ float pfc_logdecay(float x, float dtb, float a) {
   if constexpr (HasDecayLB<P>::value) g = g < P::kDecayLB ? P::kDecayLB : g;
   return g;
 }
+// kPfcSafeGate (delta.cuh): cuDNN Frost's in-kernel gate, already in the log2 domain — a2 = the head's
+// −ex2(A_log · log2 e) · log2 e (pfc_safe_a), softplus2's x < 20 ? log(exp(x) + 1) : x with fastmath exp / log
+template <class P>
+__device__ __forceinline__ float pfc_safe_a(float alog) {
+  static_assert(P::kGate == Gate::softplus && !HasDecayLB<P>::value, "kPfcSafeGate: Gate::softplus, no decay bound");
+  return __fmul_rn(-ex2_ftz(__fmul_rn(alog, kLog2e)), kLog2e);
+}
+__device__ __forceinline__ float pfc_safe_g2(float x, float dtb, float a2) {
+  const float xa = __fadd_rn(x, dtb);
+  const float sp = xa < 20.f ? __fmul_rn(lg2_ftz(__fadd_rn(__expf(xa), 1.0f)), kLn2f) : xa;
+  return __fmul_rn(sp, a2);
+}
 // conv (the policy's tap form: conv_silu_fma / conv_silu_bfp's sums) + silu with a fast division: bf16(c / (1 + e^−c))
 // with c·rcp.approx(1 + e^−c) (__fdividef) in place of the IEEE division — a function-level ulp (≤ 2 ulp fp32 before the
 // bf16 rounding), free like ex2 / rsqrt (CLAUDE.md §1: function-level approximations are not matched); the IEEE
@@ -931,7 +943,13 @@ __global__ void __launch_bounds__(PfcShape<P, NC>::THREADS, 1)
           gw[rr] = inrow(t) ? in.g[size_t(row0 + t - pos0) * in.ld_g + h] : __float2bfloat16_rn(0.f);
         }
       };
-      auto gate2w = [&](bf16 x) { return __fmul_rn(pfc_logdecay<P>(bf(x), gdt, ga), kLog2e); };
+      // (P4877-style policies, kPfcSafeGate: Frost's own log2 gate from A_log — Consts::a holds A_log for them)
+      float ga2 = 0.f;
+      if constexpr (OptPfcSafe<P>::v) ga2 = pfc_safe_a<P>(ga);
+      auto gate2w = [&](bf16 x) {
+        if constexpr (OptPfcSafe<P>::v) return pfc_safe_g2(bf(x), gdt, ga2);
+        else return __fmul_rn(pfc_logdecay<P>(bf(x), gdt, ga), kLog2e);
+      };
       // 16-B pieces of a 64-row tile a stage thread copies: piece i → row (p2 >> 4) + 4 i, column 8 (p2 & 15), of share
       // 4 i / SP (a compile-time owner a piece)
       auto gather = [&](bf16 (*dst)[kPfcKP], bool kq, int ring) {

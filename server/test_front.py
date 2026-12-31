@@ -143,17 +143,33 @@ def scene_patches():
     import settings
     saved = settings.env_prefix
     settings.env_prefix = lambda root=None: "FAKE"
+    import shutil
+    import tempfile
+    root = tempfile.mkdtemp(prefix="test_front_patches_")
     try:
-        s = {"patches": {"kv_pool": True, "copy_draft": False}}  # (as load() gives it: files + the --set ones)
-        v = settings.patches_env(s, settings.REPO, ["patches.copy_draft=false"], {"FAKE_PATCHES": "+copy_draft,-kv_pool"})
+        # a model root: the common serve.toml, a patches.def of two FAKE patches, a serve.local.toml with [patches]
+        shutil.copy(os.path.join(settings.REPO, "serve.toml"), root)
+        os.makedirs(os.path.join(root, "engine", "src", "model"))
+        with open(os.path.join(root, "engine", "src", "model", "patches.def"), "w") as f:
+            f.write("FAKE_PATCH(125, kv_pool, false, \"\")\nFAKE_PATCH(168, copy_draft, true, \"\")\n")
+        with open(os.path.join(root, "serve.local.toml"), "w") as f:
+            f.write("[patches]\nkv_pool = true\ncopy_draft = false\n")
+        sets = ["patches.copy_draft=false"]
+        s = settings.load(root, sets, {})
+        check(s["patches"] == {"kv_pool": True, "copy_draft": False},
+              f"load: serve.local.toml's [patches] in the settings: {s['patches']}")
+        v = settings.patches_env(s, root, sets, {"FAKE_PATCHES": "+copy_draft,-kv_pool"})
         check(v == "+kv_pool,+copy_draft,-kv_pool,-copy_draft",
               f"patches_env order (files, environment, --set; the last word wins): {v}")
+        f1 = settings.patches_env(settings.load(root, [], {}), root, [], {})
+        check(f1 == "+kv_pool,-copy_draft", f"serve.local.toml's [patches] alone reach XX_PATCHES: {f1!r}")
         last = {}
         for w in v.split(","):
             last[w[1:]] = w[0] == "+"
         check(last == {"kv_pool": False, "copy_draft": False}, f"the engine's reading: {last}")
     finally:
         settings.env_prefix = saved
+        shutil.rmtree(root, ignore_errors=True)
 
 
 def scene_url():

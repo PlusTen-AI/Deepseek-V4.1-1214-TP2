@@ -39,6 +39,15 @@ void fitqd_tune_force(int fam, int v) { tune::g_force[fam] = v; }  // (tools/tun
 #if PLUS_FITQ_SWITCHES >= 8
 void fitqd_set_pf8(bool m, bool s) { g_fitqd_model.pf8m = m, g_fitqd_model.pf8s = s; }  // (P1427)
 #endif
+#if PLUS_FITQ_SWITCHES >= 11
+void fitqd_set_pf_grp(bool grp9, bool g16, int pf_res) {  // (P4981's grp9, P1443, P4798's pf_res)
+  g_fitqd_model.grp9 = grp9, g_fitqd_model.g16 = g16, g_fitqd_model.pf_res = pf_res;
+}
+void fitqd_set_dc_rows(int rows, int min_in) { g_fitqd_model.dc_min_rows = rows, g_fitqd_model.dc_min_in = min_in; }
+#endif
+#if PLUS_FITQ_SWITCHES >= 12
+void fitqd_set_ch1(bool ch1, bool q256) { g_fitqd_model.ch1 = ch1, g_fitqd_model.q256 = q256; }  // (P1444)
+#endif
 
 // test_fitqd_dec.py --ws: the bytes of a call read as plain sequential streams (a warp a contiguous 16 KB run, 8 16-byte
 // loads a lane in flight, L1 bypassed) — the stream ceiling of a linear's bytes without FITQ's tile order

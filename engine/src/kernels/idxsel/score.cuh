@@ -187,7 +187,10 @@ constexpr int kCR = 64;   // rows a CTA (one sequence)
 // rows of one sequence; per row two 16-head halves (B = the query heads), the next half's 16 MMAs issued before this
 // half's epilogue. Per lane at the end: its own entry G (tile hi = t4 >> 1, group g + 8·(t4 & 1)) — the transposed
 // head sum (HY4 P2117): 3 shuffles a half.
-template <class R, int kMode, bool kSkip = false, bool PDL = false>
+// KO (≤ 8-head rules only): 0 the base; 8 the pipelined form (P1447 idx_score_pipe: the next row's q8 / w / T0 loaded
+// before this row's MMAs, the mode-2 appends flushed two rows behind their atomic — the same chains and the same
+// candidate set, so the same scores, okeys and lists)
+template <class R, int kMode, bool kSkip = false, bool PDL = false, int KO = 0>
 __global__ void __launch_bounds__(256, 2) k_score(const uint8_t* __restrict__ q8, const float* __restrict__ wq,
                                                   const Seq* __restrict__ seqs, int B, int r0, int nrows, Keys c,
                                                   int st, float* __restrict__ L, uint32_t* __restrict__ Lk, int ldl,
@@ -195,6 +198,7 @@ __global__ void __launch_bounds__(256, 2) k_score(const uint8_t* __restrict__ q8
                                                   uint32_t* __restrict__ ck, int* __restrict__ cg, long cand_ld) {
   constexpr int kH = heads_of<R>();
   static_assert(kH == kKeyHeads || (kH >= 1 && kH <= 8), "query heads: 32 (two halves) or ≤ 8 (one n8 tile)");
+  static_assert(KO == 0 || (KO == 8 && kH <= 8), "k_score's KO forms: 8, ≤ 8-head rules");
   enter<PDL>();
   __shared__ int sul[kCR];
   int t = blockIdx.y, si = -1, tr0 = 0, tn = 0;
@@ -381,11 +385,74 @@ __global__ void __launch_bounds__(256, 2) k_score(const uint8_t* __restrict__ q8
     };
     uint4 x[2];
     float d[2][4];
-    for (int rr = rs; rr < tn; rr++) {
-      ldx1(rr, x);
-      const float2 wv = ldw1(rr);
-      mma1(x, d);
-      finish(rr, sum1(d, wv), 0.f);
+    if constexpr (KO == 0) {
+      for (int rr = rs; rr < tn; rr++) {
+        ldx1(rr, x);
+        const float2 wv = ldw1(rr);
+        mma1(x, d);
+        finish(rr, sum1(d, wv), 0.f);
+      }
+    } else {  // KO 8
+      // the next row's operands in flight under this row's MMAs; mode 2: row rr's appends flushed at row rr + 2 (its
+      // atomic's answer a row later than the base waits for it) — oldest (o*) / previous (q*) / this row's ballot
+      uint4 xn[2];
+      float2 wv = ldw1(rs), wn = wv;
+      uint64_t t0 = 0, t0n = 0;
+      ldx1(rs, x);
+      if (kMode == 2) t0 = __ldg(T0 + (tr0 + rs - r0));
+      unsigned om = 0, qm = 0;
+      int oat = 0, qat = 0;
+      uint32_t ok_ = 0, qk = 0;
+      size_t orow = 0, qrow = 0;
+      for (int rr = rs; rr < tn; rr++) {
+        const bool more = rr + 1 < tn;  // (warp-uniform)
+        if (more) {
+          ldx1(rr + 1, xn), wn = ldw1(rr + 1);
+          if (kMode == 2) t0n = __ldg(T0 + (tr0 + rr + 1 - r0));
+        }
+        mma1(x, d);
+        const float T = sum1(d, wv);
+        const int r = tr0 + rr;
+        const float v = __fmul_rn(__fadd_rn(T, 0.f), sown);
+        const bool okr = iown < sul[rr];
+        if (kMode == 0) {
+          if (okr) L[(size_t)(r - r0) * ldl + iown] = v;
+        } else if (kMode == 1) {
+          if (okr) Lk[(size_t)(r - r0) * ldl + iown] = okey(v);
+        } else {
+          const uint32_t kv = okey(v);
+          const bool keep = okr && key64(kv, gown) >= t0;
+          if (om) {
+            const int at = __shfl_sync(kFull, oat, 0);
+            if (om >> lane & 1) {
+              const size_t o = orow + at + __popc(om & lt);
+              ck[o] = ok_, cg[o] = gown;
+            }
+          }
+          om = qm, oat = qat, ok_ = qk, orow = qrow;
+          qm = __ballot_sync(kFull, keep);
+          qk = kv, qrow = (size_t)(r - r0) * cand_ld;
+          if (lane == 0 && qm) qat = atomicAdd(cnt + (r - r0), __popc(qm));
+        }
+        if (more) x[0] = xn[0], x[1] = xn[1], wv = wn, t0 = t0n;
+      }
+      if (kMode == 2) {
+        if (om) {
+          const int at = __shfl_sync(kFull, oat, 0);
+          if (om >> lane & 1) {
+            const size_t o = orow + at + __popc(om & lt);
+            ck[o] = ok_, cg[o] = gown;
+          }
+        }
+        if (qm) {
+          const int at = __shfl_sync(kFull, qat, 0);
+          if (qm >> lane & 1) {
+            const size_t o = qrow + at + __popc(qm & lt);
+            ck[o] = qk, cg[o] = gown;
+          }
+        }
+      }
+      return;
     }
     if (kMode == 2 && pm) {
       const int at = __shfl_sync(kFull, pat, 0);

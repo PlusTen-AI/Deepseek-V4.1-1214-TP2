@@ -86,6 +86,23 @@ struct Shape {
   static constexpr size_t kUpCs = size_t(I / 16) * kUpCT, kDnCs = size_t(L / 16) * kDnCT;
 };
 
+// ---- the official y form (an output-type tag; MODEL: Mistral 5 Nano P4873 moe_y_bf16) ---------------------------------
+// run / run_k / pf::run / pf::run_dn / fu::run with OutT = Ybf<T> (T bf16 or float: the output's own type, the same
+// bytes — a caller casts its T* out) take FlashInfer 0.7.6.post1's y and deterministic finalize: each pair's y rounded to
+// bf16 once (GEMM2's out_dtype bf16, unweighted: fused_moe.py _intermediate_c_dtype) where the combine reads it, the row
+// sum slot 0 an fp32 multiply w_0 · y_0, then fma in slot order (blackwell/moe_finalize.py moe_unpermute) — instead of
+// the fp32 y and the fma chain from +0. The GEMMs and y's storage (fp32) unchanged: the rounding at the read gives the
+// bits of a bf16 y. Every other OutT: the base's form, its code unchanged.
+template <class T>
+struct Ybf {
+  T v;
+};
+template <class O>
+struct IsYbf : std::false_type {};
+template <class T>
+struct IsYbf<Ybf<T>> : std::true_type {};
+__device__ __forceinline__ float ybf_r(float y) { return __bfloat162float(__float2bfloat16_rn(y)); }
+
 // ---- the MXFP8 rule (FlashInfer quantization_cute_dsl_utils.py float_to_ue8m0_fast / ue8m0_to_inv_scale_fast) --------
 // sf = the biased exponent of v = amax · fl(1/448), + 1 when v's mantissa is not 0 (a subnormal v with mantissa ≤
 // 0x400000: + 0), at most 254; v ≤ 0 → 0. For bf16 amax this is ceil(log2(amax / 448)) exactly (IEEE division gives the
@@ -777,6 +794,9 @@ __global__ void __launch_bounds__(128) k_down_k(const uint8_t* __restrict__ W, c
 // out[row][n] = fma chain of w[row][k] · y[pidx[row·K + k]][n] over k = 0 … K − 1 from 0 (fp32; bf16: rounded once)
 __device__ __forceinline__ void put_out(float* p, float v) { *p = v; }
 __device__ __forceinline__ void put_out(bf16* p, float v) { *p = __float2bfloat16_rn(v); }
+template <class T>
+__device__ __forceinline__ void put_out(Ybf<T>* p, float v) { put_out(reinterpret_cast<T*>(p), v); }
+// (Ybf: y_k = bf16(y_k) read, slot 0 __fmul_rn, then __fmaf_rn — the official finalize)
 template <class S, class OutT>
 __global__ void __launch_bounds__(256) k_combine(const float* __restrict__ y, const int* __restrict__ pidx,
                                                  const float* __restrict__ w, OutT* out, int ld) {
@@ -787,8 +807,14 @@ __global__ void __launch_bounds__(256) k_combine(const float* __restrict__ y, co
   for (int k = 0; k < S::K; k++) p[k] = pidx[row * S::K + k], wv[k] = w[row * S::K + k];
   for (int c = threadIdx.x; c < S::L; c += blockDim.x) {
     float a = 0.f;
+    if constexpr (IsYbf<OutT>::value) {
+      a = __fmul_rn(wv[0], ybf_r(y[size_t(p[0]) * S::L + c]));
 #pragma unroll
-    for (int k = 0; k < S::K; k++) a = __fmaf_rn(wv[k], y[size_t(p[k]) * S::L + c], a);
+      for (int k = 1; k < S::K; k++) a = __fmaf_rn(wv[k], ybf_r(y[size_t(p[k]) * S::L + c]), a);
+    } else {
+#pragma unroll
+      for (int k = 0; k < S::K; k++) a = __fmaf_rn(wv[k], y[size_t(p[k]) * S::L + c], a);
+    }
     put_out(out + size_t(row) * ld + c, a);
   }
 }
@@ -1258,10 +1284,13 @@ __device__ __forceinline__ void put4(float* o, float4 a) { *reinterpret_cast<flo
 __device__ __forceinline__ void put4(bf16* o, float4 a) {
   *reinterpret_cast<uint2*>(o) = make_uint2(gk::pack_bf16x2(a.x, a.y), gk::pack_bf16x2(a.z, a.w));
 }
+template <class T>
+__device__ __forceinline__ void put4(Ybf<T>* o, float4 a) { put4(reinterpret_cast<T*>(o), a); }
 // chain16's policy (ERNIE P2704's): park fp32 = the base's y buffer, a row's slots = its routing slots (pidx → pair,
 // w), out = the fp32 sum (bf16: rounded once, as put_out), no fence beyond the warp barriers
 template <class S, class OutT>
 struct DnChain {
+  static constexpr bool kYB = IsYbf<OutT>::value;  // (chain16: y read as bf16, slot 0 multiplied — the official form)
   float* park;
   const int* pidx;
   const float* wts;
