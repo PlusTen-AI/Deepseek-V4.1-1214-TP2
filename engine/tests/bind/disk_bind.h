@@ -262,7 +262,7 @@ class Disk {
   // NCCL, core/mem.h all_ranks; the same values)
   std::vector<double> gather(float v) {
     const int W = s_.comm->world();
-    if (!dg_) CUDA_CHECK(cudaMalloc(&dg_, size_t(3 * W) * sizeof(float)));
+    if (!dg_) CUDA_CHECK(cudaMalloc(&dg_, size_t(2 * W + 2) * sizeof(float)));
     hv_[0] = v, hv_[1] = 0.f;
     CUDA_CHECK(cudaMemcpyAsync(dg_ + 2 * W, hv_, 8, cudaMemcpyHostToDevice, s_.stream));
     s_.comm->all_gather_f32(dg_ + 2 * W, dg_, 2, s_.stream);
@@ -403,7 +403,7 @@ void def(py::module_& m, Make make) {
     const double free = made ? dfmt::free_gib(dir) : -1.0, hg = double(held) / 1073741824.0;
     const int W = s.comm->world();
     float* d = nullptr;
-    CUDA_CHECK(cudaMalloc(&d, size_t(3 * W) * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d, size_t(2 * W + 2) * sizeof(float)));
     const float mine[2] = {made ? float(free + hg) : -1.0f, 0.f};  // (8 bytes a rank: gather() above)
     CUDA_CHECK(cudaMemcpyAsync(d + 2 * W, mine, 8, cudaMemcpyHostToDevice, s.stream));
     s.comm->all_gather_f32(d + 2 * W, d, 2, s.stream);

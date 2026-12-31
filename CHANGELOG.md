@@ -2,6 +2,10 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.0.32 — 2026-12-31
+- common: fix: TP1 starts again (a one-rank gather buffer was 2 floats short; TP2 unchanged)
+- image `dsv41-plus:7cf8afc4` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.0.31 — 2026-12-31
 - common: less memory: EXL3 library loaded on first use, NCCL set up lazily (off by default), engine built uncompressed
 - image `dsv41-plus:7cf8afc4` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
