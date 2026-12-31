@@ -95,9 +95,12 @@ class Watch:
                 qlog.warn("stall", f"rank {self.rank} · the report itself failed: {type(e).__name__}: {e}")
 
     def _say(self, text):
+        """every line of every block printed (qlog.warn prints an identical line once a process: a later block's line
+        that matches an earlier one — a header, an unchanged streams line — would be lost), still as a warning"""
         for line in str(text).rstrip("\n").split("\n"):
             if line:
-                qlog.warn("stall", line)
+                self._k = getattr(self, "_k", 0) + 1
+                qlog.warn("stall", line, key=("stall", self._k))
 
     def _report(self, c):
         n, name, args, t0 = c

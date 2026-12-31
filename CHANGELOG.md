@@ -2,6 +2,10 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.0.35 — 2026-12-31
+- common: stall watch: every line of a later stall block printed too
+- image `dsv41-plus:7cf8afc4` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.0.34 — 2026-12-31
 - common: idle: memory reads every 30 s while nothing runs (a request reads at once), so an idle TP2 server stops waking the transport proxies every 5 s
 - image `dsv41-plus:7cf8afc4` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
