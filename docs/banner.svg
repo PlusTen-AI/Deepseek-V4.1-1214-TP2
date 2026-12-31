@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="400" viewBox="0 0 1280 400">
+  <defs>
+    <radialGradient id="bg" cx="84%" cy="45%" r="75%"><stop offset="0" stop-color="#1e1e23"/><stop offset=".55" stop-color="#0f0f11"/><stop offset="1" stop-color="#09090a"/></radialGradient>
+    <radialGradient id="core"><stop offset="0" stop-color="#ffe7ad" stop-opacity=".9"/><stop offset=".35" stop-color="#d9b56a" stop-opacity=".35"/><stop offset="1" stop-color="#d9b56a" stop-opacity="0"/></radialGradient>
+    <linearGradient id="arc" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#9cc8ff" stop-opacity=".9"/><stop offset=".45" stop-color="#e3c88a"/><stop offset="1" stop-color="#e3c88a" stop-opacity=".5"/></linearGradient>
+    <linearGradient id="rule" x1="0" x2="1"><stop offset="0" stop-color="#c9b98f"/><stop offset="1" stop-color="#c9b98f" stop-opacity="0"/></linearGradient>
+    <filter id="blur" x="-2" y="-2" width="5" height="5"><feGaussianBlur stdDeviation="3"/></filter>
+    <filter id="soft" x="-.2" y="-.6" width="1.4" height="2.2"><feGaussianBlur stdDeviation="6"/></filter>
+  </defs>
+  <rect width="1280" height="400" rx="18" fill="url(#bg)"/>
+  <rect x=".5" y=".5" width="1279" height="399" rx="18" fill="none" stroke="#26262a"/>
+  <text x="84" y="96" font-family="-apple-system, BlinkMacSystemFont, 'Helvetica Neue', 'Segoe UI', Arial, sans-serif" font-size="16" letter-spacing="5" fill="#d9c08a" font-weight="700">PLUS</text>
+  <text x="80" y="174" font-family="-apple-system, BlinkMacSystemFont, 'Helvetica Neue', 'Segoe UI', Arial, sans-serif" font-size="70" font-weight="300" letter-spacing="-1.5" fill="#f4f4f5">DeepSeek V4.1 Flash</text>
+  <g transform="translate(164,74)">
+    <rect width="215" height="30" rx="7" fill="#d9c08a" opacity=".18" filter="url(#soft)"/>
+    <rect width="215" height="30" rx="7" fill="#1a1712" stroke="#b39c66" stroke-width="1.2"/>
+    <text x="107" y="20" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Helvetica Neue', 'Segoe UI', Arial, sans-serif" font-size="14" font-weight="700" letter-spacing="1.2" fill="#ecdcb4">LOSSLESS LLM ENGINE</text>
+  </g>
+  <rect x="84" y="204" width="150" height="1.5" fill="url(#rule)"/>
+  <text x="84" y="262" font-family="'Iowan Old Style', 'Palatino Linotype', Palatino, Georgia, 'Times New Roman', serif" font-style="italic" font-size="36" fill="#ece4d2">Speed, without shortcuts.</text>
+  <text x="84" y="326" font-family="-apple-system, BlinkMacSystemFont, 'Helvetica Neue', 'Segoe UI', Arial, sans-serif" font-size="13.5" letter-spacing="2" fill="#7c7c82">1214  ·  EXL3 2.8 BPW  ·  1M CONTEXT  ·  2 × DGX SPARK</text>
+  <g transform="translate(1098,200) scale(.92)">
+    <circle r="168" fill="none" stroke="#2a2a2f" stroke-width="1"/>
+    <path d="M-196 0 H-128 M128 0 H196 M0 -186 V-128 M0 128 V186" stroke="#4a4a50" stroke-width="1"/>
+    <path d="M42.4 42.4 L128.7 128.7" stroke="#c9b98f" stroke-opacity=".28" stroke-width="1" stroke-dasharray="3 5"/>
+    <path d="M-42.4 42.4 L-128.7 128.7" stroke="#c9b98f" stroke-opacity=".28" stroke-width="1" stroke-dasharray="3 5"/>
+    <path d="M-42.4 -42.4 L-128.7 -128.7" stroke="#c9b98f" stroke-opacity=".28" stroke-width="1" stroke-dasharray="3 5"/>
+    <path d="M42.4 -42.4 L128.7 -128.7" stroke="#c9b98f" stroke-opacity=".28" stroke-width="1" stroke-dasharray="3 5"/>
+    <circle r="132" fill="none" stroke="url(#arc)" stroke-width="2" stroke-dasharray="300 115 300 115" transform="rotate(-20)"/>
+    <circle r="150" fill="none" stroke="#c9b98f" stroke-opacity=".35" stroke-width="1" stroke-dasharray="120 300" transform="rotate(-70)"/>
+    <circle r="112" fill="none" stroke="#c9b98f" stroke-opacity=".45" stroke-width="7" stroke-dasharray="1 5.2"/>
+    <circle r="96" fill="none" stroke="#3a3a40" stroke-width="1"/>
+    <circle r="72" fill="none" stroke="#c9b98f" stroke-opacity=".55" stroke-width="1.2"/>
+    <circle r="48" fill="none" stroke="#c9b98f" stroke-opacity=".35" stroke-width="1" stroke-dasharray="2 4"/>
+    <path d="M-88 0 H-26 M26 0 H88 M0 -88 V-26 M0 26 V88" stroke="#d9c89c" stroke-opacity=".55" stroke-width="1"/>
+    <circle r="46" fill="url(#core)"/>
+    <circle r="5" fill="#fff4d6" filter="url(#blur)"/><circle r="2.6" fill="#ffffff"/>
+    <circle cx="-124.0" cy="-45.1" r="12.1" fill="#e3c88a" opacity=".25" filter="url(#blur)"/><circle cx="-124.0" cy="-45.1" r="5.5" fill="#e3c88a"/>
+    <circle cx="124.0" cy="-45.1" r="9.9" fill="#e3c88a" opacity=".25" filter="url(#blur)"/><circle cx="124.0" cy="-45.1" r="4.5" fill="#e3c88a"/>
+    <circle cx="-124.0" cy="45.1" r="8.8" fill="#e3c88a" opacity=".25" filter="url(#blur)"/><circle cx="-124.0" cy="45.1" r="4.0" fill="#e3c88a"/>
+    <circle cx="73.5" cy="61.7" r="7.7" fill="#e3c88a" opacity=".25" filter="url(#blur)"/><circle cx="73.5" cy="61.7" r="3.5" fill="#e3c88a"/>
+    <circle cx="-73.5" cy="61.7" r="7.7" fill="#9cc8ff" opacity=".25" filter="url(#blur)"/><circle cx="-73.5" cy="61.7" r="3.5" fill="#9cc8ff"/>
+    <circle cx="-73.5" cy="-61.7" r="7.7" fill="#9cc8ff" opacity=".25" filter="url(#blur)"/><circle cx="-73.5" cy="-61.7" r="3.5" fill="#9cc8ff"/>
+    <circle cx="-75.7" cy="-108.1" r="11.0" fill="#b9dcff" opacity=".25" filter="url(#blur)"/><circle cx="-75.7" cy="-108.1" r="5.0" fill="#b9dcff"/>
+    <circle cx="75.0" cy="-129.9" r="8.8" fill="#e3c88a" opacity=".25" filter="url(#blur)"/><circle cx="75.0" cy="-129.9" r="4.0" fill="#e3c88a"/>
+    <circle cx="-118.8" cy="118.8" r="7.7" fill="#e3c88a" opacity=".25" filter="url(#blur)"/><circle cx="-118.8" cy="118.8" r="3.5" fill="#e3c88a"/>
+    <circle cx="-145.5" cy="84.0" r="5.5" fill="#e3c88a" opacity=".25" filter="url(#blur)"/><circle cx="-145.5" cy="84.0" r="2.5" fill="#e3c88a"/>
+  </g>
+</svg>

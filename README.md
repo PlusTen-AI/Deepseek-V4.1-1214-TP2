@@ -1,4 +1,4 @@
-<h1 align="center">DeepSeek-V4.1-Flash-1214 on two DGX Sparks</h1>
+<p align="center"><img src="docs/banner.svg" alt="DeepSeek-V4.1-Flash-1214 on two DGX Sparks" width="100%"></p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/model-DeepSeek--V4.1--Flash--1214-ffffff?style=flat-square&labelColor=000000">
@@ -44,7 +44,40 @@ cp serve.local.toml.example serve.local.toml   # the worker, its CX7 address, th
 
 > Cloned before 2026-12-29? The repository history was rewritten that day (how the engine works is unchanged), so `git pull` stops with "unrelated histories". Run `git fetch origin && git reset --hard origin/main` once. Your git-ignored local files (`serve.local.toml`, `tools/site.local.sh`, …) stay.
 
-**Engine: Plus 1.0.36** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
+**Engine: Plus 1.0.37** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
+
+## Performance
+
+Every number here is measured the way the engine is used: served defaults, **reasoning always at max**, full replies.
+Benchmark figures that mean nothing in real use, such as short runs with reasoning turned off, are not shown.
+
+<!-- NUMBERS (continued): server/bench_lite.py, the same runs as the summary table (engine 1.0.29, 2026-12-30); the
+     prefill table from a prefill run on a fresh start of the same pair; the needle line from checks/server_check.py; the 8K row
+     re-measured at exactly 8,192 tokens on the 1.0.30 tree (2026-12-30). -->
+| Decode (bench_lite · 8K context · effort max · T 1.0 · seed 1) | tok/s | accepted drafts |
+| :--- | ---: | ---: |
+| 1 agent writing code | **90.2** | 72 % |
+| 4 at once writing code (total) | **163.7** | 75 % |
+| 1 agent writing prose | 61.7 | 54 % |
+| 4 at once writing prose (total) | 131.9 | 59 % |
+
+| Prefill (a cold prompt · one request) | tokens read | tok/s | first token |
+| :--- | ---: | ---: | ---: |
+| 8K | 8,192 | 3,234 | 2.53 s |
+| 32K | 42,530 | 3,758 | 11.32 s |
+| 64K | 65,169 | 4,104 | 15.88 s |
+| 128K | 130,405 | **4,313** | 30.24 s |
+| 256K | 260,852 | **4,468** | 58.38 s |
+
+The next turn, after the 128K read (+9,114 new tokens, 93 % reused): first token in **3.36 s**.
+
+A prompt near the 1M limit (998,935 tokens) is read and answered in 366 s (engine 1.0).
+
+### FP8 prompt chunks
+
+Off by default. `server.prefill_8bit = "fp8"` reads prompts on FP8 activations — DeepSeek's own activation format —
+for faster prompts. With this EXL3 pack it also rounds the weights once more, a rounding the original does not have,
+so it stays off unless you choose it. Answer tokens are computed at full precision either way.
 
 ## Why this engine
 
@@ -107,39 +140,6 @@ original run with DeepSeek's `inference/model.py`.
 per-expert exchange or whole experts a rank, at a decode cost, for no expected gain in quality. ³ DeepSeek runs this model on 8
 GPUs; rounding our two partials the same way failed our reference gate, so the fp32 form stays. FP8 prompt activations
 are an option ([below](#fp8-prompt-chunks)).
-
-## Performance
-
-Every number here is measured the way the engine is used: served defaults, **reasoning always at max**, full replies.
-Benchmark figures that mean nothing in real use, such as short runs with reasoning turned off, are not shown.
-
-<!-- NUMBERS (continued): server/bench_lite.py, the same runs as the summary table (engine 1.0.29, 2026-12-30); the
-     prefill table from a prefill run on a fresh start of the same pair; the needle line from checks/server_check.py; the 8K row
-     re-measured at exactly 8,192 tokens on the 1.0.30 tree (2026-12-30). -->
-| Decode (bench_lite · 8K context · effort max · T 1.0 · seed 1) | tok/s | accepted drafts |
-| :--- | ---: | ---: |
-| 1 agent writing code | **90.2** | 72 % |
-| 4 at once writing code (total) | **163.7** | 75 % |
-| 1 agent writing prose | 61.7 | 54 % |
-| 4 at once writing prose (total) | 131.9 | 59 % |
-
-| Prefill (a cold prompt · one request) | tokens read | tok/s | first token |
-| :--- | ---: | ---: | ---: |
-| 8K | 8,192 | 3,234 | 2.53 s |
-| 32K | 42,530 | 3,758 | 11.32 s |
-| 64K | 65,169 | 4,104 | 15.88 s |
-| 128K | 130,405 | **4,313** | 30.24 s |
-| 256K | 260,852 | **4,468** | 58.38 s |
-
-The next turn, after the 128K read (+9,114 new tokens, 93 % reused): first token in **3.36 s**.
-
-A prompt near the 1M limit (998,935 tokens) is read and answered in 366 s (engine 1.0).
-
-### FP8 prompt chunks
-
-Off by default. `server.prefill_8bit = "fp8"` reads prompts on FP8 activations — DeepSeek's own activation format —
-for faster prompts. With this EXL3 pack it also rounds the weights once more, a rounding the original does not have,
-so it stays off unless you choose it. Answer tokens are computed at full precision either way.
 
 ## Requirements
 

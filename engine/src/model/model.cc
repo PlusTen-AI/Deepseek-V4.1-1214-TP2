@@ -910,10 +910,11 @@ void Engine::build_program() {
   POp idx_sp = idx;
   idx_sp.causal = false, idx_sp.sp = true, idx_sp.sp_gate = patch::sp_idx;
   idx_sp.reads = {bQA, bX, bCS, bKEY}, idx_sp.writes = {bQI, bWP, bIQ, bIW, bIDX, bCN16};
-  // P4917: the tail's gather (planned only while the patch is on; decode plans never issue it)
-  idx.coll.kind = PColl::kCustom, idx.coll.need = patch::idx_tail_sp;
+  // P4917: the tail's gather — planned only in prompt steps with the patch on (P4601 idx_tail_step, set by step(): the
+  // plan key holds the patch state, not pf_, so a decode-kind plan of M rows is never a prompt step's); decode plans
+  // never issue it
+  idx.coll.kind = PColl::kCustom, idx.coll.need = patch::idx_tail_step;
   idx.coll.reads = {bIDX, bCN16, bBLK}, idx.coll.writes = {bIDX, bCN16, bBLK};
-  idx.coll.on = [this] { return pf_; };
   idx.coll.custom = [=](const PCtx& c, PComm& pc, bool async) -> int {
     if (!tsp(c.layer)) return -1;
     Call v;  // the call's rows as call(c, layer, true) takes them (host only: no view)
@@ -1396,6 +1397,7 @@ const float* Engine::step(int kind, const std::vector<int>& ids, const std::vect
   cache_->reserve(slot, end, s_);  // KvFull before anything changed
   if (ciq.id >= 0) ci_begin(ciq, pos, slot, pf, skip, replay, end[0]);  // (server.checkpoint_inside; refused: buffer empty)
   M_ = M, B_ = B, R_ = R, maxp_ = pf ? mp : pos_bucket(mp, c_.ctx), pf_ = pf, all_ = all_logits, ngiven_ = int(given.size()), img_ = !given.empty();
+  patch::set(patch::idx_tail_step, pf && patch::on(patch::idx_tail_sp));  // P4601: the plans' gate of P4917's gather
   {  // the official FP8 precision of the prompt's linears (EngineCfg::pf_fp8; DSV41_PREFILL_8BIT overrides it here)
     const char* e = std::getenv("DSV41_PREFILL_8BIT");
     pf8_ = pf && (e && *e ? std::string(e) == "fp8" : c_.pf_fp8);

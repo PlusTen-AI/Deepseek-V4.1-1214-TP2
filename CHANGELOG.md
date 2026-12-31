@@ -2,6 +2,9 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.0.37 — 2026-12-31
+- fix: with decode steps run without the step graph (`-step_graph`, the gate and tap tools, expert counting, synchronous mode, or decode steps of 65–128 rows with `conc_rows` off), a one-sequence prompt step of the same row count as an earlier decode step could reuse that step's plan, which leaves out the prompt step's exchange of index picks between the two nodes — layers 20–39 then read the other node's stale picks (silent: finite logits, worse predictions). Prompt and decode plans are now kept apart (P4601). Served defaults are unchanged (same bits: decode steps there always run the step graph, with plans of their own).
+
 ## 1.0.36 — 2026-12-31
 - common: planner joins a lane shorter than the rank count at once (no 64-collective wrap); images compared across nodes by layer digests; steps holding image rows can be capped by the model
 - image `dsv41-plus:7cf8afc4` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
