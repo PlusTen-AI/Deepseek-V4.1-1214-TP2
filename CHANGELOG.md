@@ -2,6 +2,10 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.0.31 — 2026-12-31
+- common: less memory: EXL3 library loaded on first use, NCCL set up lazily (off by default), engine built uncompressed
+- image `dsv41-plus:7cf8afc4` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.0.30 — 2026-12-30
 - prompts: odd-length prompt steps now split across both ranks too (P4998, on): an 8,191-token prompt 2,644 → 2,354 ms, as fast as an even one; 16,383 tokens 4,756 → 4,462 ms; bitwise.
 - tests: the test binding's draft logits after a part-only verify (P812) are that verify's rows (serving never read the stale ones).

@@ -258,15 +258,20 @@ class Disk {
             {"segments", double(segs_.size())}, {"pinned_bytes", double(jobs_->pinned())}, {"job", double(kind_)}};
   }
 
+  // every rank's v (8 bytes a rank: (v, 0) — the transport's small gather takes 8-byte parts; a 4-byte part went to
+  // NCCL, core/mem.h all_ranks; the same values)
   std::vector<double> gather(float v) {
     const int W = s_.comm->world();
-    if (!dg_) CUDA_CHECK(cudaMalloc(&dg_, size_t(W + 1) * sizeof(float)));
-    CUDA_CHECK(cudaMemcpyAsync(dg_ + W, &v, 4, cudaMemcpyHostToDevice, s_.stream));
-    s_.comm->all_gather_f32(dg_ + W, dg_, 1, s_.stream);
-    std::vector<float> h(static_cast<size_t>(W));
-    CUDA_CHECK(cudaMemcpyAsync(h.data(), dg_, size_t(W) * 4, cudaMemcpyDeviceToHost, s_.stream));
+    if (!dg_) CUDA_CHECK(cudaMalloc(&dg_, size_t(3 * W) * sizeof(float)));
+    hv_[0] = v, hv_[1] = 0.f;
+    CUDA_CHECK(cudaMemcpyAsync(dg_ + 2 * W, hv_, 8, cudaMemcpyHostToDevice, s_.stream));
+    s_.comm->all_gather_f32(dg_ + 2 * W, dg_, 2, s_.stream);
+    std::vector<float> h(static_cast<size_t>(2 * W));
+    CUDA_CHECK(cudaMemcpyAsync(h.data(), dg_, size_t(2 * W) * 4, cudaMemcpyDeviceToHost, s_.stream));
     CUDA_CHECK(cudaStreamSynchronize(s_.stream));
-    return std::vector<double>(h.begin(), h.end());
+    std::vector<double> r(static_cast<size_t>(W));
+    for (int i = 0; i < W; i++) r[size_t(i)] = h[size_t(2 * i)];
+    return r;
   }
 
  private:
@@ -356,6 +361,7 @@ class Disk {
   std::map<std::string, std::vector<std::string>> refs_;  // point (hex) → its segment files
   std::map<std::string, int> segs_;                        // segment file → points using it
   float* dg_ = nullptr;
+  float hv_[2] = {0.f, 0.f};
 };
 
 inline std::unique_ptr<Disk>& disk() {
@@ -397,14 +403,15 @@ void def(py::module_& m, Make make) {
     const double free = made ? dfmt::free_gib(dir) : -1.0, hg = double(held) / 1073741824.0;
     const int W = s.comm->world();
     float* d = nullptr;
-    CUDA_CHECK(cudaMalloc(&d, size_t(W + 1) * sizeof(float)));
-    const float mine = made ? float(free + hg) : -1.0f;
-    CUDA_CHECK(cudaMemcpyAsync(d + W, &mine, 4, cudaMemcpyHostToDevice, s.stream));
-    s.comm->all_gather_f32(d + W, d, 1, s.stream);
-    std::vector<float> all(static_cast<size_t>(W));
-    CUDA_CHECK(cudaMemcpyAsync(all.data(), d, size_t(W) * 4, cudaMemcpyDeviceToHost, s.stream));
+    CUDA_CHECK(cudaMalloc(&d, size_t(3 * W) * sizeof(float)));
+    const float mine[2] = {made ? float(free + hg) : -1.0f, 0.f};  // (8 bytes a rank: gather() above)
+    CUDA_CHECK(cudaMemcpyAsync(d + 2 * W, mine, 8, cudaMemcpyHostToDevice, s.stream));
+    s.comm->all_gather_f32(d + 2 * W, d, 2, s.stream);
+    std::vector<float> two(static_cast<size_t>(2 * W)), all(static_cast<size_t>(W));
+    CUDA_CHECK(cudaMemcpyAsync(two.data(), d, size_t(2 * W) * 4, cudaMemcpyDeviceToHost, s.stream));
     CUDA_CHECK(cudaStreamSynchronize(s.stream));
     CUDA_CHECK(cudaFree(d));
+    for (int r = 0; r < W; r++) all[size_t(r)] = two[size_t(2 * r)];
     double low = 1e30;
     int low_r = 0;
     for (int r = 0; r < W; r++)

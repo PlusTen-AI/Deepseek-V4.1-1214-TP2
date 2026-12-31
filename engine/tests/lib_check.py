@@ -6,12 +6,20 @@ are compared by sha256: with the common patches at their defaults, and once with
 default switched off through XX_PATCHES; the format GEMM's prefill / glu switches off too). Both builds use this
 tree's bindings (tests/bind) and ext.py — only the library sources (engine/src) are each tree's — so a call the base
 has is run there whatever binding was added since. A common change is checked here before an engine pinned to the
-base moves its pin (no weights, one GPU; the two builds ~2.5 min on a GB10).
+base moves its pin (no weights, one GPU). The builds: one process a family and side, --jobs at once; the runs (each
+side × patch state its own process, as before) all at once on the GPU (--serial: one after another).
   Mac, in a dev export of any engine:   python3 engine/tests/lib_check.py --agent <name> [--base <rev>]
       = --prep (scratch/lib_check/<rev>: tools/export.sh <this model> --common <rev>, this tree's tests/bind and ext.py
         laid over it), then tools/agent.sh <name> --gpu python3 engine/tests/lib_check.py --base <rev>
   node (dev container, after --prep):  python3 engine/tests/lib_check.py [--base <rev>] [--only linear,gemm,idxsel,exl3,exl3d,fitqd,ihc,mhc,gqa]
-      [--build: compile both builds only]
+      [--build: compile both builds only] [--cache <kept folder> --cache-id <image id>] [--jobs N] [--serial]
+  --cache (tools/common_check.sh): the base side's results are a function of its inputs — every file of the base tree's
+      engine/ (its sources, this tree's bindings and ext.py), server/names.py and plus.toml, this lib_check.py, the family
+      list, the patch state and its XX_PATCHES, --cache-id (the image), the GPU name and driver, torch and CUDA versions.
+      Each run's results are stored under that key (one file a side and state, replaced); a base whose key matches one
+      (its own run before, or the new run of the tree it was tagged from) is taken from there and, both states stored,
+      not built. The new side is always built (no cache) and run. A base build that runs keeps its objects in one slot
+      (base-ext, stamped with the base tree and --cache-id: another one rebuilds everything there).
 Cases (each in both patch states):
   linear  kernels/linear (tests/bind/tune.cpp): bf16, MXFP8 W8A16, bf16 + the P013 12-bit copy, the 12-bit copy only
           (P098) on four shapes (split 1, K splits incl. 5 and 8) at M 1 / 8 / 32 / 64 / 128 / 4096, bf16 and fp32 out;
@@ -135,6 +143,14 @@ ap.add_argument("--base", default="", help="the plus revision (tag / commit) who
                 "the newest common-* tag of the plus tree; on a node, the one base tree --prep wrote)")
 ap.add_argument("--only", default="", help="comma list of " + ", ".join(FAMS))
 ap.add_argument("--build", action="store_true", help="compile both builds only")
+ap.add_argument("--cache", default="", help="node: a folder kept between runs — <cache>/lib_check/base-ext, the base "
+                "build's extension cache (one slot: this base tree and --cache-id; another one rebuilds it all), and "
+                "<cache>/lib_check/results, each build's results by what they are made of (a base whose inputs match "
+                "a stored run — the same base before, or the tree it was tagged from — is neither built nor run again)")
+ap.add_argument("--cache-id", default="", help="what the results depend on beyond the trees (the image id)")
+ap.add_argument("--jobs", type=int, default=6, help="builds at once (one process a family and side; default 6)")
+ap.add_argument("--serial", action="store_true", help="the runs one after another (default: every run at once on the "
+                "GPU — each its own process, the same calls)")
 ap.add_argument("--prep", action="store_true", help="Mac: write the base tree (scratch/lib_check/<rev>)")
 ap.add_argument("--agent", default="", help="Mac: --prep, then this run through tools/agent.sh <name> --gpu")
 ap.add_argument("--plus", default="", help="Mac: the plus tree (default: the git tree this export is under)")
@@ -171,6 +187,45 @@ if bad:
 
 def base_dir(rev):
     return os.path.join(TREE, "scratch", "lib_check", re.sub(r"[^A-Za-z0-9._-]", "_", rev))
+
+
+SLOW = ("fitqd", "linear", "exl3d", "mhc", "gemm")  # the longest builds (12-31: 284 / 130 / 107 / 35 / 31 s), started first
+OLD_TIME = 946684800  # (2000-01-01) a kept base build slot's tree times: older than every object built in it
+
+
+def tree_files(root):
+    """what one build is made of in tree root: every file under engine/ (sources, bindings, ext.py, the tests) and the
+    names the build reads (server/names.py, plus.toml) — not __pycache__"""
+    out = []
+    for dp, dn, fn in os.walk(os.path.join(root, "engine")):
+        dn[:] = [x for x in dn if x != "__pycache__"]
+        out += [os.path.join(dp, f) for f in fn if not f.endswith(".pyc")]
+    out += [p for p in (os.path.join(root, "server", "names.py"), os.path.join(root, "plus.toml")) if os.path.isfile(p)]
+    return sorted(out)
+
+
+def digest(root):
+    """sha256 of tree_files(root) by path (relative to root) and content: equal for a base tree and the export it was
+    tagged from (both with this tree's tests/bind and ext.py)"""
+    h = hashlib.sha256()
+    for f in tree_files(root):
+        with open(f, "rb") as fh:
+            h.update(os.path.relpath(f, root).encode() + b"\0" + hashlib.sha256(fh.read()).digest())
+    return h.hexdigest()
+
+
+def store(c, role, st):
+    """the stored run of one role (base / new) and patch state for this --only: one file each, replaced by the next
+    run (the store stays at 2 × 2 files a family list)"""
+    fams = "all" if sorted(ONLY) == sorted(FAMS) else "-".join(ONLY)
+    return os.path.join(c, "results", f"{role}-{st}-{fams}.json")
+
+
+def put_store(c, role, st, d):
+    p = store(c, role, st)
+    with open(p + ".tmp", "w") as f:
+        json.dump(d, f)
+    os.replace(p + ".tmp", p)
 
 
 def toml_str(path, key):
@@ -852,14 +907,17 @@ def side():
                         put(f"dsk conv H {H} side {side} muse {int(muse)} pdl {int(pdl)}",
                             m.conv(xx, cf, side, base, 16, 16, muse, pdl))
 
-    t = time.time()
+    t, tf = time.time(), {}
     for fam in ONLY:
         if fam in absent:
             continue
+        t1 = time.time()
         {"linear": linear, "gemm": gemm, "idxsel": idxsel, "exl3": exl3, "exl3d": exl3d, "fitqd": fitqd, "ihc": ihc,
          "mhc": mhc, "gqa": gqa, "dsk": dsk}[fam]()
-    torch.cuda.synchronize()
+        torch.cuda.synchronize()
+        tf[fam] = round(time.time() - t1, 1)
     res["_s"] = round(time.time() - t, 1)
+    res["_t"] = tf  # each family's seconds (where a run's time goes)
     with open(a.out, "w") as f:
         json.dump(res, f)
 
@@ -882,54 +940,153 @@ def main():
     print(f"[lib_check] patches off: {len(off)} common ({', '.join(f'P{n:03d} {nm}' for n, nm in off)}) + the format "
           f"GEMM's pf_mx2 / pf_fb / pf_fb2 / gluq_dec + the dense EXL3 switches (P1300–P1312)")
     T = time.time()
+    STATES, SIDES = ("default", "off"), ("base", "new")
+    C = os.path.join(a.cache, "lib_check") if a.cache else ""
+    bext = os.path.join(C, "base-ext") if C else os.path.join(cache, "lib_check-" + os.path.basename(base))
 
     def env(sd, is_off):
         e = dict(os.environ)
         if sd == "base":
-            e[ext.nm.env("EXT_CACHE")] = os.path.join(cache, "lib_check-" + os.path.basename(base))
+            e[ext.nm.env("EXT_CACHE")] = bext
         e.pop(envk, None)
         if is_off:
             e[envk] = ",".join("-" + nm for _, nm in off)
         return e
 
-    def cmd(sd, *extra):
-        return [sys.executable, os.path.abspath(__file__), "--side", sd, "--base", a.base, "--only", ",".join(ONLY),
-                *extra]
+    def cmd(sd, *extra, only=None):
+        return [sys.executable, os.path.abspath(__file__), "--side", sd, "--base", a.base, "--only",
+                only or ",".join(ONLY), *extra]
 
-    # builds: both at once (no GPU work)
-    t = time.time()
-    procs = {sd: subprocess.Popen(cmd(sd, "--build"), env=env(sd, False), stdout=subprocess.PIPE,
-                                  stderr=subprocess.STDOUT, text=True) for sd in ("base", "new")}
-    failed = False
-    for sd, p in procs.items():  # (the compiler's lines are the logs'; a failed side shows its tail)
-        out = p.communicate()[0].rstrip().splitlines()
-        print("\n".join(ln for ln in out if ln.startswith("[lib_check]")) if p.returncode == 0 else "\n".join(out[-30:]))
-        failed |= p.returncode != 0
-    print(f"[lib_check] builds {'FAILED' if failed else 'done'} · {time.time() - t:.0f} s")
-    if failed or a.build:
-        sys.exit(1 if failed else 0)
+    # ---- the results store (--cache): a side's results are a function of what this key names; the base side is
+    # taken from a stored run with its key (the new side is always built and run, and stored for the next base) ----
+    keys, hit = {}, {}
+    if C:
+        import torch  # noqa: E402  (already imported by ext's cpp_extension)
+        os.makedirs(os.path.join(C, "results"), exist_ok=True)
+        try:
+            gpu = subprocess.run(["nvidia-smi", "-i", "0", "--query-gpu=name,driver_version", "--format=csv,noheader"],
+                                 capture_output=True, text=True).stdout.strip()
+        except OSError:
+            gpu = ""
+        with open(os.path.abspath(__file__), "rb") as f:
+            me = hashlib.sha256(f.read()).hexdigest()
+        trees = {"base": digest(base), "new": digest(TREE)}
+        for st in STATES:
+            for sd in SIDES:
+                keys[st, sd] = hashlib.sha256(json.dumps(
+                    {"tree": trees[sd], "lib_check": me, "only": ONLY, "state": st, "patches": env(sd, st == "off").get(envk),
+                     "id": a.cache_id, "gpu": gpu, "torch": torch.__version__, "cuda": torch.version.cuda},
+                    sort_keys=True).encode()).hexdigest()
+            for role in SIDES:  # this base's own run before, or the run of the tree it was tagged from
+                try:
+                    with open(store(C, role, st)) as f:
+                        s = json.load(f)
+                except (OSError, ValueError):
+                    continue
+                if s.get("key") == keys[st, "base"] and st not in hit:
+                    hit[st] = s
+        print(f"[lib_check] cache {C} · base results: " + " · ".join(
+            f"{st} {'hit (the ' + hit[st]['role'] + ' run of ' + hit[st]['what'] + ', ' + hit[st]['when'] + ')' if st in hit else 'miss'}"
+            for st in STATES) + f" · gpu {gpu or '?'}")
 
-    res = {}
+    # ---- builds: one process a family and side, --jobs at once, the long ones first (no GPU work); a side whose runs
+    # are all stored is not built ----
+    sides = SIDES if a.build or len(hit) < len(STATES) else ("new",)
     tmp = tempfile.mkdtemp(prefix="lib_check-")
     try:
-        for st in ("default", "off"):
-            for sd in ("base", "new"):
-                out = os.path.join(tmp, f"{st}-{sd}.json")
-                p = subprocess.run(cmd(sd, "--out", out, *(["--off"] if st == "off" else [])), env=env(sd, st == "off"),
-                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-                if p.returncode or not os.path.exists(out):
-                    print(f"[lib_check] {sd} ({st} patches) FAILED (exit {p.returncode}):\n" +
-                          "\n".join(p.stdout.strip().splitlines()[-30:]))
-                    sys.exit(1)
-                res[st, sd] = json.load(open(out))
-                print(f"[lib_check] {sd} · {st} patches: {len(res[st, sd]) - 1} cases · {res[st, sd]['_s']:.0f} s")
+        if C and "base" in sides:  # the base slot: kept objects stand only for this base tree and image
+            stamp = os.path.join(bext, "stamp.json")
+            want = {"tree": base, "rev": info["rev"], "commit": info["commit"], "id": a.cache_id}
+            try:
+                with open(stamp) as f:
+                    same = json.load(f) == want
+            except (OSError, ValueError):
+                same = False
+            # ninja rebuilds by time: the streamed tree's times are the export's, so they are set here — the same slot:
+            # all old (ext.load then touches what differs in content from the last build: its inputs.json); another
+            # tree or image: all now (every object again)
+            when = OLD_TIME if same else time.time()
+            for f in tree_files(base):
+                os.utime(f, (when, when))
+            print(f"[lib_check] base build slot {bext}: {'the same base tree and image — ext rebuilds what changed' if same else 'new base tree or image — a full build'}")
+        t = time.time()
+        jobs = [(sd, fam) for fam in sorted(ONLY, key=lambda f: SLOW.index(f) if f in SLOW else len(SLOW)) for sd in sides]
+        running, rcs = [], {}
+        while jobs or running:
+            while jobs and len(running) < max(1, a.jobs):
+                sd, fam = jobs.pop(0)
+                lf = open(os.path.join(tmp, f"build-{sd}-{fam}.txt"), "w")
+                running.append((sd, fam, lf, subprocess.Popen(cmd(sd, "--build", only=fam), env=env(sd, False), stdout=lf,
+                                                              stderr=subprocess.STDOUT, text=True)))
+            time.sleep(0.5)
+            for r in [r for r in running if r[3].poll() is not None]:
+                running.remove(r)
+                r[2].close()
+                rcs[r[0], r[1]] = r[3].returncode
+        failed = False
+        for sd in sides:  # (the compiler's lines are the logs'; a failed build shows its tail)
+            for fam in ONLY:
+                with open(os.path.join(tmp, f"build-{sd}-{fam}.txt")) as f:
+                    out = f.read().rstrip().splitlines()
+                print("\n".join(ln for ln in out if ln.startswith("[lib_check]")) if rcs[sd, fam] == 0 else "\n".join(out[-30:]))
+                failed |= rcs[sd, fam] != 0
+        if C and "base" in sides and not any(rcs["base", f] for f in ONLY):
+            with open(stamp, "w") as f:
+                json.dump(want, f)
+        print(f"[lib_check] builds {'FAILED' if failed else 'done'} · {', '.join(sides)} · {time.time() - t:.0f} s"
+              f"{'' if 'base' in sides else ' · base not built: both runs stored'}")
+        if failed or a.build:
+            sys.exit(1 if failed else 0)
+
+        # ---- runs: each (side, patch state) its own process, as before — all at once on the GPU (--serial: one
+        # after another) ----
+        res = {(st, "base"): hit[st]["res"] for st in hit}
+        runs = [(st, sd) for st in STATES for sd in SIDES if (st, sd) not in res]
+        procs = {}
+        for st, sd in runs:
+            lf = open(os.path.join(tmp, f"run-{st}-{sd}.txt"), "w")
+            procs[st, sd] = (lf, subprocess.Popen(cmd(sd, "--out", os.path.join(tmp, f"{st}-{sd}.json"),
+                                                      *(["--off"] if st == "off" else [])), env=env(sd, st == "off"),
+                                                  stdout=lf, stderr=subprocess.STDOUT, text=True))
+            if a.serial:
+                procs[st, sd][1].wait()
+        failed = False
+        for st in STATES:
+            for sd in SIDES:
+                if (st, sd) in procs:
+                    lf, p = procs[st, sd]
+                    p.wait()
+                    lf.close()
+                    out = os.path.join(tmp, f"{st}-{sd}.json")
+                    if p.returncode or not os.path.exists(out):
+                        with open(lf.name) as f:
+                            print(f"[lib_check] {sd} ({st} patches) FAILED (exit {p.returncode}):\n" +
+                                  "\n".join(f.read().strip().splitlines()[-30:]))
+                        failed = True
+                        continue
+                    with open(out) as f:
+                        res[st, sd] = json.load(f)
+                    if C:  # the next check's base when this tree is tagged (new), or this base's again (base)
+                        put_store(C, sd, st, {"key": keys[st, sd], "role": sd, "when": time.strftime("%m-%d %H:%M"),
+                                              "what": f"common {info['rev']}" if sd == "base" else "a checked tree",
+                                              "res": res[st, sd]})
+                    how = f"{res[st, sd]['_s']:.0f} s"
+                else:
+                    how = f"stored ({hit[st]['role']} run, {hit[st]['when']})"
+                r = res[st, sd]
+                tf = r.get("_t") or {}
+                print(f"[lib_check] {sd} · {st} patches: {sum(1 for k in r if not k.startswith('_'))} cases · {how}"
+                      + (" · " + ", ".join(f"{k} {v:.0f}" for k, v in tf.items()) if tf else ""))
+        if failed:
+            sys.exit(1)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
     bad, new = [], set()
-    for st in ("default", "off"):
-        b, n = res[st, "base"], res[st, "new"]
-        b.pop("_s"), n.pop("_s")
+    for st in STATES:
+        b, n = dict(res[st, "base"]), dict(res[st, "new"])
+        for x in (b, n):
+            x.pop("_s", None), x.pop("_t", None)
         for fam in ONLY:
             names = sorted(c for c in set(b) | set(n) if c.split(" ")[0] == fam)
             same = [c for c in names if c in b and c in n and b[c] == n[c]]

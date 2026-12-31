@@ -20,6 +20,10 @@
 // of row l & 15 —, L2 evict_last) and every producer lane's copies arrive on the tile's full mbarrier (count 32)
 // instead of one TMA bulk copy a row: the same bytes in the same slots before any consumer reads them — the same
 // bits. Why: on sm_121 the bulk copy is a driver routine (dev.cuh cp_async16_hint), this form links none.
+// CTA (the fourth template argument, default false = the form above; a model's switch at its launch site, e.g. Flash's
+// P4927 pf_bulk_cta): the same one bulk copy a row with a .shared::cta destination (dev.cuh bulk_row_cta: the hardware
+// copy UBLKCP, no driver routine, no stack growth) — the same bytes into the same slots on the same mbarrier: the same
+// bits, and no 16-byte pieces (CPA's form costs time where the bulk form is the faster one).
 //
 // The policy: dec.cuh's (Params, Row, Exp, kQk, kKeyPad, kFp8, kRowBytes, kScale, row, pairs, key, q, expand) and
 //   bool listed(P)                         the row's keys are a list (compacted) — else the policy's window
@@ -70,9 +74,9 @@ struct Smem {
 };
 }  // namespace pf
 
-// grid (row, 32-head pair | 16-head set) row-major; pf::threads<Pol>() threads. CPA: key rows by cp.async pieces (the
-// head comment)
-template <class Pol, bool XP, bool CPA = false>
+// grid (row, 32-head pair | 16-head set) row-major; pf::threads<Pol>() threads. CPA: key rows by cp.async pieces, CTA:
+// the bulk copies' .shared::cta form (the head comment)
+template <class Pol, bool XP, bool CPA = false, bool CTA = false>
 __global__ void __launch_bounds__(pf::threads<Pol>(), 1) k_pf(typename Pol::Params P) {
   using namespace pf;
   using E = typename Pol::Exp;
@@ -191,8 +195,13 @@ __global__ void __launch_bounds__(pf::threads<Pol>(), 1) k_pf(typename Pol::Para
         __syncwarp();
         if (lane < n) {
           uint8_t* dst = reinterpret_cast<uint8_t*>(&S.k[b][lane][0]) + kRS * 2 - RB;
-          if (Pol::kind(code)) bulk_row<Pol::kRowBytes2>(dst, Pol::key(P, rw, code), &S.full[b], pol);
-          else bulk_row<Pol::kRowBytes>(dst, Pol::key(P, rw, code), &S.full[b], pol);
+          if constexpr (CTA) {
+            if (Pol::kind(code)) bulk_row_cta<Pol::kRowBytes2>(dst, Pol::key(P, rw, code), &S.full[b], pol);
+            else bulk_row_cta<Pol::kRowBytes>(dst, Pol::key(P, rw, code), &S.full[b], pol);
+          } else {
+            if (Pol::kind(code)) bulk_row<Pol::kRowBytes2>(dst, Pol::key(P, rw, code), &S.full[b], pol);
+            else bulk_row<Pol::kRowBytes>(dst, Pol::key(P, rw, code), &S.full[b], pol);
+          }
         }
       } else {
         if (lane == 0) {
@@ -200,9 +209,11 @@ __global__ void __launch_bounds__(pf::threads<Pol>(), 1) k_pf(typename Pol::Para
           mb_expect(&S.full[b], uint32_t(n) * RB);
         }
         __syncwarp();
-        if (lane < n)
-          bulk_row<RB>(reinterpret_cast<uint8_t*>(&S.k[b][lane][0]) + (Pol::kFp8 ? kRS * 2 - RB : 0),
-                       Pol::key(P, rw, code), &S.full[b], pol);
+        if (lane < n) {
+          uint8_t* dst = reinterpret_cast<uint8_t*>(&S.k[b][lane][0]) + (Pol::kFp8 ? kRS * 2 - RB : 0);
+          if constexpr (CTA) bulk_row_cta<RB>(dst, Pol::key(P, rw, code), &S.full[b], pol);
+          else bulk_row<RB>(dst, Pol::key(P, rw, code), &S.full[b], pol);
+        }
       }
       if (n == 0) return;
     }

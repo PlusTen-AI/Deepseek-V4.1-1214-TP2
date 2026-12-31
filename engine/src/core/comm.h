@@ -124,6 +124,13 @@ class Comm {
   explicit Comm(const Topo& t, size_t staging = 0, int channels = 1);  // t.world 1: one GPU (above), 2: the pair, > 2: the ring
   Comm(int rank, const std::string& head_ip, int port, size_t staging = 0);  // world 2 (Topo{2, rank, head_ip, port})
   ~Comm();
+  // lazy NCCL (world 2; set before the Comm is made, default off = NCCL initialized here as before): the unique id is
+  // exchanged at construction, ncclCommInitRank runs at the first NCCL collective (both ranks reach it: the collectives
+  // are called by every rank in the same order) — an engine whose collectives all take the RDMA transport (P001 + P076)
+  // then holds no NCCL memory (its module image, proxy buffers, pinned FIFO: 0.3–0.4 GiB a rank on GB10). A first NCCL
+  // call inside a stream capture stops with a message (NCCL's init cannot run there)
+  static void set_lazy_nccl(bool on);
+  bool nccl_ready() const { return nc_ != nullptr; }
   int rank() const { return rank_; }
   int world() const { return world_; }
   void all_reduce_bf16(bf16* buf, size_t n, cudaStream_t s);                     // in place, sum
@@ -209,6 +216,9 @@ class Comm {
   bool use_rdma() const;
   int rank_, world_ = 2;
   ncclComm_t nc_ = nullptr;
+  ncclUniqueId nid_{};            // (lazy NCCL: the exchanged id until the first NCCL collective)
+  bool nlazy_ = false;
+  ncclComm_t nccl(cudaStream_t s);  // nc_, initialized here first when lazy
   std::unique_ptr<Transport> rd_;  // world 2: RdmaAR; world > 2: the ring
   std::unique_ptr<Transport> rd2_;  // P714: the gathers' ring (channel 1; null: one ring)
   cudaStream_t cs_ = nullptr;

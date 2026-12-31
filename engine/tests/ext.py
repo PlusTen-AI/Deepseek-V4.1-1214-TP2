@@ -18,7 +18,10 @@ import names as nm  # noqa: E402  (plus.toml)
 CACHE = os.environ.get(nm.env("EXT_CACHE"), "/work/cache/ext")
 # the names the C++ reads (engine/src/core/names.h): the namespace, the environment prefix, patches.def's entry macro
 NAMES = [f"-DPLUS_NS={nm.SHORT}", f"-DPLUS_ENVP={nm.ENV}", f"-D{nm.ENV}_PATCH=PLUS_PATCH"]
-FLAGS = ["-O3", "--expt-relaxed-constexpr", "-gencode=arch=compute_121a,code=sm_121a", "-lineinfo", "-std=c++17"] + NAMES
+# --no-compress: the fatbin uncompressed — a compressed one is inflated by the driver into host heap at each module's
+# first use and kept (Flash C–D 12-31: the load's host heap −0.12 GiB in load_model, part of −0.42 at the workspaces); the
+# same SASS
+FLAGS = ["-O3", "--expt-relaxed-constexpr", "-gencode=arch=compute_121a,code=sm_121a", "-lineinfo", "-std=c++17", "--no-compress"] + NAMES
 # where the reference writes prompts.json (MODEL: tools/ref): the tests' default is the first of these that exists
 REF_DIRS = ("/work/results/ref", "/work/ref")
 _mods = {}

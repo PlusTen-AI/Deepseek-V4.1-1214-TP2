@@ -27,6 +27,12 @@
   } while (0)
 
 namespace PLUS_NS {
+namespace {
+bool& lazy_nccl_flag() {  // (Comm::set_lazy_nccl)
+  static bool on = false;
+  return on;
+}
+}  // namespace
 
 // ---- iface 1 transport helpers (core/transport.h) ----------------------------------------------------------------
 bool parse_links(const std::string& s, Topo& t, std::string* err) {
@@ -239,9 +245,11 @@ Comm::Comm(const Topo& t, size_t staging, int channels) : rank_(t.rank), world_(
   // Only when P076 rdma_gather is on too: an engine that keeps its all-gathers on NCCL (Qwen: P076 off) keeps NCCL's
   // default channels (its gathers' speed unchanged).
   if (patch::on(patch::rdma_ar) && patch::on(patch::rdma_gather)) setenv("NCCL_MAX_NCHANNELS", "2", 0);
-  NCCL_CHECK(ncclCommInitRank(&nc_, world_, id, rank));
+  nid_ = id, nlazy_ = lazy_nccl_flag();
+  if (!nlazy_) NCCL_CHECK(ncclCommInitRank(&nc_, world_, id, rank));
   ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-  qlog::ok("comm", "rank%d · NCCL TP%d · %s:%d · %.0f ms", rank, world_, head_ip.c_str(), port, ms);
+  qlog::ok("comm", "rank%d · NCCL TP%d · %s:%d · %.0f ms%s", rank, world_, head_ip.c_str(), port, ms,
+           nlazy_ ? " · id exchanged, the communicator made at the first NCCL collective (lazy NCCL)" : "");
   }
   {  // P075's comm stream at the highest priority, events for its tickets
     int lo = 0, hi = 0;
@@ -322,6 +330,22 @@ Comm::~Comm() {
   for (void* p : scratch_old_) cudaFree(p);
 }
 
+// lazy NCCL (comm.h set_lazy_nccl)
+void Comm::set_lazy_nccl(bool on) { lazy_nccl_flag() = on; }
+ncclComm_t Comm::nccl(cudaStream_t s) {
+  if (nc_) return nc_;
+  cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
+  CUDA_CHECK(cudaStreamIsCapturing(s, &st));
+  if (st != cudaStreamCaptureStatusNone)
+    qlog::fail("comm", "rank%d · the first NCCL collective is inside a stream capture (lazy NCCL: its init cannot run there)",
+               rank_);
+  const auto t0 = std::chrono::steady_clock::now();
+  NCCL_CHECK(ncclCommInitRank(&nc_, world_, nid_, rank_));
+  qlog::info("comm", "rank%d · NCCL TP%d made at its first collective (lazy NCCL) · %.0f ms", rank_, world_,
+             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+  return nc_;
+}
+
 // a step graph captured with an all-gather through scratch_ keeps that address: a bigger need takes a new buffer and
 // keeps the old one until close (freeing it left such a graph writing freed memory on its next replay: P076 off, a
 // 6-row verify graph replayed after a 12-row call had grown the scratch — illegal memory access)
@@ -343,24 +367,24 @@ bool Comm::use_rdma() const { return rd_ && (world_ > 2 || patch::on(patch::rdma
 void Comm::ar_bf16(bf16* buf, size_t n, cudaStream_t s) {
   if (world_ == 1) return;  // (the sum of one partial: the buffer as it is)
   if (use_rdma()) return rd_->all_reduce_bf16(buf, n, s);
-  NCCL_CHECK(ncclAllReduce(buf, buf, n, ncclBfloat16, ncclSum, nc_, s));
+  NCCL_CHECK(ncclAllReduce(buf, buf, n, ncclBfloat16, ncclSum, nccl(s), s));
 }
 void Comm::ar_f32(float* buf, size_t n, cudaStream_t s) {
   if (world_ == 1) return;
   if (use_rdma()) return rd_->all_reduce_f32(buf, n, s);
-  NCCL_CHECK(ncclAllReduce(buf, buf, n, ncclFloat32, ncclSum, nc_, s));
+  NCCL_CHECK(ncclAllReduce(buf, buf, n, ncclFloat32, ncclSum, nccl(s), s));
 }
 void Comm::rs_bf16(bf16* buf, size_t n, cudaStream_t s) {  // P261: NCCL — the all-reduce itself (same bits)
   if (world_ == 1) return;  // (buf [1·n]: this rank's part is the sum)
   if (world_ > 2 && ((2 * n) % 16 || reinterpret_cast<uintptr_t>(buf) % 16))  // the ring's reduce-scatter takes
     return rd_->all_reduce_bf16(buf, size_t(world_) * n, s);  // 16-byte parts: else the all-reduce (same sums)
   if (use_rdma()) return rd_->reduce_scatter_bf16(buf, n, s);
-  NCCL_CHECK(ncclAllReduce(buf, buf, size_t(world_) * n, ncclBfloat16, ncclSum, nc_, s));
+  NCCL_CHECK(ncclAllReduce(buf, buf, size_t(world_) * n, ncclBfloat16, ncclSum, nccl(s), s));
 }
 void Comm::rs_f32(float* buf, size_t n, cudaStream_t s) {  // P905: NCCL — the all-reduce itself (same bits)
   if (world_ == 1) return;
   if (use_rdma()) return rd_->reduce_scatter_f32(buf, n, s);  // (the ring: its default, the all-reduce of every part)
-  NCCL_CHECK(ncclAllReduce(buf, buf, size_t(world_) * n, ncclFloat32, ncclSum, nc_, s));
+  NCCL_CHECK(ncclAllReduce(buf, buf, size_t(world_) * n, ncclFloat32, ncclSum, nccl(s), s));
 }
 void Comm::ag_rows(const AgPiece* p, int np, int M, cudaStream_t s, bool bg) {
   if (M <= 0) return;
@@ -378,7 +402,7 @@ void Comm::ag_rows(const AgPiece* p, int np, int M, cudaStream_t s, bool bg) {
     CUDA_CHECK(cudaMemcpy2DAsync(sc + rank_ * part + pre, W, q.src, q.src_ld, q.width, M, cudaMemcpyDeviceToDevice, s));
     pre += q.width;
   }
-  NCCL_CHECK(ncclAllGather(sc + rank_ * part, sc, part, ncclUint8, nc_, s));
+  NCCL_CHECK(ncclAllGather(sc + rank_ * part, sc, part, ncclUint8, nccl(s), s));
   for (int j = 0, pre = 0; j < np; j++) {
     const AgPiece& q = p[j];
     for (int r = 0; r < world_; r++)
@@ -536,7 +560,7 @@ void Comm::ag_flat(const void* send, void* recv, size_t bytes, ncclDataType_t t,
     const AgPiece q{send, recv, (long long)bytes, (long long)bytes, 0, (long long)bytes, int(bytes)};
     return ring_gather(&q, 1, 1, s, false);
   }
-  NCCL_CHECK(ncclAllGather(send, recv, n, t, nc_, s));
+  NCCL_CHECK(ncclAllGather(send, recv, n, t, nccl(s), s));
 }
 
 // P075: a plain collective runs on s unless asynchronous ones of its channel are outstanding (then through that

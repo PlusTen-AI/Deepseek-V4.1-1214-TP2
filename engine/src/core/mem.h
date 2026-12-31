@@ -51,19 +51,24 @@ inline double mem_available_gib(bool must = true) {
   return v / 1048576.0;
 }
 
-// [rank 0's v, rank 1's v, …] — a 4-byte all-gather on s, then s synchronized (every rank calls it, the same order; the
-// copies on s too: a legacy-stream copy does not order with a non-blocking stream)
+// [rank 0's v, rank 1's v, …] — an all-gather of 8 bytes a rank (v, 0) on s, then s synchronized (every rank calls it,
+// the same order; the copies on s too: a legacy-stream copy does not order with a non-blocking stream). 8 bytes, not 4:
+// the transport's small gather takes 8-byte multiples (Comm::ag_flat) — a 4-byte part went to NCCL, the only NCCL
+// call of an engine whose other collectives are all RDMA (P001 + P076); the same values
 inline std::vector<double> all_ranks(Comm& c, float v, cudaStream_t s) {
   const int W = c.world();
   float* d = nullptr;
-  CUDA_CHECK(cudaMalloc(&d, (W + 4) * sizeof(float)));  // [W] gathered, then this rank's value at d + W
-  CUDA_CHECK(cudaMemcpyAsync(d + W, &v, 4, cudaMemcpyHostToDevice, s));
-  c.all_gather_f32(d + W, d, 1, s);
-  std::vector<float> h(W);
-  CUDA_CHECK(cudaMemcpyAsync(h.data(), d, W * 4, cudaMemcpyDeviceToHost, s));
+  CUDA_CHECK(cudaMalloc(&d, (3 * W + 4) * sizeof(float)));  // [W][2] gathered, then this rank's (v, 0) at d + 2W
+  const float mine[2] = {v, 0.f};
+  CUDA_CHECK(cudaMemcpyAsync(d + 2 * W, mine, 8, cudaMemcpyHostToDevice, s));
+  c.all_gather_f32(d + 2 * W, d, 2, s);
+  std::vector<float> h(2 * W);
+  CUDA_CHECK(cudaMemcpyAsync(h.data(), d, 2 * W * 4, cudaMemcpyDeviceToHost, s));
   CUDA_CHECK(cudaStreamSynchronize(s));
   CUDA_CHECK(cudaFree(d));
-  return std::vector<double>(h.begin(), h.end());
+  std::vector<double> r(W);
+  for (int i = 0; i < W; i++) r[i] = h[2 * i];
+  return r;
 }
 
 // iface mem_free (M, collective): MemAvailable GiB of every rank
