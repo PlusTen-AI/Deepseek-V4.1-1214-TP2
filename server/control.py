@@ -711,6 +711,13 @@ class Ctl:
         r = self.sh(rank, f"docker image inspect -f '{{{{.Id}}}}' {self.tag} 2>/dev/null")
         return r.stdout.strip() if r.returncode == 0 else ""
 
+    def image_key(self, rank):
+        """What the image holds on that node: its layers' content digests (RootFS.Layers; '' if it has none). Compared
+        across nodes instead of the ID, which depends on the node's Docker image store (containerd vs overlay2 give the
+        same image different IDs)."""
+        r = self.sh(rank, f"docker image inspect -f '{{{{json .RootFS.Layers}}}}' {self.tag} 2>/dev/null")
+        return r.stdout.strip() if r.returncode == 0 else ""
+
     def build_image(self, ranks=None):
         """The image: built once on the head where it is missing; each worker then gets the head's image (docker save |
         load over its ssh address) when it has none or another build of the same tag — every rank runs the very same
@@ -725,10 +732,10 @@ class Ctl:
             if r.returncode or not self.image_id(0):
                 qlog.fail("setup", f"{self.host}: image build failed · {log}")
             qlog.ok("setup", f"image {self.tag} built on {self.host}")
-        h = self.image_id(0)
+        h = self.image_key(0)
         for wr in (x for x in ranks if x):
-            n, w = self.node(wr), self.image_id(wr)
-            if w == h:
+            n, w, wk = self.node(wr), self.image_id(wr), self.image_key(wr)
+            if wk == h:
                 continue
             qlog.info("setup", f"image {self.tag} → {n} ({'replacing another build of the same tag' if w else 'not there'}"
                                " · ~25 GB over the link, a few minutes" +
@@ -738,9 +745,9 @@ class Ctl:
             r = subprocess.run(["bash", "-c", f"set -o pipefail; docker save {q(self.tag)} | {shlex.join(sa + [t])} "
                                               "docker load"],
                                capture_output=True, text=True, stdin=subprocess.DEVNULL)
-            if r.returncode or self.image_id(wr) != h:
+            if r.returncode or self.image_key(wr) != h:
                 qlog.fail("setup", f"copy of the image to {n} failed: {(r.stderr or r.stdout).strip()[-200:]}")
-            if w:  # the worker's own build, now untagged; kept if a container still uses it
+            if w and self.image_id(wr) != w:  # the worker's own build, now untagged; kept if a container still uses it
                 self.sh(wr, f"docker rmi {w} >/dev/null 2>&1")
             qlog.ok("setup", f"image {self.tag} on {n} = the head's · {time.time() - t0:.0f} s")
 
@@ -918,9 +925,9 @@ class Ctl:
             elif r == 0:
                 line(True if iid else None, f"image {n}", self.tag + ("" if iid else " — built here on the first start"))
             else:
-                h = self.image_id(0)
-                line(True if iid and iid == h else None, f"image {n}", self.tag + (
-                    " · the head's" if iid and iid == h else " — another build; the head's replaces it on the next start"
+                same = bool(iid) and self.image_key(r) == self.image_key(0)  # (content: IDs differ across image stores)
+                line(True if same else None, f"image {n}", self.tag + (
+                    " · the head's" if same else " — another build; the head's replaces it on the next start"
                     if iid else " — copied from the head on the first start"))
             if running[r]:
                 line(True, f"GPU {n}", "used by this server (running)")

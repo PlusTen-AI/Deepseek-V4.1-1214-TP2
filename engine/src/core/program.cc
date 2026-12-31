@@ -633,6 +633,13 @@ std::unique_ptr<Program::Plan> Program::build_lanes(int M, const PMode& m) {
     if (o.second < l.second) v.push_back(Range{o.second, l.second});
     return v;
   };
+  // a lane some rank owns no real row of (Lanes::odd_last: a last lane of fewer rows than world — at TP2 one row): the
+  // range tracking below can leave its collectives and gathers unjoined — rank 0 holds the whole lane, so its gather
+  // writes no peer row a reader would wait on; the last rank's part is all scratch rows past the step, which no lane
+  // reader names — each such ticket stayed open until the plan's end, and 64 later issues found it still taken
+  // ('64 collectives outstanding', Flash #3 / PR #5 by magnetism87). Such a lane's transfers are joined right after they
+  // are issued, on every rank (the same plan items: the lane's shape, not the rank, decides) — waits only, same bits
+  auto scratch_lane = [&](int k) { return sp && k >= 0 && (world - 1) * Ln.part(k, world) >= Ln.rows(k); };
   auto joins = [&](int i, Range x, bool whole) {
     const Inst& in = insts_[i];
     std::set<int> js;
@@ -665,6 +672,10 @@ std::unique_ptr<Program::Plan> Program::build_lanes(int M, const PMode& m) {
     // (an exchange writes only this rank's SP rows of the lane; its entry below keeps the gather's — the lane: the
     // same joins, its readers are SP calls on those rows)
     it.push_back(It{It::kColl, i, x.first, x.second - x.first, k, 0, slot, rs[i] ? 1 : xch[i] && k >= 0 ? 2 : 0});
+    if (scratch_lane(k)) {
+      it.push_back(It{It::kJoin, i, 0, 0, -1, 0, slot});
+      return;
+    }
     auto add = [&](int b, std::vector<Range> rd, std::vector<Range> wr) {
       out.push_back(TEnt{slot, bkey(b, insts_[i].layer), std::move(rd), std::move(wr)});
     };
@@ -695,6 +706,10 @@ std::unique_ptr<Program::Plan> Program::build_lanes(int M, const PMode& m) {
         }
       }
       it.push_back(It{It::kGather, i, lane(k).first, Ln.rows(k), k, 0, slot, si});
+      if (scratch_lane(k)) {
+        it.push_back(It{It::kJoin, i, 0, 0, -1, 0, slot});
+        continue;
+      }
       for (int b : set) out.push_back(TEnt{slot, bkey(b, insts_[i].layer), {own(k)}, others(k)});
     }
   };

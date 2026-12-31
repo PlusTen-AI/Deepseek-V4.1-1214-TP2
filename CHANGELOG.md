@@ -2,6 +2,10 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.0.36 — 2026-12-31
+- common: planner joins a lane shorter than the rank count at once (no 64-collective wrap); images compared across nodes by layer digests; steps holding image rows can be capped by the model
+- image `dsv41-plus:7cf8afc4` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.0.35 — 2026-12-31
 - common: stall watch: every line of a later stall block printed too
 - image `dsv41-plus:7cf8afc4` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)

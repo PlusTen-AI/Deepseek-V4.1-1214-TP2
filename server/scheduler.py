@@ -486,7 +486,7 @@ class Scheduler:
                  decode_chunk=0, msg_start=(), think_open=None, think_other=(),
                  think_answer=None, ckpt_align=1, ckpt_at_lcp=False, chunk_big=0, copy_shared=0, pack=False, ck_inside=False,
                  gather_ms=0, ck_last=False, pack_rows=0, gather_idle_ms=0, decode_rounds=1, prediction=0, vocab=0,
-                 disk=None, ck_resend=False, pack_pos=0, first_first=False, chunk_last=0):
+                 disk=None, ck_resend=False, pack_pos=0, first_first=False, chunk_last=0, media_rows=0):
         self.eng, self.eos, self.ctx, self.chunk = eng, set(eos), ctx, chunk
         # server.prefill_pack: the pieces of several prompts being read in one call (_pack; the engine gives a row the
         # same bits whatever rows share its step — docs/iface.md §1.3)
@@ -540,6 +540,10 @@ class Scheduler:
         # MODEL: server/model.py CHUNK_BIG (default 0: off) — a prompt chunk of up to this many rows (an engine that
         # takes it as one step when its memory allows, else as steps of server.chunk — the guaranteed size)
         self.pf_rows = max(chunk, int(chunk_big or 0))
+        # MODEL: server/model.py MEDIA_STEP_ROWS (default 0: no limit) — a prompt step holding image / video rows has at
+        # most this many (an engine whose such steps skip its row-splitting form, e.g. Mistral 5 Flash's prefill lanes:
+        # every linear then takes the whole step — linear.h kMaxRows 8,192; Flash #6)
+        self.media_rows = max(0, int(media_rows or 0))
         # server.decode_chunk: prompt rows a prefill step reads while other requests decode (0: the whole chunk)
         self.dchunk = max(MIN_PIECE, decode_chunk) if 0 < decode_chunk < chunk else 0
         # server.decode_rounds (≥ 1): loop passes a prompt call is at least apart while replies decode — the pass of a
@@ -1342,6 +1346,10 @@ class Scheduler:
         e = min(n, c0 + self.pf_rows)
         if self.lastx and r.lp is None and n - c0 <= self.pf_rows + self.lastx:  # (CHUNK_LAST: the last piece whole)
             e = n
+        pl = getattr(r.prompt, "media", None)
+        if self.media_rows and e - c0 > self.media_rows and pl and \
+                any(sp.row < e and sp.row + sp.n > c0 for sp in pl.spans):  # (MEDIA_STEP_ROWS: a step with media rows)
+            e = c0 + self.media_rows
         if e < n:
             y = e - e % self.align
             e = y if y > c0 else e
@@ -1904,10 +1912,23 @@ class Scheduler:
         if self.copy:
             self.copy.stop(r)
             r.cp_nodraft = False
+            self._cp_draft()  # (spec_begin's drafts replace the kept rows: a copy's left drafts first)
         t = self.eng.spec_begin(r.slot.i, r.temp, r.seed, lrow, r.top_k, r.top_p, r.min_p, r.pen[0], r.pen[1],
                                 r.pen[2], draft)
         self._lp_take([r])
         return t
+
+    def _cp_draft(self, skip=None):
+        """P168: the drafts a copy that went on left for the next round (Req.cp_nodraft), made now for every decoding
+        request but skip. spec_draft drafts from the slot's kept verify rows, and an engine may keep one set for all
+        slots (Mistral 5 Flash's MTP: spec_begin's drafts or a round / copy round of other slots replace it) — so this
+        runs before any such call (Flash #1 / #2: 'draft: slot 2 / rows of slot 15' when a request began between a
+        copy and the next round). The drafts are the same ones the next round would make (the same rows)."""
+        nd = [x for x in self.running if x.cp_nodraft and x is not skip and x.state == "decode"]
+        for x in nd:
+            x.cp_nodraft = False
+        if nd:
+            self.eng.spec_draft([x.slot.i for x in nd])
 
     def _forced(self, r, t):
         """The server put another token in place of t (a forced </think>): the engine's last token becomes that one
@@ -1983,13 +2004,13 @@ class Scheduler:
             y[4] += 1
         self._prevk = None
         if self.copy:
-            if B == 1 and not self._masked(rs[0]) and self._copy_round(rs[0], t0):  # (no copies while masked: P808 …)
+            solo = B == 1 and not self._masked(rs[0])  # (no copies while masked: P808 …)
+            # a copy that went on made no drafts: from its verify row now — every other request's before this round
+            # replaces the kept rows (a reply left out of the round: server.first_round_first, a paused one)
+            self._cp_draft(rs[0] if solo else None)
+            if solo and self._copy_round(rs[0], t0):
                 return
-            nd = [r for r in rs if r.cp_nodraft]  # a copy that went on made no drafts: from its verify row now
-            for r in nd:
-                r.cp_nodraft = False
-            if nd:
-                self.eng.spec_draft([r.slot.i for r in nd])
+            self._cp_draft()
         # decode.copy_shared: per sequence (source, copied tokens, follow, cap) or None — its round's rows in place
         # of its drafts
         cpx = self._copy_shared(rs) if self.copy_lr and B > 1 else None

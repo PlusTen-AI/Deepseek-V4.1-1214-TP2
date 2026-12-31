@@ -489,7 +489,7 @@ sched = Scheduler(m, chat.eos, sv["slots"], sv["context"], sv["chunk"], think_en
                   pack_pos=getattr(model, "PACK_MAX_POS", 0),
                   pack_rows=int(sv["prefill_pack_rows"]), gather_idle_ms=float(sv["prefill_gather_idle_ms"]),
                   decode_rounds=int(sv["decode_rounds"]), first_first=bool(sv["first_round_first"]), prediction=PRED, vocab=int(facts["vocab"]),
-                  chunk_last=CHUNK_LAST)
+                  chunk_last=CHUNK_LAST, media_rows=getattr(model, "MEDIA_STEP_ROWS", 0))
 if DISK:  # [prefix]: rank 0's books of the saved points (every rank's leftovers reconciled with them)
     sched.disk = diskcache.DiskCache(m, eng, DISK_ROOT, VKEY, WORLD, bool(getattr(model, "CKPT_AT_LCP", False)),
                                      float(PX["disk_gib"]), float(PX["resident_gib"]),

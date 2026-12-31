@@ -7,6 +7,11 @@ passed (an expected failure, XFAIL, names a known bug and does not fail the run;
 Scenes:
   same     greedy and seeded tokens are the same for plain decoding, draft rounds and draft + copy rounds (two requests
            at once), also with copies in shared rounds (decode.copy_shared); copy rounds ran
+  copyjoin a second request starts while a copy that went on left its drafts for later (P168 cp_nodraft): the drafts
+           come from the first request's own kept rows (the fake keeps one set, as Flash's MTP), with its first
+           round alone too (server.first_round_first); both replies = one at a time (Mistral 5 Flash #2, magnetism87)
+  mediacap MEDIA_STEP_ROWS: a prompt step holding media rows is cut to that many rows (CHUNK_LAST's whole last piece
+           too), a step without them is not; the same tokens and reuse when read again (Mistral 5 Flash #6, magnetism87)
   pack     server.prefill_pack: five prompts at once share fills and LAST steps (several sequences a call, ≤ chunk
            rows); each request's tokens, drafts (MTP-style drafter), checkpoints and reuse = reading alone (plain,
            draft, draft + copy rounds)
@@ -268,7 +273,7 @@ class Run:
                  reserve=512, floor=4.0, decode_chunk=0, eng=None, mirror=None, world=2, poll_s=0.05, wait_s=30.0,
                  align=1, big=0, copy_shared=False, pack=False, inside=False, mtp=False, gather=0, gather_idle=0,
                  drounds=1, pred=0, hard=0.0, think_open=None, think_other=(), idle=0.0, think_answer=None,
-                 vocab=fake_engine.VOCAB, disk=None, resend=False, first=False, last=0):
+                 vocab=fake_engine.VOCAB, disk=None, resend=False, first=False, last=0, media_rows=0):
         self.eng = eng or FakeEngine("rank0", mtp=mtp)
         if self.eng.cfg is None:
             logit = max(slots * (block + 1), 64 if copy else 0)
@@ -286,7 +291,8 @@ class Run:
                            copy_shared=self.eng.cfg["logit_rows"] if copy_shared else 0, pack=pack,
                            ck_inside=inside, gather_ms=gather, gather_idle_ms=gather_idle, decode_rounds=drounds,
                            prediction=pred, think_open=think_open, think_other=think_other, think_answer=think_answer,
-                           vocab=vocab, ck_resend=resend, first_first=first, chunk_last=last)
+                           vocab=vocab, ck_resend=resend, first_first=first, chunk_last=last,
+                           media_rows=media_rows)
         self.disk_ok = None
         if disk is not None:  # [prefix]: {root, vkey, gib, resident, tps} — main.py's start, on the fake's files
             import diskcache
@@ -358,6 +364,37 @@ def scene_same():
                       f"{diff(got[i], want['plain'][i])}")
         want[mode] = got
     check(want["plain"][0][:50] == (X[40:] + X)[:50], "the copy prompt was not continued by copying")
+
+
+def scene_copyjoin():
+    """a request placed right after a copy round that went on (its drafts left for the next round): the engine's kept
+    rows are one set (spec_begin's drafts or a round of other slots replace them — the fake's vkept), so the left
+    drafts are made first; the replies equal reading one at a time. (PR #4's scene on Mistral 5 Flash's repo, by
+    magnetism87: the second request submitted from the first fully taken spec_copy)"""
+    X = text(400, 1)
+    want = None
+    for slots, first in ((1, False), (2, False), (2, True)):
+        joined = []
+
+        class Arrival(FakeEngine):
+            def spec_copy(self, slot, copy, cap, follow, draft_next):
+                out = super().spec_copy(slot, copy, cap, follow, draft_next)
+                if not joined and follow >= 0 and len(out) == len(copy) + 1 and out[-1] == follow:
+                    joined.append(R.ask(chat(69, 2), 23))
+                return out
+
+        R = Run(slots=slots, block=4, copy=True, first=first, eng=Arrival("rank0", mtp=True))
+        a = R.ask(X + X[:40], 230).wait()
+        for c in joined:
+            c.wait()
+        R.stop()
+        check(joined and a.fin == joined[0].fin == "length", f"slots {slots}: both requests must finish")
+        got = (a.out, joined[0].out)
+        if want is None:
+            want = got
+            continue
+        check(any(len(ids) == 2 for ids, _, _ in R.calls("spec_round")), f"slots {slots}: the requests did not overlap")
+        check(got == want, f"slots {slots}, first_round_first {first}: tokens differ from one at a time")
 
 
 def scene_b1():
@@ -1050,6 +1087,63 @@ def scene_media():
     check(sum(1 for x in log if x[0] == "idle") >= 3 and work[0] == 0, f"idle calls / work left {work[0]}")
     check(R.s.kstats and all(len(v) == 5 and v[0] > 0 for v in R.s.kstats.values()), f"kstats {R.s.kstats}")
     check(a.fin == b.fin == c.fin == "length", f"finishes {a.fin} {b.fin} {c.fin}")
+
+
+def scene_mediacap():
+    """MEDIA_STEP_ROWS on Mistral 5 Flash's prompt settings scaled down (CKPT_ALIGN 64, CHUNK_LAST 64, checkpoint_inside,
+    last_ckpts, draft rounds; chunk 512, the cap 384): a step with image rows has at most 384 rows — wherever the image
+    lies in the piece, CHUNK_LAST's whole last piece included — and a prompt without media keeps its steps (a chunk +
+    its ≤ 64-row rest in one LAST step). Read again, the same tokens from the restored prefix. (Flash #6 / PR #7 by
+    magnetism87: an 8,246-row image step reached lin_forward's 8,192-row limit)"""
+    import scheduler as S
+
+    class M:
+        @staticmethod
+        def place(eng, slot, plan):
+            pass
+
+        @staticmethod
+        def feed(eng, plan, c0, c1, slot=None):
+            pass
+
+    class Prompt(list):
+        media = None
+
+    def pic(ids, row, n):
+        p = Prompt(ids)
+        p.media = types.SimpleNamespace(items=[types.SimpleNamespace(digest=f"d{row}")],
+                                        spans=[types.SimpleNamespace(item=0, group=0, row=row, n=n)])
+        return p
+
+    saved = S.media, S.FEED_SLOT, S.MEDIA_IDLE, S.MEDIA_PLACE
+    S.media, S.FEED_SLOT, S.MEDIA_IDLE, S.MEDIA_PLACE = M, True, None, M.place
+    try:
+        cases = ((chat(552, 41, msgs=1), None, [552]),           # no media: 512 + 40 in one LAST step (CHUNK_LAST)
+                 (chat(552, 42, msgs=1), (100, 64), [384, 168]),  # the image in the first 384 rows
+                 (chat(552, 43, msgs=1), (450, 64), [384, 168]),  # the image past the cap, inside the whole piece
+                 (chat(1100, 44, msgs=1), (900, 64), [512, 384, 204]),  # a chunk without it, then the cap
+                 (chat(300, 45, msgs=1), (10, 64), [300]))        # under the cap: one step
+        for ids, img, want in cases:
+            R = Run(slots=1, ctx=4096, chunk=512, every=512, align=64, block=4, pool_gib=2.0, inside=True,
+                    eng=FakeEngine("rank0", mtp=True, last_cks=True), last=64, media_rows=384)
+            outs = []
+            for k in range(2):
+                P = pic(ids, *img) if img else Prompt(ids)
+                c = Client(P, 8)
+                c.r.prompt, c.th = P, R.t
+                n0 = len(R.eng.log)
+                R.s.submit(c.r)
+                c.wait()
+                outs.append(c)
+                if k == 0:
+                    got = [x[2] for x in _pieces(types.SimpleNamespace(log=R.eng.log[n0:]), c.r.slot.i)]
+            R.stop()
+            check(got == want, f"{len(ids)} rows, image {img}: steps {got}, expected {want}")
+            a, b = outs
+            check(a.fin == b.fin == "length" and a.out == b.out and b.r.cached > 0,
+                  f"{len(ids)} rows, image {img}: read again {b.out[:4]} vs {a.out[:4]}, reused {b.r.cached}")
+    finally:
+        S.media, S.FEED_SLOT, S.MEDIA_IDLE, S.MEDIA_PLACE = saved
 
 
 def scene_mfree():
@@ -4461,7 +4555,7 @@ def scene_msgs():
               f"a cut call: closed with what went out, max_tokens ({sm['stop_reason']})")
 
 
-SCENES = {"align": scene_align, "big": scene_big, "same": scene_same, "pack": scene_pack, "packrows": scene_packrows, "gather": scene_gather, "inside": scene_inside, "last": scene_last, "resend": scene_resend, "packpos": scene_packpos, "firstrnd": scene_firstrnd, "b1": scene_b1, "b2": scene_b2, "e2": scene_e2, "place": scene_place,
+SCENES = {"copyjoin": scene_copyjoin, "mediacap": scene_mediacap, "align": scene_align, "big": scene_big, "same": scene_same, "pack": scene_pack, "packrows": scene_packrows, "gather": scene_gather, "inside": scene_inside, "last": scene_last, "resend": scene_resend, "packpos": scene_packpos, "firstrnd": scene_firstrnd, "b1": scene_b1, "b2": scene_b2, "e2": scene_e2, "place": scene_place,
           "forced": scene_forced, "forcedopen": scene_forcedopen, "header": scene_header, "grammar": scene_grammar, "drain": scene_drain, "world1": lambda: scene_world(1), "world3": lambda: scene_world(3),
           "world4": lambda: scene_world(4), "linkdrop": scene_linkdrop, "ckdraft": scene_ckdraft, "media": scene_media, "mfree": scene_mfree,
           "pred": scene_pred, "sse": scene_sse, "lp": scene_lp, "api": scene_api, "reclaim": scene_reclaim, "idlerecl": scene_idlerecl, "idlepoll": scene_idlepoll, "hard": scene_hard, "mem503": scene_mem503, "norecl": scene_noreclaim, "ckroom": scene_ckroom,

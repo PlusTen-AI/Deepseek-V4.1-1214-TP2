@@ -178,6 +178,10 @@ class FakeEngine:
         self.drafter = cfg["draft"]["kind"] if cfg["draft"] else None
         self.spec_on = False
         self.seqs = {}
+        # the drafter's kept source rows (iface spec_draft): one set for the engine, as Mistral 5 Flash / Nano's MTP
+        # keeps it — the slots of the last round / copy round, or the slot whose drafts spec_begin drew; vfirst: slots
+        # whose spec_begin(draft false) left their drafts to spec_draft (from their own held row)
+        self.vkept, self.vfirst = set(), set()
         self.pen = {}
         self.patches = dict(self.patch0)
         self.pool_on = cfg["pool"] and self.patches["kv_pool"]
@@ -580,6 +584,7 @@ class FakeEngine:
         s.chunks = []
         s.truncate(0)
         self.seqs.pop(slot, None)
+        self.vfirst.discard(slot)
         self.pen.pop(slot, None)
         self.gmask.pop(slot, None)
         self.open.pop(slot, None)
@@ -641,6 +646,11 @@ class FakeEngine:
         if draft and len(s.toks) + 1 + self.ndraft <= self.ctx:
             self._map([(slot, len(s.toks) + 1 + self.ndraft)], "spec_begin drafts")
         q = self.seqs[slot] = _Seq(temp, seed, top_k, top_p, min_p, (rep, freq, pres))
+        self.vfirst.discard(slot)
+        if draft:
+            self.vkept = {slot}
+        else:
+            self.vfirst.add(slot)
         self.glp_last = {}
         q.last = self._allow(self._first_mask(slot), self._biased(slot, self._next(s, [], temp, seed)))
         self._glp(slot, len(s.toks), [q.last])
@@ -681,6 +691,7 @@ class FakeEngine:
         st = self.stats
         st["rounds"] += 1
         self.verified = []
+        self.vkept = {i for i, _, _ in items}
         for i, d, out, dr, _ in res:
             s, q = self.slots[i], self.seqs[i]
             self.verified.append(len(d))
@@ -755,6 +766,14 @@ class FakeEngine:
     def spec_draft(self, slots):
         self._rec("spec_draft", (slots,))
         self._spec("spec_draft")
+        for i in slots:
+            if i not in self.vfirst and i not in self.vkept:
+                self._bad(f"spec_draft: slot {i}'s kept rows were replaced (the kept rows are slot(s) "
+                          f"{sorted(self.vkept)}: a spec_begin / round of another slot came between)")
+        held = [i for i in slots if i in self.vfirst]
+        self.vfirst -= set(held)
+        if held:
+            self.vkept = {held[-1]}
         for i in slots:
             q = self._seq(i, "spec_draft")
             if not q.src_ok:
