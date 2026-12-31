@@ -111,6 +111,7 @@ Scenes:
            request waits) and the waiting request is placed when it brings the memory back (no 503); a [mem] line
   idlerecl server.memory_idle_reclaim_s: after an idle spell the engine's mem_reclaim once ([mem] reclaim · idle),
            not while a reply runs, again after the next one; 0 (default): never above the floor; no call: nothing
+  idlepoll kvguard IDLE_POLL_S: idle above the floors no memory read; a request's first pass reads at once
   hard     server.memory_hard_floor_gib: below the floor but above the hard floor a new request waits (as before); below
            the hard floor the waiting one and new ones end at once with 503 (no memory_wait_seconds; the HTTP front's
            503 names the hard floor), the running reply goes on; [mem] lines both ways, /health's hard_floor_gib,
@@ -278,7 +279,7 @@ class Run:
             m.draft_init("fake", {})
         m.kv_pool_init(1.0, float(pool_gib), True)
         self.kv = KvGuard(self.eng, ctx, reserve, floor, world, wait_s=wait_s, hard_gib=hard, idle_s=idle)
-        self.kv.poll_s = poll_s
+        self.kv.poll_s = self.kv.idle_poll_s = poll_s  # (the idle reads as often: scene_idlepoll sets its own)
         self.s = Scheduler(m, [EOS], slots, ctx, chunk, think_end=THINK_END, loop_guard=True, block=block, kv=self.kv,
                            checkpoints=checkpoints, checkpoint_every=every, copy=copy, copy_rows=64, copy_match=8,
                            decode_chunk=decode_chunk, msg_start=(MSG,), ckpt_align=align, chunk_big=big,
@@ -2023,6 +2024,27 @@ def scene_idlerecl():
     R = Run(slots=1, idle=0.2, eng=_NoReclaim("rank0"))  # (a binding without the call)
     time.sleep(0.6)
     check(R.kv.reclaims == 0 and R.kv.idle_reclaims == 0 and not R.kv.low, f"no mem_reclaim: reclaims {R.kv.reclaims}")
+    R.stop()
+
+
+def scene_idlepoll():
+    """kvguard IDLE_POLL_S: idle above the floors no memory read (each one wakes the transport proxies); a request reads
+    at once in the pass that places it — below the floor it waits, placed when the memory is back"""
+    R = Run(slots=1, poll_s=0.05)
+    R.kv.idle_poll_s = 60.0
+    time.sleep(0.3)  # (the start's read done)
+    n0 = len(R.calls("mem_free"))
+    time.sleep(0.5)
+    n1 = len(R.calls("mem_free"))
+    check(n1 == n0, f"idle: mem_free ×{n1 - n0} in 0.5 s (want 0)")
+    R.eng.mem = 1.0  # below the floor (4 GiB) while idle: not read yet
+    c = R.ask(chat(300, 63), 10)
+    time.sleep(0.3)
+    check(len(R.calls("mem_free")) > n1 and c.r.state == "wait" and not c.out,
+          f"a request after idle: mem_free ×{len(R.calls('mem_free')) - n1}, state {c.r.state} (want read, wait)")
+    R.eng.mem = 100.0
+    c.wait()
+    check(c.fin == "length" and len(c.out) == 10, f"after the memory came back: {c.fin} {len(c.out)}")
     R.stop()
 
 
@@ -4442,7 +4464,7 @@ def scene_msgs():
 SCENES = {"align": scene_align, "big": scene_big, "same": scene_same, "pack": scene_pack, "packrows": scene_packrows, "gather": scene_gather, "inside": scene_inside, "last": scene_last, "resend": scene_resend, "packpos": scene_packpos, "firstrnd": scene_firstrnd, "b1": scene_b1, "b2": scene_b2, "e2": scene_e2, "place": scene_place,
           "forced": scene_forced, "forcedopen": scene_forcedopen, "header": scene_header, "grammar": scene_grammar, "drain": scene_drain, "world1": lambda: scene_world(1), "world3": lambda: scene_world(3),
           "world4": lambda: scene_world(4), "linkdrop": scene_linkdrop, "ckdraft": scene_ckdraft, "media": scene_media, "mfree": scene_mfree,
-          "pred": scene_pred, "sse": scene_sse, "lp": scene_lp, "api": scene_api, "reclaim": scene_reclaim, "idlerecl": scene_idlerecl, "hard": scene_hard, "mem503": scene_mem503, "norecl": scene_noreclaim, "ckroom": scene_ckroom,
+          "pred": scene_pred, "sse": scene_sse, "lp": scene_lp, "api": scene_api, "reclaim": scene_reclaim, "idlerecl": scene_idlerecl, "idlepoll": scene_idlepoll, "hard": scene_hard, "mem503": scene_mem503, "norecl": scene_noreclaim, "ckroom": scene_ckroom,
           "stagger4": scene_stagger4, "sharedprefix": scene_sharedprefix, "pool8": scene_pool8,
           "drounds": scene_drounds, "idlefloor": scene_idlefloor, "engines": scene_engines, "more": scene_more,
           "dsv": scene_dsv, "tail": scene_tail, "resp": scene_resp, "msgs": scene_msgs, "toolstream": scene_toolstream, "rfbg": scene_rfbg, "disk": scene_disk, "front": scene_front}

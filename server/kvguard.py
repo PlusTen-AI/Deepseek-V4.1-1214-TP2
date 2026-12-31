@@ -24,8 +24,11 @@ running alone ends with "length". The engine
 throws "KV pool full" only if this accounting was wrong (before anything changed, on every rank): that slot's request
 ends, the server goes on.
 
-Watch: every MEM_POLL_S seconds (idle too: the loop wakes for it) every node's MemAvailable through one tiny
-collective (engine mem_free, mirrored to every rank). A read below server.memory_floor_gib on any node first asks the
+Watch: every MEM_POLL_S seconds every node's MemAvailable through one tiny collective (engine mem_free, mirrored to
+every rank); with nothing running or waiting and memory above both floors every IDLE_POLL_S s only (each read wakes
+every rank's transport proxy for ~0.2 s of CPU: ~4 % of a core a rank at 5 s) — a request that comes reads it at once,
+in the loop pass that places it (the last read older than MEM_POLL_S), and server.memory_idle_reclaim_s's read comes on
+time. A read below server.memory_floor_gib on any node first asks the
 engine to give back what it can rebuild (MODEL: the optional engine call mem_reclaim, mirrored — every rank runs it at
 the same point; e.g. its cached step graphs, captured again on their next use) and reads the memory again at once (one
 [mem] line: GiB freed per rank, the memory after) — when the watch turns low and again while requests wait, at most
@@ -51,6 +54,7 @@ import qlog
 
 SLACK = 64        # rows a request may write past its tokens in one call (verify + draft rows, forced tokens)
 MEM_POLL_S = 5.0  # seconds between the memory reads
+IDLE_POLL_S = 30.0  # … while nothing runs or waits and memory is above both floors (a request reads at once)
 SNAP_S = 0.5      # seconds between two /metrics · /health snapshots of the pool (O(running requests) engine reads)
 RECLAIM_S = 10.0  # the engine's mem_reclaim at most once in this many seconds (it drops what the next steps rebuild)
 
@@ -100,7 +104,7 @@ class KvGuard:
         self.idle_s, self.t_busy, self.idle_done = max(0.0, float(idle_s)), time.time(), False
         self.idle_reclaims = 0  # server.memory_idle_reclaim_s: mem_reclaim calls after an idle spell (/metrics: in reclaims)
         self.snap = {}
-        self.poll_s, self.reclaim_s = MEM_POLL_S, RECLAIM_S
+        self.poll_s, self.reclaim_s, self.idle_poll_s = MEM_POLL_S, RECLAIM_S, IDLE_POLL_S
 
     def max_tokens(self):
         """prompt + output of one request at most: the context setting, or less if the pool holds fewer"""
@@ -292,13 +296,17 @@ class KvGuard:
 
     # ---- memory watch -------------------------------------------------------------------------------------------
     def poll(self, sched):
-        """every node's memory (MEM_FIELD) every MEM_POLL_S s (a collective through the mirror); below the floor the
-        engine gives back what it can first (reclaim); the floor decides admission"""
+        """every node's memory (MEM_FIELD) every MEM_POLL_S s (a collective through the mirror) — idle above both floors
+        every IDLE_POLL_S s, a request's first pass at once (busy: MEM_POLL_S), the idle reclaim's read when it is due;
+        below the floor the engine gives back what it can first (reclaim); the floor decides admission"""
         now = time.time()
         busy = bool(sched.running or sched.waiting or getattr(sched, "_media_busy", False))
         if busy and self.idle_s > 0:  # (every loop pass: a request that came and went between two reads counts)
             self.t_busy, self.idle_done = now, False
-        if now - self.t_poll >= self.poll_s:
+        quiet = not busy and not self.low and not self.hard_low
+        every = max(self.poll_s, self.idle_poll_s) if quiet else self.poll_s
+        idle_due = quiet and self.idle_s > 0 and not self.idle_done and now - self.t_busy >= self.idle_s
+        if now - self.t_poll >= every or idle_due:
             self.t_poll = now
             f = list(sched.eng.mem_free())
             low = min(f) < self.floor

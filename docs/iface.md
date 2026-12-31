@@ -142,7 +142,7 @@ sequences — e.g. lanes or row splits that a step's total rows switch on must k
    server.prefill_gather_ms the prompts arriving together, their `spec_begin`s without drafts and then one
    `spec_draft`) → draft rounds: `step(LAST, …)` + `spec_begin`; plain: `run(LAST, …)` → rounds
    (`spec_round` / `spec_copy` / `run(DECODE, …)`); a forced token: `spec_last`; forced tool-call tokens: `step(INJECT)`
-   + `spec_begin` (draft rounds) or `fill(INJECT)` (plain). LRU: `ckpt_drop`. Every 5 s: `mem_free` (below the floor:
+   + `spec_begin` (draft rounds) or `fill(INJECT)` (plain). LRU: `ckpt_drop`. Every 5 s (idle above the floors every 30 s; a request's first pass at once): `mem_free` (below the floor:
    `mem_reclaim`, then `mem_free` again). server.pool_full "preempt": a preempted request's slot goes back to its
    newest checkpoint (`ckpt_restore`) and the request is placed again later as a new prompt (its prompt + the reply so
    far) — the same calls as any request.
