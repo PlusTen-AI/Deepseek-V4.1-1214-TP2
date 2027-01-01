@@ -274,7 +274,7 @@ class Run:
                  reserve=512, floor=4.0, decode_chunk=0, eng=None, mirror=None, world=2, poll_s=0.05, wait_s=30.0,
                  align=1, big=0, copy_shared=False, pack=False, inside=False, mtp=False, gather=0, gather_idle=0,
                  drounds=1, pred=0, hard=0.0, think_open=None, think_other=(), idle=0.0, think_answer=None,
-                 vocab=fake_engine.VOCAB, disk=None, resend=False, first=False, last=0, media_rows=0):
+                 vocab=fake_engine.VOCAB, disk=None, resend=False, first=False, last=0, media_rows=0, cont=1):
         self.eng = eng or FakeEngine("rank0", mtp=mtp)
         if self.eng.cfg is None:
             logit = max(slots * (block + 1), 64 if copy else 0)
@@ -293,7 +293,7 @@ class Run:
                            ck_inside=inside, gather_ms=gather, gather_idle_ms=gather_idle, decode_rounds=drounds,
                            prediction=pred, think_open=think_open, think_other=think_other, think_answer=think_answer,
                            vocab=vocab, ck_resend=resend, first_first=first, chunk_last=last,
-                           media_rows=media_rows)
+                           media_rows=media_rows, cont_align=cont)
         self.disk_ok = None
         if disk is not None:  # [prefix]: {root, vkey, gib, resident, tps} — main.py's start, on the fake's files
             import diskcache
@@ -2198,6 +2198,32 @@ def scene_align():
                   f"align: reuse {c3.r.reuse} / {c4.r.reuse}")
     for i in range(4):
         check(got[1][i] == got[2][i], f"align: request {i} tokens differ from CKPT_ALIGN 1 at {diff(got[1][i], got[2][i])}")
+
+
+def scene_contalign():
+    """server/model.py CONTINUE_ALIGN = 64 (Mistral 5 Flash: P2966's GDP chunk grid — a prompt step that starts inside a
+    chunk gives other bits than one read of the same tokens): a slot whose history ends at its last prompt's end off the
+    grid (a request that stopped on its first token) is restored from its checkpoint below and read from there, not
+    continued in place; with decoded rows since, it is continued; the same tokens as CONTINUE_ALIGN 1"""
+    P1 = chat(1001, 41)
+    check(len(P1) % 64, "contalign: the first prompt ends on the grid")
+    got = {}
+    for C in (1, 64):
+        R = Run(slots=1, chunk=256, every=256, checkpoints=16, align=64, cont=C)
+        c1 = R.ask(P1, 1).wait()  # stops on its first token: the slot's history ends at the prompt's end
+        n2 = P1 + c1.out + chat(301, 43, 1)
+        c2 = R.ask(n2, 20).wait()
+        n3 = n2 + c2.out + chat(211, 44, 1)  # after decoded rows: the history past the prompt's end
+        c3 = R.ask(n3, 20).wait()
+        R.stop()
+        got[C] = [c.out for c in (c1, c2, c3)]
+        check(c2.r.reuse == ("continued" if C == 1 else "via checkpoint") and c3.r.reuse == "continued",
+              f"contalign {C}: reuse {c2.r.reuse} / {c3.r.reuse}")
+        if C == 64:
+            starts = [a[2][0] for n, a in R.eng.log if n in ("fill", "step", "run") and a[0] in (iface.PROMPT, iface.LAST)]
+            check(len(P1) not in starts, f"contalign: a prompt step starts at the off-grid end {len(P1)}")
+    for i in range(3):
+        check(got[1][i] == got[64][i], f"contalign: request {i} tokens differ from CONTINUE_ALIGN 1 at {diff(got[1][i], got[64][i])}")
 
 
 def scene_big():
@@ -4597,7 +4623,7 @@ def scene_msgs():
               f"a cut call: closed with what went out, max_tokens ({sm['stop_reason']})")
 
 
-SCENES = {"copyjoin": scene_copyjoin, "mediacap": scene_mediacap, "align": scene_align, "big": scene_big, "same": scene_same, "pack": scene_pack, "packrows": scene_packrows, "gather": scene_gather, "inside": scene_inside, "last": scene_last, "resend": scene_resend, "packpos": scene_packpos, "firstrnd": scene_firstrnd, "b1": scene_b1, "b2": scene_b2, "e2": scene_e2, "place": scene_place,
+SCENES = {"copyjoin": scene_copyjoin, "mediacap": scene_mediacap, "align": scene_align, "contalign": scene_contalign, "big": scene_big, "same": scene_same, "pack": scene_pack, "packrows": scene_packrows, "gather": scene_gather, "inside": scene_inside, "last": scene_last, "resend": scene_resend, "packpos": scene_packpos, "firstrnd": scene_firstrnd, "b1": scene_b1, "b2": scene_b2, "e2": scene_e2, "place": scene_place,
           "forced": scene_forced, "forcedopen": scene_forcedopen, "header": scene_header, "grammar": scene_grammar, "drain": scene_drain, "world1": lambda: scene_world(1), "world3": lambda: scene_world(3),
           "world4": lambda: scene_world(4), "linkdrop": scene_linkdrop, "ckdraft": scene_ckdraft, "media": scene_media, "mfree": scene_mfree,
           "pred": scene_pred, "sse": scene_sse, "lp": scene_lp, "api": scene_api, "reclaim": scene_reclaim, "idlerecl": scene_idlerecl, "idlepoll": scene_idlepoll, "hard": scene_hard, "mem503": scene_mem503, "norecl": scene_noreclaim, "ckroom": scene_ckroom,

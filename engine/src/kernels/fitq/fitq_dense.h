@@ -47,8 +47,9 @@
 // (the test bindings' guard: switches newer than common-1.6.41 — dk64 … pf8n, dws, a8_xr; 3: fitq_glu_n; 4:
 // fitq_linear_relu2c; 5: FitqModel::dc_min_in; 6: FitqModel::dkw; 7: FitqModel::a8d / a8p, fitq_linear_a8o / a8i; 8:
 // FitqModel::pf8m / pf8s, fitq_test_r8; 9: fitq_cta_cap; 10: fitq_stripe; 11, 12: m5f-pfC's (FitqModel::dc_min_rows / g16,
-// ch1 / q256); 13: P1445 the single-linear operand entry — fitq_linear_n n 1, relu2c op; 14: FitqLin::kcut)
-#define PLUS_FITQ_SWITCHES 14
+// ch1 / q256); 13: P1445 the single-linear operand entry — fitq_linear_n n 1, relu2c op; 14: FitqLin::kcut; 15:
+// FitqModel::wtp / wt_end, fitq_test_wt)
+#define PLUS_FITQ_SWITCHES 15
 #include <cuda_fp16.h>
 #include <cstddef>
 #include <cstdint>
@@ -171,9 +172,20 @@ struct FitqModel {
   // off by default (gemm_wt to 56 rows): P1425 fitq_wt64 — with dws, gemm_wt's calls of 57 … 64 rows too (NJ 8, the
   // totals in shared memory so c and T stay unspilled) instead of P1408 / P1406 — the same adds: same bits
   bool wt64 = false;
+  // off by default (gemm_wt lets its dependents launch at its start): P1434 fitq_wt_end — with dws, gemm_wt's PDL
+  // trigger after its epilogue (every warp past it), so the next calls' grids launch only as it ends. Left at its start,
+  // the next call's kernels (each triggering at its own start) launch at once and sit in flight under gemm_wt's one wave
+  // while it still reads the workspace they rewrite after their waits — its A fragments at ws + 0 (the next rot_n's
+  // fragments, fk_k's split partials) and its totals vb past them (the next gemm_n's split partials); Flash's a16 prompt
+  // steps (GDP wk alone by gemm_wt, then wv / wz on the same workspace: session28 m5f-pdl) got its k wrong run to run
+  // there. The same operations: same bits
+  bool wt_end = false;
   // off by default: P1426 fitq_wcq — with dws, fitq_linear_n groups of 33 … 40 rows by gemm_wc whatever their block
   // count (q ‖ k ‖ v ‖ gate: 34 blocks) — same bits
   bool wcq = false;
+  // off by default: G3 fitq_wtp — with dws, gemm_wt takes a single call of 41 … 64 rows wider than one launch's tiles
+  // (Glimmer TP1's gate / up 6656 → 19968) in column pieces of whole blocks after one rot_n: same bits
+  bool wtp = false;
   // off by default (the head: the decode kernel to 16 rows, the prompt GEMM past them): P1430 fitq_whd — with dk + wseq
   // + dws, a rot_out 1 call wider than dk takes (the head) at ≤ 40 rows by P1421's gemm_wc sequence (its short last
   // 128-column block's missing tiles neither copied nor decoded) — the same chains: same bits
@@ -416,6 +428,7 @@ void fitq_test_r8(int v, int ko);
 // ko (FITQ_TEST_KO builds, timing only): gemm8q_k's knockout 1 (no MMA) / 2 (no copies past the first block)
 void fitq_test_q8(int q);
 void fitq_test_r8prof(unsigned long long* out);  // (FITQ_TEST_KO builds) ko 8's counters (8), then zeroed
+void fitq_test_wt(int pieces, int vs);  // G3: gemm_wt's column pieces of a wide call (1) / its totals in shared memory from NJ vs (6, 7)
 void fitq_test_wcs(int pb);  // P1421's blocks a gemm_wc launch at most (0: the rule, 2 · SMs); force 34: P1421 at any call
                              // of ≤ 40 rows it can cut — the same bits
 // P1440: gemm8d's pieces forced to ct column tiles a CTA (8 / 4 / 2; 0 the rule; > 32 rows 8) — the same bits; force 40:

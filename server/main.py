@@ -482,7 +482,7 @@ sched = Scheduler(m, chat.eos, sv["slots"], sv["context"], sv["chunk"], think_en
                   msg_start=chat.msg_start,
                   think_open=getattr(chat, "think_open", None), think_other=getattr(chat, "think_other", ()),
                   think_answer=getattr(chat, "think_answer", None), ckpt_align=getattr(model, "CKPT_ALIGN", 1),
-                  ckpt_at_lcp=getattr(model, "CKPT_AT_LCP", False),
+                  ckpt_at_lcp=getattr(model, "CKPT_AT_LCP", False), cont_align=getattr(model, "CONTINUE_ALIGN", 1),
                   chunk_big=getattr(model, "CHUNK_BIG", 0), pack=bool(sv["prefill_pack"]),
                   ck_inside=bool(sv["checkpoint_inside"]), gather_ms=float(sv["prefill_gather_ms"]),
                   ck_last=bool(sv["checkpoint_last"]), ck_resend=bool(sv["checkpoint_resend"]),

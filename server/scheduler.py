@@ -486,7 +486,7 @@ class Scheduler:
                  decode_chunk=0, msg_start=(), think_open=None, think_other=(),
                  think_answer=None, ckpt_align=1, ckpt_at_lcp=False, chunk_big=0, copy_shared=0, pack=False, ck_inside=False,
                  gather_ms=0, ck_last=False, pack_rows=0, gather_idle_ms=0, decode_rounds=1, prediction=0, vocab=0,
-                 disk=None, ck_resend=False, pack_pos=0, first_first=False, chunk_last=0, media_rows=0):
+                 disk=None, ck_resend=False, pack_pos=0, first_first=False, chunk_last=0, media_rows=0, cont_align=1):
         self.eng, self.eos, self.ctx, self.chunk = eng, set(eos), ctx, chunk
         # server.prefill_pack: the pieces of several prompts being read in one call (_pack; the engine gives a row the
         # same bits whatever rows share its step — docs/iface.md §1.3)
@@ -531,6 +531,13 @@ class Scheduler:
         # so a restored prefix and a fresh prefill split the same row groups (e.g. GLM-5.3: the prefill attention's row
         # pairs 2k, 2k + 1 — model.cc step runs an unpaired row alone)
         self.align = max(1, int(ckpt_align))
+        # MODEL: server/model.py CONTINUE_ALIGN (default 1: no change) — a slot whose history ends where its last
+        # prompt ended (no generated row read since: a request that stopped on its first token) is not continued in
+        # place (the 'continued' reuse: the next prompt piece from that end) when the end is off a multiple of it; the
+        # slot's checkpoint below is restored instead (_ck_at) — Mistral 5 Flash / Nano: 64, their GDP chunk grid (a
+        # prompt step that starts inside a chunk gives other bits than one read of the same tokens; restored, the rows
+        # run a cold read's chunks: the same bits)
+        self.cont_align = max(1, int(cont_align))
         # MODEL: server/model.py CKPT_AT_LCP (default False: no change) — a request may restore a checkpoint AT the
         # common prefix of a slot's history and its prompt, not only below it (_ck_at): for a model whose caches at a
         # position hold nothing of the token there (no drafter row that reads the next token — an MTP layer does), e.g.
@@ -734,7 +741,7 @@ class Scheduler:
         for s in free:
             if s.hist and reuse and s.salt == r.salt:
                 c = cs[s.i] = _mlcp(s, P)
-                if c == len(s.hist) < len(P):
+                if c == len(s.hist) < len(P) and not (c % self.cont_align and c == s.plen):
                     opts.append((c, 1, -s.used, s.i, None))
                 else:
                     q, k = self._ck_at(s, c, len(P), self.at_lcp)

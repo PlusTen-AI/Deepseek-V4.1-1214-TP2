@@ -529,6 +529,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("set_whd", [](bool on) { PLUS_NS::fitqd_set_whd(on); });  // (P1430)
   m.def("glu_dec", &glu_dec);
   m.def("test_wcs", [](int pb) { PLUS_NS::fitq_test_wcs(pb); });
+#if PLUS_FITQ_SWITCHES >= 15
+  m.def("test_wt", [](int pieces, int vs) { PLUS_NS::fitq_test_wt(pieces, vs); });  // (G3)
+#endif
 #endif
 #if defined(PLUS_FITQ_SWITCHES) && PLUS_FITQ_SWITCHES >= 7
   m.def("set_a8p", [](bool on) { PLUS_NS::fitqd_set_a8p(on); });  // (P1441)

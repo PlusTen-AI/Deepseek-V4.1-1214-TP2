@@ -1111,6 +1111,8 @@ def r8_test(X, bad, mode):
 
     if mode == "diag":
         arms = [("base", 0, 0), ("P1427", 1, 0), ("ko1-noMMA", 0, 1), ("ko2-nocopy", 0, 2), ("ko4-noepi", 0, 4)]
+        if os.environ.get("R8_EPI"):  # (G4 study 01-01: the epilogue's parts — 16 no stores, 32 no H128, 48 neither)
+            arms = [("base", 0, 0), ("ko4-noepi", 0, 4), ("ko16-nostore", 0, 16), ("ko32-nofwht", 0, 32), ("ko48", 0, 48)]
         sets = ((2, (2048,)), (1, (8192,)))
     else:
         arms = [("V0", 0, 0), ("V1", 1, 0), ("V2", 2, 0), ("V3", 3, 0)]

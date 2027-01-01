@@ -2,6 +2,10 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.0.41 — 2027-01-01
+- common: server: CONTINUE_ALIGN hook and FITQ wt_end switch (both default off: no change here)
+- image `dsv41-plus:7cf8afc4` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.0.40 — 2027-01-01
 - fix: a forced tool call whose string argument has a JSON Schema `pattern` now matches the pattern anywhere in the value, as JSON Schema means (it was anchored to the whole value)
 - speed: server: long conversations tokenize the text between control tokens once (a bounded cache) — the next turn of a 121K-token chat 85 → 2 ms of tokenizing, the same ids

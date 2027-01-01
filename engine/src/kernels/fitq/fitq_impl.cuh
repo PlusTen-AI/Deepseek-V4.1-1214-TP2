@@ -2463,13 +2463,16 @@ struct Mb {
   int* cnt;           // [out/128] tiles arrived (0 between calls)
   Args e;             // the epilogue's (s_row, unit, sout, rot, omode, y, ldy), out, M
   int nc;             // CTAs of the member
+  int to = 0, nt = 0;  // G3 (fitq_wtp): this launch's column tiles [to, to + nt) of the member (nt 0: all of them)
 };
 struct ArgsW {
   Mb m[kMaxN];
   int c0[kMaxN + 1];
   int n, KT, nst, wbs, pfa;  // members, k tiles, ring stages, smem bytes of a stage's k row (the widest CTA's), L2 pf
+  int end;                   // FitqModel::wt_end (P1434): the PDL trigger after the epilogue, not at the start
 };
 }  // namespace dwt
+int g_wtp = 0;   // tests (G3): 1 gemm_wt takes a call wider than one launch's tiles in column pieces (≤ 64 rows)
 // VS (P1425 fitq_wt64, NJ 8: 57 … 64 rows): the totals v in shared memory (each lane its own slots, [j·4 + e][warp]
 // [lane] — no bank conflicts), updated once a K1024 split — c and T stay in registers (64 accumulators, unspilled at
 // 16 warps' 128 registers, where c + T + v's 96 spilled); the same adds in the same order: same bits
@@ -2486,9 +2489,10 @@ __global__ void __launch_bounds__(32 * (dwt::kMaxW + 1), 1) gemm_wt(dwt::ArgsW a
 #pragma unroll
   for (int j = 1; j < kMaxN; ++j)
     if (j < an.n && bx >= an.c0[j]) a = an.m[j], base = an.c0[j];
-  pdl_launch();  // (as gemm_n)
-  const int NTm = a.e.out / 16, jc = bx - base;
-  const int t0 = int(long(jc) * NTm / a.nc), t1 = int(long(jc + 1) * NTm / a.nc), nw = t1 - t0;
+  if (!an.end) pdl_launch();  // (as gemm_n; P1434: after the epilogue)
+  // (G3 fitq_wtp: a piece's tiles [to, to + nt) — every index below the member's own: nt 0 = the whole member)
+  const int NTa = a.e.out / 16, NTm = a.nt ? a.nt : NTa, jc = bx - base;
+  const int t0 = a.to + int(long(jc) * NTm / a.nc), t1 = a.to + int(long(jc + 1) * NTm / a.nc), nw = t1 - t0;
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t4 = lane & 3;
   const int KT = an.KT, ns = KT / KP, nst = an.nst, wbs = an.wbs, SB = KP * (wbs + AB);
   uint64_t* full = reinterpret_cast<uint64_t*>(smw + size_t(nst) * SB);
@@ -2500,7 +2504,7 @@ __global__ void __launch_bounds__(32 * (dwt::kMaxW + 1), 1) gemm_wt(dwt::ArgsW a
   __syncthreads();
   // a k row's copy: the CTA's tiles' bytes [t0 · TB, t1 · TB) widened to whole 128-byte lines (the k rows start on a
   // line: 8 · TB is a multiple of 128)
-  const uint32_t kbr = uint32_t(NTm * TB), aoff = uint32_t(t0 * TB) & ~127u;
+  const uint32_t kbr = uint32_t(NTa * TB), aoff = uint32_t(t0 * TB) & ~127u;
   const uint32_t aend = min((uint32_t(t1 * TB) + 127u) & ~127u, kbr);
   float v[VS ? 1 : NJ][4] = {};
   float* vsm = reinterpret_cast<float*>(smw + size_t(nst) * SB + size_t(nst) * 16);  // (VS: [NJ · 4][nw][32])
@@ -2639,6 +2643,10 @@ __global__ void __launch_bounds__(32 * (dwt::kMaxW + 1), 1) gemm_wt(dwt::ArgsW a
       epi(a.e, vv, lane, i % M, bl[i / M] * 128 + 4 * lane);
     }
   }
+  if (an.end) {  // P1434: the next calls' grids launch once every warp here is past its epilogue (the workspace read)
+    __syncthreads();
+    pdl_launch();
+  }
 }
 template <class XT>
 void run_wt(const Mem* c, int n, int M, cudaStream_t st, void* ws) {
@@ -2649,13 +2657,20 @@ void run_wt(const Mem* c, int n, int M, cudaStream_t st, void* ws) {
   int units = 0, code = c[0].w->code, NT = 0;
   int* cn = counters(ws);
   for (int i = 0; i < n; ++i) NT += c[i].w->out / 16;
+  // G3 (fitq_wtp): a call whose tiles pass one launch's (kMaxW − 1 a CTA, one CTA an SM) runs in column pieces of
+  // whole 128-column blocks, one launch a piece after one rot_n (Glimmer TP1's gate / up 6656 → 19968: 2 × 78 blocks —
+  // the TP2 rank's shape); every column's chain, sums and epilogue as one launch's: same bits
+  const int TPm = (dwt::kMaxW - 1) * C;
+  const int P = NT > TPm ? cdiv(NT, TPm) : 1;
+  if (P > 1 && n != 1) qlog::fail("fitq", "G3: gemm_wt pieces of %d members", n);
   // tiles a CTA at most: the smallest that gives every member its CTAs within C
-  int tpc = cdiv(NT, C);
+  int tpc = cdiv(NT / P, C);
   for (;; ++tpc) {
     int need = 0;
-    for (int i = 0; i < n; ++i) need += cdiv(c[i].w->out / 16, tpc);
+    for (int i = 0; i < n; ++i) need += cdiv(c[i].w->out / 16 / P, tpc);
     if (need <= C) break;
   }
+  if (P > 1) tpc = cdiv(cdiv(c[0].w->out / 128, P) * 8, C);  // (a piece of ≤ ⌈blocks / P⌉ blocks)
   int ctas = 0, cbase = 0;
   for (int i = 0; i < n; ++i) {
     const FitqLin& w = *c[i].w;
@@ -2676,7 +2691,8 @@ void run_wt(const Mem* c, int n, int M, cudaStream_t st, void* ws) {
   }
   r.u0[n] = units, r.n = n, r.units = units;
   launch(rot_n<XT>, dim3(cdiv(units, RW * RU)), dim3(32 * RW), 0, st, r);
-  g.c0[n] = ctas, g.n = n, g.KT = c[0].w->in / 16, g.pfa = g_wcpfa;
+  g.c0[n] = ctas, g.n = n, g.KT = c[0].w->in / 16, g.pfa = g_wcpfa, g.end = fitq_model().wt_end;
+  const int NBt = c[0].w->out / 128;
   by_code(code, [&](auto cc) {
     constexpr int Cd = decltype(cc)::value, TB = Code<Cd>::W * 4;
     g.wbs = tpc * TB + 256;  // (room for the widened ends)
@@ -2687,7 +2703,17 @@ void run_wt(const Mem* c, int n, int M, cudaStream_t st, void* ws) {
       g.nst = std::min(16, (dwt::kSmem - 16 * 16 - vsl) / SB);
       if (g.nst < 2) qlog::fail("fitq", "P1425: %d stages", g.nst);
       const size_t smem = size_t(g.nst) * SB + size_t(g.nst) * 16 + vsl;
-      launch(gemm_wt<Cd, NJ>, dim3(ctas), dim3(32 * (tpc + 1)), smem, st, g);
+      auto one = [&](const dwt::ArgsW& ga, int nct) {
+        launch(gemm_wt<Cd, NJ>, dim3(nct), dim3(32 * (tpc + 1)), smem, st, ga);
+      };
+      if (P == 1) return one(g, ctas);
+      for (int q = 0; q < P; ++q) {  // (G3: a launch a piece, the member's Mb with its tile range)
+        dwt::ArgsW gp = g;
+        const int b0 = int(long(q) * NBt / P), b1 = int(long(q + 1) * NBt / P);
+        gp.m[0].to = 8 * b0, gp.m[0].nt = 8 * (b1 - b0), gp.m[0].nc = cdiv(8 * (b1 - b0), tpc);
+        gp.c0[0] = 0, gp.c0[1] = gp.m[0].nc;
+        one(gp, gp.m[0].nc);
+      }
     };
     switch (nj) {
       case 1: go(std::integral_constant<int, 1>{}); break;
@@ -2709,7 +2735,11 @@ bool wt_can(const Mem* c, int n, int M) {
     if (c[i].w->in != c[0].w->in) return false;
     NT += c[i].w->out / 16;
   }
-  return NT <= (dwt::kMaxW - 1) * sms();
+  if (NT <= (dwt::kMaxW - 1) * sms()) return true;
+  // G3 (fitq_wtp): one member of whole 128-column blocks in ≤ 4 pieces, past 40 rows (≤ 40: P1420's gemm_wc pieces)
+  const bool wtp = g_wtp || fitq_model().wtp;
+  return wtp && n == 1 && M > 40 && c[0].w->out % 128 == 0 && c[0].w->rot_out > 1 &&
+         NT <= 4 * (dwt::kMaxW - 1) * sms();
 }
 // P1411's rule (dws on; force 32 gemm_wc / 33 gemm_wt at any call they can take): the long, wide calls only — ≥ 48
 // 128-column blocks on ≥ 4 K1024 splits (Glimmer's ffn gate / up / down): gemm_wc (whole blocks) on ≥ 64 blocks to
@@ -3358,7 +3388,7 @@ __global__ void __launch_bounds__(c8k::NTH, 1) gemm8r_k(const __grid_constant__ 
           float* x = tot[ct][h];
           x[0] = __fmul_rn(x[0], u0), x[1] = __fmul_rn(x[1], u1), x[2] = __fmul_rn(x[2], u0), x[3] = __fmul_rn(x[3], u1);
         }
-      if (rot) {
+      if (rot && !(KO & 32)) {
         __half2 so[8][2];  // (issued here: in flight under the butterflies)
 #pragma unroll
         for (int ct = 0; ct < 8; ++ct)
@@ -3404,6 +3434,17 @@ __global__ void __launch_bounds__(c8k::NTH, 1) gemm8r_k(const __grid_constant__ 
             x[0] = __fmul_rn(__fmul_rn(x[0], kHad), o0), x[1] = __fmul_rn(__fmul_rn(x[1], kHad), o1);
             x[2] = __fmul_rn(__fmul_rn(x[2], kHad), o0), x[3] = __fmul_rn(__fmul_rn(x[3], kHad), o1);
           }
+      }
+      if constexpr ((KO & 16) != 0) {  // (G4 study: no stores — the values kept live)
+        float z = 0.f;
+#pragma unroll
+        for (int ct = 0; ct < 8; ++ct)
+#pragma unroll
+          for (int h = 0; h < 2; ++h)
+#pragma unroll
+            for (int j = 0; j < 4; ++j) z += tot[ct][h][j];
+        if (z == 1.2345e-30f) an.gy[0] = __float2bfloat16_rn(z);
+        return;
       }
       if constexpr (GLU) {  // P1412: the gate's values kept (the CTA's scratch, this thread's slots), the up's stored with them
         float* ws = an.gws + size_t(blockIdx.x) * kGluWs + tid;
@@ -3956,6 +3997,9 @@ void init_once() {
       opt((const void*)gemm8r_k<false, 0, 8>, r8::SMEM), opt((const void*)gemm8r_k<true, 0, 8>, r8::SMEM);
       opt((const void*)gemm8r_k<false, 1, 8>, r8::SMEM), opt((const void*)gemm8r_k<true, 1, 8>, r8::SMEM);
       opt((const void*)gemm8r_k<false, 3, 8>, r8::SMEM), opt((const void*)gemm8r_k<true, 3, 8>, r8::SMEM);
+      opt((const void*)gemm8r_k<false, 0, 16>, r8::SMEM), opt((const void*)gemm8r_k<true, 0, 16>, r8::SMEM);  // (G4 study)
+      opt((const void*)gemm8r_k<false, 0, 32>, r8::SMEM), opt((const void*)gemm8r_k<true, 0, 32>, r8::SMEM);
+      opt((const void*)gemm8r_k<false, 0, 48>, r8::SMEM), opt((const void*)gemm8r_k<true, 0, 48>, r8::SMEM);
 #endif
       auto wc = [&](auto jj) {  // (P1411 form 2: up to 99 KB)
         constexpr int J = decltype(jj)::value;
@@ -4110,6 +4154,9 @@ K8 k8r(int v, int f) {
     case 2: return gemm8r_k<GLU, 0, 2>;
     case 4: return gemm8r_k<GLU, 0, 4>;
     case 8: return v == 3 ? gemm8r_k<GLU, 3, 8> : v & 1 ? gemm8r_k<GLU, 1, 8> : gemm8r_k<GLU, 0, 8>;
+    case 16: return gemm8r_k<GLU, 0, 16>;  // (G4 study: the epilogue without its global stores / GLU scratch)
+    case 32: return gemm8r_k<GLU, 0, 32>;  // (G4 study: the epilogue without H128)
+    case 48: return gemm8r_k<GLU, 0, 48>;
     default: break;
   }
 #endif
@@ -5051,6 +5098,7 @@ void fitq_test_r8prof(unsigned long long* out) {  // (g_r8p's 8 counters, then z
 }
 #endif
 void fitq_test_wcs(int pb) { fdk::g_wcs_pb = pb; }
+void fitq_test_wt(int pieces, int vs) { fdk::g_wtp = pieces, (void)vs; }  // (G3: vs — the 01-01 probe, removed)
 void fitq_test_a8d(int ct) { fdk::a8d::g_ct = ct; }
 void fitq_test_a8d_cfg(int pfa, int pre) { fdk::a8d::g_pfa = pfa, fdk::a8d::g_pre = pre; }
 int fitq_test_a8d_rule(int in, int out, int M) {  // (tools/tune.py: the rule's pick, CT + 10 · pre)

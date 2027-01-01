@@ -95,6 +95,7 @@ def main():
     ap.add_argument("--wt64", action="store_true", help="P1425 / P1426 bits (and --time: their cold µs)")
     ap.add_argument("--wseq", action="store_true", help="P1421 fitq_wseq bits (and --time: its cold µs)")
     ap.add_argument("--wide", action="store_true", help="P1420 fitq_dkw bits (and --time: its cold µs)")
+    ap.add_argument("--g3", action="store_true", help="G3 (01-01): gemm_wt pieces of TP1's wide gate / up (test_wt 1) and gemm_wt's totals in shared memory from NJ 6 (test_wt vs 6): bits == the decode kernel at every M 33 … 64, then (--time) cold µs against today's forms")
     ap.add_argument("--m5f", action="store_true", help="Mistral 5 Flash's shapes and flags: P1406 / P1411 bits (and "
                     "--time: cold µs at M 4 / 16)")
     ap.add_argument("--pat", action="store_true", help="the stream's read patterns (probe_pat: pieces of k rows, 16-byte "
@@ -143,6 +144,12 @@ def main():
         bad = [] if a.no_bits else wseq_bits(X)
         if a.time and not bad:
             wseq_time(X)
+        print("PASS" if not bad else "FAIL:\n  " + "\n  ".join(bad[:40]))
+        sys.exit(1 if bad else 0)
+    if a.g3:
+        bad = [] if a.no_bits else g3_bits(X)
+        if a.time and not bad:
+            g3_time(X)
         print("PASS" if not bad else "FAIL:\n  " + "\n  ".join(bad[:40]))
         sys.exit(1 if bad else 0)
     if a.wide:
@@ -655,6 +662,73 @@ def wseq_bits(X):
 WT64_CASES = [("gate2", "fq4", 6656, (9984,), (49, 56, 57, 60, 61, 64)), ("gate2", "fq4p5", 6656, (9984,), (57, 60, 64)),
               ("down2", "fq4p5", 9984, (6656,), (49, 57, 60, 64)),
               ("qkvg2", "fq5p5", 6656, (2048, 128, 128, 2048), (32, 33, 36, 40))]
+
+
+# G3: (name, code, K, N) at the c4 widths — TP1's wide gate / up (pieces), the gemm_wt calls of both worlds (VS from 6)
+G3_CASES = [("gate1", "fq4", 6656, 19968), ("gate1", "fq4p5", 6656, 19968), ("gate2", "fq4", 6656, 9984),
+            ("gate2", "fq4p5", 6656, 9984), ("down2", "fq4p5", 9984, 6656), ("down1", "fq4p5", 19968, 6656)]
+G3_ARMS = (("now", 0, 0), ("wtp", 1, 0))  # (01-01: + VS from NJ 6 / 7 measured, no gain — removed)
+
+
+def g3_flags(X, pieces, vs):
+    wt64_flags(X, True)
+    X.test_wt(pieces, vs)
+
+
+def g3_bits(X):
+    """every G3 arm (force 0, Glimmer's flags + P1425) == the decode kernel (force 1, dk off) at M 33 … 64, fp32 / bf16 /
+    acc out; the arms' forms asked of each call (the engine's rule)"""
+    bad = []
+    for name, code, K, N in G3_CASES:
+        cv, W, c, unit, wide = CODES[code]
+        l = rand_lin(code, K, N)
+        args = (l[0], l[1], l[2], l[3], cv, unit, 128)
+        x = (torch.randn(64, K) * 2).bfloat16().cuda()
+        for M in range(33, 65):
+            z0 = torch.randn(M, N, device="cuda")
+            for mode in (0, 1, 2):
+                glim_flags(X, False, False)
+                X.force(1)
+                ref = X.linear(*args, x[:M], mode, z0 if mode == 2 else None, 0, True, 0).cpu()
+                for arm, pc, vs in G3_ARMS[1:]:
+                    g3_flags(X, pc, vs)
+                    X.force(0)
+                    y = X.linear(*args, x[:M], mode, z0 if mode == 2 else None, 0, True, 0).cpu()
+                    if not torch.equal(y, ref):
+                        bad.append(f"g3 {name} {code} M {M} mode {mode} {arm}")
+        X.force(0), X.test_wt(0, 0)
+        glim_flags(X, False, False)
+        print(f"bits g3 {name:6s} {code} {K}→{N}: M 33 … 64, arms {'/'.join(a[0] for a in G3_ARMS[1:])} "
+              f"{'= the decode kernel' if not any(f' {name} {code} ' in b for b in bad) else 'DIFFERS'}", flush=True)
+        del l
+    return bad
+
+
+def g3_time(X):
+    """cold µs a call (G copies ≥ 1 GB cycled), Glimmer's flags + P1425, each arm, against the bytes floor (237 GB/s)"""
+    for name, code, K, N in G3_CASES:
+        cv, W, c, unit, wide = CODES[code]
+        gb = K * N * W * 4 / 256 + N * 4
+        G = max(8, math.ceil(1.0e9 / gb))
+        L = [rand_lin(code, K, N) for _ in range(G)]
+        args = ([l[0] for l in L], [l[1] for l in L], [l[2] for l in L], [l[3] for l in L], 1, cv, unit, 128)
+        fl = gb / 237e9 * 1e3
+        X.force(0)
+        r = []
+        for M in (33, 36, 40, 41, 44, 48, 52, 56, 57, 60, 64):
+            x = torch.randn(M, K, device="cuda").bfloat16()
+            t = []
+            for arm, pc, vs in G3_ARMS:
+                g3_flags(X, pc, vs)
+                t.append(X.bench_n(*args, x, False, 0, max(40, 2 * G)))
+            r.append(f"M {M:2d} " + " / ".join(f"{v * 1e3:.1f}" for v in t) + " (" +
+                     " / ".join(f"{v / fl:.2f}" for v in t) + "×)")
+        X.test_wt(0, 0)
+        glim_flags(X, False, False)
+        print(f"time g3 {name:6s} {code} {K}→{N} (G {G}; µs {' / '.join(a[0] for a in G3_ARMS)}): " + " · ".join(r) +
+              f"  floor {fl * 1e3:6.1f} µs", flush=True)
+        del L
+        torch.cuda.empty_cache()
 
 
 HD_CASES = [("head2", 6656, 101024), ("head1", 6656, 202048)]
