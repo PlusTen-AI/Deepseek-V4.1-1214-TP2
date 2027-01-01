@@ -22,7 +22,7 @@ namespace dsk {
 
 constexpr int kHeadDim = 128;
 constexpr int kMaxLayers = 8;   // draft layers at most
-constexpr int kMaxBlock = 16;   // block rows a sequence at most
+constexpr int kMaxBlock = 32;   // block rows a sequence at most (16 until 01-01: Glimmer P3390's 32-row block)
 constexpr int kMaxChunks = 128;  // attention chunks a sequence at most (keys a chunk ≥ kChunk)
 constexpr int kChunk = 256;
 

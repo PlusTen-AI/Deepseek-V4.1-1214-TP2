@@ -2,6 +2,12 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.0.40 — 2027-01-01
+- fix: a forced tool call whose string argument has a JSON Schema `pattern` now matches the pattern anywhere in the value, as JSON Schema means (it was anchored to the whole value)
+- speed: server: long conversations tokenize the text between control tokens once (a bounded cache) — the next turn of a 121K-token chat 85 → 2 ms of tokenizing, the same ids
+- common: server: `response_format` together with `tools` is no longer refused (400): with `tool_choice` required or a named tool the call is forced and the schema set aside; with `auto` on engines that guide calls the reply is either a call or the schema's JSON
+- image `dsv41-plus:7cf8afc4` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.0.39 — 2027-01-01
 - common: server: a re-sent request with logprobs or logit_bias reuses the prompt's saved end state, so it gets the same reply as the first send (it recomputed the last prompt token in another step form)
 - image `dsv41-plus:7cf8afc4` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)

@@ -151,6 +151,48 @@ def _typed_as_text(text):
     return _TYPED.sub(lambda m: m[0] if _strict_json(m[3]) else f'{m[1]}"true"{m[2]}{m[3]}{m[4]}', text)
 
 
+def search_regex(p):
+    """A JSON Schema "pattern" (ECMA, unanchored: the value holds a match anywhere) → the full-match regex xgrammar
+    compiles (it reads ^ / $ only at the regex's two ends and ignores them elsewhere): each top-level alternative gets
+    [\\s\\S]* on a side it does not anchor (a leading ^, a trailing unescaped $ — taken off, the end is the anchor).
+    A pattern that does not scan (an unbalanced group or class) is returned as given: xgrammar refuses it as before."""
+    alts, cur, depth, cls, i = [], 0, 0, False, 0
+    while i < len(p):
+        ch = p[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if cls:
+            cls = ch != "]"
+        elif ch == "[":
+            cls = True
+            if p[i + 1:i + 2] == "^":
+                i += 1
+            if p[i + 1:i + 2] == "]":  # a leading ] is a member
+                i += 1
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth < 0:
+                return p
+        elif ch == "|" and depth == 0:
+            alts.append(p[cur:i])
+            cur = i + 1
+        i += 1
+    if cls or depth:
+        return p
+    alts.append(p[cur:])
+    out = []
+    for a in alts:
+        head = a.startswith("^")
+        a = a[1:] if head else a
+        tail = a.endswith("$") and (len(a) - 1 - len(a[:-1].rstrip("\\"))) % 2 == 0  # $ not escaped
+        a = a[:-1] if tail else a
+        out.append(("" if head else "[\\s\\S]*") + f"(?:{a})" + ("" if tail else "[\\s\\S]*"))
+    return out[0] if len(out) == 1 else "|".join(f"(?:{a})" for a in out)
+
+
 def parse_block(marked):
     """a call block's marked text (after its opening, up to and including its end) → the encoder's calls
     (tool_calls_to_openai_format's input); ValueError / AssertionError: a block the official parser does not take
@@ -424,8 +466,8 @@ class Chat:
         one or more invokes, as vLLM's default tool strictness — parameters free (a name, string="true" text or
         string="false" any JSON) unless the tool says strict: true. Where the schema binds (required, named, strict):
         the properties in the schema's order, the required ones present, no other; a string property text
-        (enum / const → those strings, pattern → that regex), a typed one JSON under its schema (with the root's
-        $defs / definitions), an untyped one either."""
+        (enum / const → those strings, pattern → text holding a match: search_regex), a typed one JSON under its
+        schema (with the root's $defs / definitions), an untyped one either."""
         D = {"type": "token", "token": self.dsml}
 
         def c(s):
@@ -449,7 +491,7 @@ class Chat:
             if isinstance(p.get("enum"), list) and p["enum"] and all(isinstance(v, str) for v in p["enum"]):
                 return alt([c(v) for v in p["enum"]])
             if isinstance(p.get("pattern"), str):
-                return {"type": "regex", "pattern": p["pattern"]}
+                return {"type": "regex", "pattern": search_regex(p["pattern"])}  # (ECMA: unanchored)
             return text
 
         def props(schema):

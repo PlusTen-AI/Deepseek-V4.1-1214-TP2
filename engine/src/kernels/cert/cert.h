@@ -25,7 +25,8 @@
 // truncated distribution of every row — its max, its kept set, every kept weight — is the full row's: the same draws, the
 // same accept decisions, bitwise. A row the rule cannot serve (no window: penalties, grammar / strict masks, logprobs,
 // logit_bias, min_p off with T > 0 — the caller passes w < 0), a non-finite bound, or more kept tiles than `cap`: the
-// whole call falls back to the full head (lin_forward_f32_gated) — the same values as without the patch.
+// whole call falls back to the full head (lin_forward_f32_gated) — the same values as without the patch. A TP part with
+// no kept tile (M from another part: every v of this part has ŷ_v + E_v < L) computes no tile — every value −inf.
 #pragma once
 #include "core/common.h"
 #include "kernels/linear/linear.h"

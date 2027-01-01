@@ -924,6 +924,16 @@ def main(a, say):
                     f"{row['acc']:.3f}; emitted 1…{NR}: {'/'.join(str(x) for x in hist[1:])}) · {row['tps']:.1f} tok/s "
                     f"(all {B})" + (f" · draft steps/call {st['draft_steps'] / st['draft_calls']:.2f}"
                                      if st.get("draft_calls") else "") + f" · walls {'/'.join(f'{x:.0f}' for x in ws)}")
+                if st.get("g_steps"):  # a binding with graph counters (e.g. HY41_GRAPH_CTR=1): the timed rounds' verify steps
+                    n = st["g_steps"]
+                    say(f"[graph] B {B} {L(name)}: verify steps {n:.0f} ({n / R:.2f} a round) · first sight (eager) "
+                        f"{st['g_eager']:.0f} · captured {st['g_capt']:.0f} · host ms a verify: step() entry → graph call "
+                        f"{st['g_pre_ms'] / n:.2f}, the graph call {st['g_run_ms'] / n:.2f} · GPU ms graph call → end "
+                        f"{st['g_gpu_ms'] / max(1.0, st['g_gpu_n']):.2f} · round verify (events) {row['verify']:.2f}" +
+                        ("".join(f" · {k} host {st[f'g_run{i}'] / max(1.0, c):.2f} GPU {st[f'g_gpu{i}'] / max(1.0, c):.2f} ms each"
+                                 for i, (k, c) in enumerate((("replay", n - st["g_eager"] - st["g_capt"]),
+                                                             ("eager", st["g_eager"]), ("capture", st["g_capt"]))))
+                         if "g_run0" in st else ""))
                 nj = len(cal or []) // 2
                 for j, bins in enumerate(cal or []):
                     if any(x[0] for x in bins):

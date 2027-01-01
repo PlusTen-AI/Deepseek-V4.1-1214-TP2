@@ -281,6 +281,11 @@ struct FitqCall {
 struct FitqOp8 {
   const void* base;
   int row_bytes;
+  // 0 by default (a call of ≤ 64 rows not taken: false): fitq_linear_n with one member (n 1), M ≤ 64 — the decode
+  // kernel's A8 form of the call (dec_k: the splits' partials + fin_k, or ch1's serial chain) on the given rows: the
+  // same bits as fitq_linear on the rows' x (a model's row-kind form whose prompt calls run at any M, e.g. Mistral 5
+  // Flash P4861's whole gdp.wo)
+  int dec = 0;
 };
 // op (optional, prompt chunks): the members' A8 operand as given (no quant_k launch) — each y bitwise its own call's
 // (the operand is the same bits); not taken (false) without the A8 form, under a forced kernel other than 0 / 2 / 11.

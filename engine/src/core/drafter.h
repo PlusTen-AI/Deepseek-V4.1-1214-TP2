@@ -190,6 +190,9 @@ struct Switches {
   // lattice — the call's candidates and scores, host-side after the drafts' read-back; under agree rank 0's lattice for
   // every rank), into SpecSeq::side. The drafts and their q rows are as without it
   int tree = 0;
+  // a load block past 16 (Init cfg.block, e.g. Glimmer P3390's 32): this call runs a 16-row block (its 15 drafts) — the
+  // model's choice a call (e.g. no greedy sequence whose rounds reach past 16 tokens); the same on every rank
+  bool block16 = false;
 };
 
 class Drafter {
@@ -285,6 +288,7 @@ class Drafter {
     bf16 *cab = nullptr, *cmb = nullptr;   // … and base_kernel [side 2][tap 2][hidden]
   };
   Config C_;
+  int blk_max_ = 0, nd_max_ = 0;  // the load's block and drafts (C_.block / nd_ are a call's: Switches::drawn16)
   Hooks hk_;
   PComm* comm_ = nullptr;
   int R_ = 0, W_ = 1, qh_ = 0, kvh_ = 0, I_ = 0, Vp_ = 0, Hp_ = 0, nd_ = 0, slots_ = 1, crows_ = 0, B_ = 0;
@@ -318,8 +322,9 @@ class Drafter {
   GraphCache graphs_;
   long gn_ = 0;
   void* pout_ = nullptr;
-  // P3110: a sequence's drafts ‖ q probabilities ‖ conf (64 B each: ≤ 16 drafts), this rank's rows then [slots][world]
-  static constexpr int kAgreeRow = 192;
+  // P3110: a sequence's drafts ‖ q probabilities ‖ conf (64 B each: ≤ 16 drafts — 128 B each past 16), this rank's
+  // rows then [slots][world]; also the read-back's host rows
+  int agree_row_ = 192;
   uint8_t* agree_ = nullptr;
   // P813 under agree: every rank's lattices [slots][world][ids ‖ S] (made at the first tree call)
   uint8_t* tlat_ = nullptr;

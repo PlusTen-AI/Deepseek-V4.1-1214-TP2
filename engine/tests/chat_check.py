@@ -19,7 +19,9 @@ token ids, every other letter BPE (also a ｜DSML｜ or </think> written inside 
   C. live tool-call streaming (stream= on, Mia's 0048): part A's replies and a long write, typed values, a namespace,
      two invokes, a refused block, a cut value — the same parse as not streamed, the pieces joined = the arguments.
   R. response_format's grammar on the real vocabulary (xgrammar): the JSON after </think>, other text refused.
-  --part A|B|C|R runs one part."""
+  T. the prompt tokenizer's gap cache (dsv41_proto/tokens.py): a long multi-turn render and its next turn — the same
+     ids as without the cache, the next turn's history from the cache; the cache's byte bound held.
+  --part A|B|C|R|T runs one part."""
 import argparse
 import json
 import os
@@ -244,6 +246,44 @@ def part_r(chat):
         check(ok, f"R {name}")
 
 
+def part_t(chat):
+    """T. PromptTokenizer's gap cache: the same ids with and without it (a ~130K-token conversation, then its next
+    turn), the second turn's history gaps taken from the cache; a small bound: held ≤ bound, the oldest gaps gone"""
+    import time
+    from dsv41_proto.tokens import PromptTokenizer
+    src = open(M.enc.__file__, encoding="utf-8").read().replace("｜", "|")  # (no control spelling)
+    doc = "".join(f"[{i}] {src[(i * 7919) % len(src):][:4000]}\n한국어 {i} 日本語 ✓\n" for i in range(130))
+    msgs = [{"role": "system", "content": "You read code."}, {"role": "user", "content": "Read this:\n" + doc},
+            {"role": "assistant", "content": "Read it. " * 200, "reasoning_content": "thinking " * 100},
+            {"role": "user", "content": "What does encode_messages do?"}]
+    turn2 = msgs + [{"role": "assistant", "content": "It renders. " * 300, "reasoning_content": "hm " * 50},
+                    {"role": "user", "content": "And the tools?"}]
+    renders = [M.enc.encode_messages(m, thinking_mode="thinking") for m in (msgs, turn2)]
+    off, on = PromptTokenizer(chat.model_dir, cache_bytes=0), PromptTokenizer(chat.model_dir)
+    same, ms = [], []
+    for p in renders:
+        t0 = time.perf_counter()
+        a = off.encode_prompt(p)
+        t1 = time.perf_counter()
+        b = on.encode_prompt(p)
+        t2 = time.perf_counter()
+        same.append(a == b and a == chat.seg.encode_prompt(p))
+        ms.append((len(a), round((t1 - t0) * 1e3), round((t2 - t1) * 1e3)))
+    check(all(same) and not off._cache and len(on._cache) >= 2,
+          f"T same ids with the cache (tokens, ms without, ms with): {ms}, {len(on._cache)} gaps held "
+          f"({on._held >> 10} KiB)")
+    small = PromptTokenizer(chat.model_dir, cache_bytes=256 << 10)
+    gaps = [f"gap {i}: " + doc[i * 3000:(i + 1) * 3000] for i in range(120)]
+    for g in gaps:
+        small._cached([g])
+    gone = gaps[0] not in small._cache and gaps[-1] in small._cache
+    held, was = sum(small._cost(t, a) for t, a in small._cache.items()), small._held
+    first = small._cached([gaps[0]])[0] == off.encode_text(gaps[0]) == small._cached([gaps[0]])[0]  # again, cached
+    check(first and gone and held == was <= small.cache_bytes and small._held <= small.cache_bytes,
+          f"T bound {small.cache_bytes >> 10} KiB: held {was >> 10} KiB in {len(small._cache)} gaps, "
+          f"oldest gone")
+
+
 def part_b(chat):
     import grammar
     if grammar.xgr is None:
@@ -349,6 +389,23 @@ def part_b(chat):
         r = rb = f"refused: {e}"
     check(r == -1 and rb != -1, f"B tool_std: int → integer binds (a string refused: {rb}), the broken schema's "
           f"tool free ({r})")
+    # a string property's "pattern" is ECMA (unanchored: a match anywhere in the value, Mia's #304) — "\\S" takes
+    # "two words" and a newline value, refuses blanks; an anchored ^…$ one stays whole-value
+    P = {"type": "function", "function": {"name": "note", "parameters": {
+        "type": "object", "properties": {"s": {"type": "string", "pattern": "\\S"},
+                                         "a": {"type": "string", "pattern": "^\\S+$"}}, "required": ["s"]}}}
+
+    def note(args):
+        f = chat.force_ids("note")
+        ids_ = encoder_ids([("note", args)])
+        return takes(g.matcher([P], "note", False, f), ids_[len(f):]) if ids_[:len(f)] == f else "force"
+    pat = [note({"s": "two words"}), note({"s": "line one\nline two"}), note({"s": "x", "a": "ab"})]
+    bad_pat = [note({"s": " \n "}), note({"s": "x", "a": "a b"})]
+    forms = [M.search_regex("^a|b$"), M.search_regex("a)(b"), M.search_regex("\\$")]
+    check(pat == [-1] * 3 and all(r not in (-1, "force") for r in bad_pat)
+          and forms == ["(?:(?:a)[\\s\\S]*)|(?:[\\s\\S]*(?:b))", "a)(b", "[\\s\\S]*(?:\\$)[\\s\\S]*"],
+          f"B pattern unanchored: \\S takes 'two words' / a newline value {pat}, blanks and ^\\S+$ on 'a b' refused "
+          f"{bad_pat}, per-alternative anchors {forms}")
     # inside a string value: no control token (the end, </think>, a ｜DSML｜ token) until "</" — then the DSML token
     m = g.arm(tools).new()
     head = ids_of(chat, f'{D} calls>\n<{D} invoke name="write_file">\n<{D} parameter name="path" string="true">ab')[1:]
@@ -367,7 +424,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", required=True)
     ap.add_argument("--no-grammar", action="store_true", help="parts A and C only")
-    ap.add_argument("--part", choices=("A", "B", "C", "R"), help="one part only")
+    ap.add_argument("--part", choices=("A", "B", "C", "R", "T"), help="one part only")
     a = ap.parse_args()
     chat = M.Chat(a.model)
     if a.part in (None, "A"):
@@ -376,6 +433,8 @@ def main():
         part_c(chat)
     if a.part in (None, "R"):
         part_r(chat)
+    if a.part in (None, "T"):
+        part_t(chat)
     if a.part == "B" or a.part is None and not a.no_grammar:
         part_b(chat)
     print(f"[chat_check] {'FAIL ' + str(len(FAILS)) if FAILS else 'all passed'}")

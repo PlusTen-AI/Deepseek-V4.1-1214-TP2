@@ -23,6 +23,7 @@
 //                             in registers) × ≤ 64 rows of one sequence. kMode 0: fp32 scores at the local index;
 //                             1: okeys at the sample index (entries of local blocks ≡ 0 mod st); 2: (okey, g) with key64
 //                             ≥ T0[row] appended to the row's candidates (kSkip, P2110: only entries outside the sample)
+//                             3: okeys at the sample index of every st-th local entry (P2126's pilot, tight.cuh)
 //   p640::k_sq<R, kMode>      P2108 idx_score_sq (decode kind at long context): ≤ 16-row tiles staged once, rounds of 256
 //                             entries, about one wave of CTAs (modes 0 / 1)
 //   p645::k_sqb<R, PDL, F>    P2112 idx_dec_hist: the okeys pass that also counts each row's 11-bit prefixes (k_dsel's
@@ -183,10 +184,11 @@ constexpr int kCR = 64;   // rows a CTA (one sequence)
 
 // kMode 0: fp32 scores at local index; 1: okeys at sample index (entries of local blocks ≡ 0 mod st); 2: (okey, g)
 // with key64 ≥ T0[row] appended to the row's candidates (kSkip, P2110: only the entries outside the sample, in
-// order). Block = 256 entries (warp w: tiles of 16 at 32w, 32w + 16, keys as the MMA A operand in registers) × ≤ 64
-// rows of one sequence; per row two 16-head halves (B = the query heads), the next half's 16 MMAs issued before this
-// half's epilogue. Per lane at the end: its own entry G (tile hi = t4 >> 1, group g + 8·(t4 & 1)) — the transposed
-// head sum (HY4 P2117): 3 shuffles a half.
+// order); 3 (P2126 idx_tight's pilot, tight.cuh; this kernel only): okeys at sample index i of the local entries
+// st · i (every st-th entry). Block = 256 entries (warp w: tiles of 16 at 32w, 32w + 16, keys as the MMA A operand in
+// registers) × ≤ 64 rows of one sequence; per row two 16-head halves (B = the query heads), the next half's 16 MMAs
+// issued before this half's epilogue. Per lane at the end: its own entry G (tile hi = t4 >> 1, group g + 8·(t4 & 1))
+// — the transposed head sum (HY4 P2117): 3 shuffles a half.
 // KO (≤ 8-head rules only): 0 the base; 8 the pipelined form (P1447 idx_score_pipe: the next row's q8 / w / T0 loaded
 // before this row's MMAs, the mode-2 appends flushed two rows behind their atomic — the same chains and the same
 // candidate set, so the same scores, okeys and lists)
@@ -215,9 +217,14 @@ __global__ void __launch_bounds__(256, 2) k_score(const uint8_t* __restrict__ q8
   const Seq q = seqs[si];
   const int ulmax = row_local<R>(q.pos0 + tr0 + tn - 1 - q.row0, c.rank, c.nrank);
   auto bound = [&](int ul) {
-    return kMode == 1 ? sample_count(ul, st) : (kMode == 2 && kSkip) ? ns_count(ul, st) : ul;
+    return kMode == 1   ? sample_count(ul, st)
+           : kMode == 3 ? (ul + st - 1) / st
+           : (kMode == 2 && kSkip) ? ns_count(ul, st)
+                                   : ul;
   };
-  auto map = [&](int i) { return kMode == 1 ? sample_lg(i, st) : (kMode == 2 && kSkip) ? ns_lg(i, st) : i; };
+  auto map = [&](int i) {
+    return kMode == 1 ? sample_lg(i, st) : kMode == 3 ? i * st : (kMode == 2 && kSkip) ? ns_lg(i, st) : i;
+  };
   const int imax = bound(ulmax);
   if (blockIdx.x * kCG >= imax) return;
   if (threadIdx.x < tn) {
@@ -326,7 +333,7 @@ __global__ void __launch_bounds__(256, 2) k_score(const uint8_t* __restrict__ q8
     const bool ok = iown < sul[rr];
     if (kMode == 0) {
       if (ok) L[(size_t)(r - r0) * ldl + iown] = v;
-    } else if (kMode == 1) {
+    } else if (kMode == 1 || kMode == 3) {
       if (ok) Lk[(size_t)(r - r0) * ldl + iown] = okey(v);
     } else {
       const uint32_t kv = okey(v);
@@ -417,7 +424,7 @@ __global__ void __launch_bounds__(256, 2) k_score(const uint8_t* __restrict__ q8
         const bool okr = iown < sul[rr];
         if (kMode == 0) {
           if (okr) L[(size_t)(r - r0) * ldl + iown] = v;
-        } else if (kMode == 1) {
+        } else if (kMode == 1 || kMode == 3) {
           if (okr) Lk[(size_t)(r - r0) * ldl + iown] = okey(v);
         } else {
           const uint32_t kv = okey(v);

@@ -385,6 +385,8 @@ void Drafter::load(const Init& in, const Source& src, const Hooks& hooks, cudaSt
   if (!hk_.embed || !hk_.head) qlog::fail("drafter", "hooks: embed and head needed");
   qh_ = c.qheads / W_, kvh_ = c.kvheads / W_, I_ = c.inter / W_, Vp_ = c.vocab / W_, Hp_ = c.hidden / W_;
   nd_ = c.anchor_first ? c.block : c.block - 1;
+  agree_row_ = 3 * ((nd_ * 4 + 63) / 64 * 64);  // (192 for ≤ 16 drafts, as before)
+  blk_max_ = c.block, nd_max_ = nd_;
   const int64_t H = c.hidden, D = kHeadDim;
   wbytes_ = 0;
   // layers; k / v of every layer kept for the context projections
@@ -556,8 +558,8 @@ void Drafter::load(const Init& in, const Source& src, const Hooks& hooks, cudaSt
   p_seed_ = reinterpret_cast<uint64_t*>(in_.at(6)), p_ctr_ = reinterpret_cast<uint64_t*>(in_.at(7));
   sflag_ = reinterpret_cast<int*>(in_.at(8));  // P807 (sent only while Spec::strict is on)
   CUDA_CHECK(cudaMallocHost(&pin_, size_t(S) * 64 + size_t(kMaxBlock) * S * 8 + 4096));
-  CUDA_CHECK(cudaMallocHost(&pout_, size_t(S) * kAgreeRow));
-  agree_ = dbuf<uint8_t>(size_t(S) * kAgreeRow * (1 + W_));
+  CUDA_CHECK(cudaMallocHost(&pout_, size_t(S) * agree_row_));
+  agree_ = dbuf<uint8_t>(size_t(S) * agree_row_ * (1 + W_));
   bbytes_ = t_buf_bytes;
   // the mask rows: the target's embedding of mask_token
   {
@@ -798,17 +800,24 @@ void Drafter::forward(int B, int hmax, bool drawn, bool gc, bool c32, bool pdl, 
   if (c.confidence) confidence(h_, c.block, row0, mem_, B, nd_, H, c.mrank, cw_, cb_, conf_, s, pdl);
   if (W_ > 1 && agree) {  // P3110: each sequence's drafts ‖ q probabilities ‖ conf, rank 0's for all
     const size_t w = size_t(nd_) * 4;
-    CUDA_CHECK(cudaMemcpy2DAsync(agree_, kAgreeRow, drafts_, w, w, B, cudaMemcpyDeviceToDevice, s));
-    CUDA_CHECK(cudaMemcpy2DAsync(agree_ + kAgreeRow / 3, kAgreeRow, qp_, w, w, B, cudaMemcpyDeviceToDevice, s));
-    CUDA_CHECK(cudaMemcpy2DAsync(agree_ + 2 * kAgreeRow / 3, kAgreeRow, conf_, w, w, B, cudaMemcpyDeviceToDevice, s));
-    const AgPiece pc{agree_, agree_ + size_t(slots_) * kAgreeRow, kAgreeRow, (long long)kAgreeRow * W_, 0, kAgreeRow,
-                     kAgreeRow};
+    CUDA_CHECK(cudaMemcpy2DAsync(agree_, agree_row_, drafts_, w, w, B, cudaMemcpyDeviceToDevice, s));
+    CUDA_CHECK(cudaMemcpy2DAsync(agree_ + agree_row_ / 3, agree_row_, qp_, w, w, B, cudaMemcpyDeviceToDevice, s));
+    CUDA_CHECK(cudaMemcpy2DAsync(agree_ + 2 * agree_row_ / 3, agree_row_, conf_, w, w, B, cudaMemcpyDeviceToDevice, s));
+    const AgPiece pc{agree_, agree_ + size_t(slots_) * agree_row_, agree_row_, (long long)agree_row_ * W_, 0, agree_row_,
+                     agree_row_};
     comm_->gather_rows(&pc, 1, B, s, false);
   }
 }
 
 void Drafter::draft(const std::vector<SpecSeq*>& seqs, Spec* sp, long max_pos, cudaStream_t s, const Switches& sw) {
   if (!cache_ok_) qlog::fail("drafter", "draft before caches()");
+  // Switches::block16: this call's block (C_.block, nd_ — every buffer sized for the load's; back at the return)
+  const bool b16 = sw.block16 && blk_max_ > 16;
+  struct Blk {
+    Drafter& d;
+    ~Blk() { d.C_.block = d.blk_max_, d.nd_ = d.nd_max_; }
+  } blk_guard{*this};
+  C_.block = b16 ? 16 : blk_max_, nd_ = C_.anchor_first ? C_.block : C_.block - 1;
   const Config& c = C_;
   std::vector<SpecSeq*> go;
   for (SpecSeq* q : seqs) {
@@ -851,7 +860,9 @@ void Drafter::draft(const std::vector<SpecSeq*>& seqs, Spec* sp, long max_pos, c
     tf[B + b] = c.draw_trunc ? q.top_p : 1.f, tf[2 * B + b] = c.draw_trunc ? q.min_p : 0.f;
     tk[b] = c.draw_trunc ? q.top_k : 0;
     sd[b] = q.seed;
-    for (int i = 0; i < nd_; i++) ct[size_t(i) * B + b] = 1ull << 63 | uint64_t(q.pos) << 4 | uint64_t(i);
+    // (a draft's counter: position ‖ index — 4 index bits for ≤ 16 drafts as before, 6 past: no two drafts share one)
+    const int ib = nd_ > 16 ? 6 : 4;
+    for (int i = 0; i < nd_; i++) ct[size_t(i) * B + b] = 1ull << 63 | uint64_t(q.pos) << ib | uint64_t(i);
   }
   if (gv) {  // P751: one pinned copy, no wait
     StepInputs::Up up[] = {{seq_, hs.data(), B * sizeof(Seq)},       {prev_, ht.data(), size_t(B) * 4},
@@ -899,7 +910,7 @@ void Drafter::draft(const std::vector<SpecSeq*>& seqs, Spec* sp, long max_pos, c
     // (+ the patch state, as the step graphs' key: a test that switches a kernel patch in-process — the linears' P900 /
     // P2924 picks — gets graphs of that state; serving never switches)
     const size_t nodes = graphs_.run({B, long(drawn), hb, long(pdl) | long(agree) << 1 | long(st) << 2 | long(gc) << 3 |
-                                      long(c32) << 4, qs,
+                                      long(c32) << 4 | long(b16) << 5, qs,
                                       long(std::hash<std::string>{}(patch::active()))},
                                      1, 32, s, run, [&](int) { run(); });
     if (nodes && (++gn_ & (gn_ - 1)) == 0)
@@ -912,13 +923,13 @@ void Drafter::draft(const std::vector<SpecSeq*>& seqs, Spec* sp, long max_pos, c
   std::vector<float> qp(size_t(B) * nd_), cf(size_t(B) * nd_);
   uint8_t* h = static_cast<uint8_t*>(pout_);
   if (agree) {
-    CUDA_CHECK(cudaMemcpy2DAsync(h, kAgreeRow, agree_ + size_t(slots_) * kAgreeRow, size_t(kAgreeRow) * W_, kAgreeRow,
+    CUDA_CHECK(cudaMemcpy2DAsync(h, agree_row_, agree_ + size_t(slots_) * agree_row_, size_t(agree_row_) * W_, agree_row_,
                                  B, cudaMemcpyDeviceToHost, s));
     CUDA_CHECK(cudaStreamSynchronize(s));
     for (int b = 0; b < B; b++) {
-      std::memcpy(&dr[size_t(b) * nd_], h + size_t(b) * kAgreeRow, nd_ * 4);
-      std::memcpy(&qp[size_t(b) * nd_], h + size_t(b) * kAgreeRow + kAgreeRow / 3, nd_ * 4);
-      std::memcpy(&cf[size_t(b) * nd_], h + size_t(b) * kAgreeRow + 2 * kAgreeRow / 3, nd_ * 4);
+      std::memcpy(&dr[size_t(b) * nd_], h + size_t(b) * agree_row_, nd_ * 4);
+      std::memcpy(&qp[size_t(b) * nd_], h + size_t(b) * agree_row_ + agree_row_ / 3, nd_ * 4);
+      std::memcpy(&cf[size_t(b) * nd_], h + size_t(b) * agree_row_ + 2 * agree_row_ / 3, nd_ * 4);
     }
   } else {
     const size_t n = dr.size() * 4;
@@ -963,7 +974,8 @@ void Drafter::tree_side_all(const std::vector<SpecSeq*>& go, bool agree, int ntr
   const size_t wi = size_t(N) * T * 4, ws = size_t(N) * T * T * 4, w = wi + ws;
   std::vector<uint8_t> h(size_t(B) * w);
   if (agree) {
-    if (!tlat_) CUDA_CHECK(cudaMalloc(&tlat_, size_t(slots_) * W_ * w));
+    const size_t wmax = size_t(nd_max_) * T * 4 * (1 + T);  // (the load's drafts: a call's block may be shorter)
+    if (!tlat_) CUDA_CHECK(cudaMalloc(&tlat_, size_t(slots_) * W_ * wmax));
     const AgPiece pc[2] = {{ids_ + T, tlat_, (long long)c.block * T * 4, (long long)(W_ * w), 0, (long long)w, int(wi)},
                            {S_, tlat_, (long long)ws, (long long)(W_ * w), (long long)wi, (long long)w, int(ws)}};
     comm_->gather_rows(pc, 2, B, s, false);

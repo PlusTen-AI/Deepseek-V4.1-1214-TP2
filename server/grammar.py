@@ -27,7 +27,12 @@ compile_json_schema, as vLLM's xgrammar backend; json_object = {"type": "object"
 with thinking from the token after think_end (After: vLLM's structured output after the reasoning — its reasoning
 parser's is_reasoning_end; TensorFold's `after` close token, server.zig:395): the thinking is never constrained. *opt*
 chat.json_after = (trigger id, outside_thinking) for a reply whose answer opens otherwise (Muse Glimmer: the
-<|message|> of the answer's header). The grammar's end is an end token. Its compiler is P808's when that is on, else made at the first such request (no start cost for others)."""
+<|message|> of the answer's header). The grammar's end is an end token. Its compiler is P808's when that is on, else made at the first such request (no start cost for others).
+response_format beside tools (OpenAI's meaning: the schema is the answer's, a call stays possible): tool_choice auto
+with P808 on — where the answer starts (the first draw, or after the thinking as above) the reply is either a call
+block (Guide.calls: tool_choice required's call grammar from the call's first token, nothing forced) or the schema's
+JSON (Either: both grammars side by side, the mask their OR, a grammar that refuses a drawn token dropped);
+required / named — the forced call as without response_format (app.py)."""
 import json
 import threading
 import time
@@ -128,6 +133,13 @@ class Guide:
             raise ValueError("the forced call opening does not fit the call's grammar (server/chat_model.py)")
         return m
 
+    def calls(self, tools, one):
+        """response_format beside tool_choice auto (JsonGuide.either): → a factory of fresh Matchers of the call block
+        as tool_choice required's grammar (any of the tools; one: one call), from the call's first token — nothing
+        taken. Compiled here once (the request's prep)."""
+        cg = self._compile(tools, lambda tl: self.chat.call_grammar(tl, None, one))
+        return lambda: Matcher(cg, self.vocab)
+
     def arm(self, tools):
         """tool_choice auto (vLLM: the model's parser at its default --tool-strict-level; Ergo's is function): nothing
         constrained until the model opens a call itself (chat.call, drawn), then that call's rest up to its end token
@@ -167,6 +179,15 @@ class JsonGuide:
     def arm(self, schema, think_end, outside_thinking=False):
         return After(self._compile(schema), self.vocab, int(think_end), outside_thinking)
 
+    def either(self, schema, calls, think_end=None, outside_thinking=False):
+        """response_format beside tool_choice auto: the answer the schema's JSON or a call block (calls: Guide.calls'
+        factory) — an Either from the first draw (think_end None), else an After whose new() gives one from the token
+        after the thinking ends"""
+        cg = self._compile(schema)
+        a = After(cg, self.vocab, -1 if think_end is None else int(think_end), outside_thinking,
+                  lambda: Either([Matcher(cg, self.vocab), calls()]))
+        return a.new() if think_end is None else a
+
 
 class After:
     """response_format with thinking: no constraint until the reply's thinking ends (trig = think_end — drawn, or put
@@ -175,11 +196,12 @@ class After:
     chat.json_after = (trigger id, True): a reply of headers — Muse Glimmer's answer body opens at the <|message|>
     of a header that left the reasoning): trig arms only when drawn outside the thinking."""
 
-    def __init__(self, cg, vocab, trig, outside_thinking=False):
+    def __init__(self, cg, vocab, trig, outside_thinking=False, make=None):
         self.cg, self.vocab, self.trig, self.outside_thinking = cg, vocab, trig, outside_thinking
+        self.make = make  # (JsonGuide.either: an Either's factory)
 
     def new(self):
-        return Matcher(self.cg, self.vocab)
+        return Matcher(self.cg, self.vocab) if self.make is None else self.make()
 
 
 class Arm:
@@ -196,6 +218,43 @@ class Arm:
         if not m.accept([self.trig]):
             raise ValueError("the call opening does not fit the call's grammar (server/chat_model.py)")
         return m
+
+
+class Either:
+    """Grammars side by side (JsonGuide.either: the schema's JSON, a call block) as one Matcher: the mask the OR of the
+    live ones', a drawn token fed to each — one that refuses it dropped (none left: refused) —, done when a live one
+    is done (its end token taken: the reply ends). Its parts are Matchers (or stand-ins with mask / rows / accept /
+    done / end None)."""
+
+    end = None
+
+    def __init__(self, parts):
+        self.parts, self.done = list(parts), False
+
+    @staticmethod
+    def _or(rows):
+        v = 0
+        for r in rows:
+            v |= int.from_bytes(r, "little")
+        return v.to_bytes(len(rows[0]), "little")
+
+    def mask(self):
+        return self._or([p.mask() for p in self.parts])
+
+    def rows(self, drafts):
+        """Matcher.rows of each live part, row j the OR of the parts that still take drafts[:j]"""
+        each = [p.rows(drafts) for p in self.parts]
+        return [self._or([r[j] for r in each if j < len(r)]) for j in range(max(len(r) for r in each))]
+
+    def accept(self, toks):
+        for t in toks:
+            if self.done:
+                return False
+            self.parts = [p for p in self.parts if p.accept([t])]
+            if not self.parts:
+                return False
+            self.done = any(p.done for p in self.parts)
+        return True
 
 
 class Matcher:

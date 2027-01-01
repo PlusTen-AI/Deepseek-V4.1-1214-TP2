@@ -3,7 +3,7 @@
   python3 engine/tests/test_cert.py --model /models [--tensor output.weight] [--cap 1536] [--no-time] [--build]
 The head's bf16 rows → a 12-bit-only Lin (an engine's decode head) and its CertHead; the whole vocabulary (world 1) and
 its two halves (TP2's parts on one GPU, the maxima exchanged as the engine's gather does). Inputs: peaked rows (a few
-head rows mixed, the scale of a real readout: top logit ≈ 15 … 35), flat rows (noise: the full head expected) — R 1 4 16 64.
+head rows mixed, the scale of a real readout: top logit ≈ 15 … 35), flat rows (noise: the full head expected) — R 1 2 4 8 16 64.
 Checks (each call):
   1. no fallback: every value either bitwise the full call's or −inf; every v with y_v ≥ max − w (the exact row, w the
      row's window) kept; fallback: the whole row bitwise the full call's.
@@ -148,7 +148,8 @@ def check_draws(yf, yc, tag, g, win):
 g = torch.Generator().manual_seed(1)
 tally = {}
 kept_log = []
-for R in (1, 4, 16, 64):
+empty = 0  # TP2 parts certified with no kept tile (every value −inf: the peer part holds every token that can matter)
+for R in (1, 2, 4, 8, 16, 64):
     for kind in ("peaked", "flat"):
         for wkind in ("minp", "greedy", "mixed", "none"):
             x = rows(R, kind, g)
@@ -177,9 +178,11 @@ for R in (1, 4, 16, 64):
                     assert same(f_, c_), f"w2 R{R} {kind} {wkind}: part {p} fallback differs"
                 else:
                     kept = c_ != float("-inf")
+                    empty += int(not bool(kept.any()))
                     assert same(c_[kept], f_[kept]), f"w2 R{R} {kind} {wkind}: part {p} kept values differ"
                     assert bool((kept | ~(f_ >= m - win[:, None])).all()), f"w2 R{R} {kind} {wkind}: part {p} dropped one"
             check_draws(yf, y2, f"w2 R{R} {kind} {wkind}", g, win)
+print(f"[cert] TP2 parts certified with no kept tile: {empty}", flush=True)
 print("[cert] values + draws bitwise: PASS · " + ", ".join(f"R{R} {kd} {r} {c}" for (R, kd, r), c in sorted(tally.items())),
       flush=True)
 for R, kind, kr, tl in kept_log[:16]:

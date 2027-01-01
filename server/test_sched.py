@@ -86,7 +86,8 @@ Scenes:
            before (prediction on or off); the field is no prompt text (two turns: the same reuse and tokens with and
            without it); in shared rounds too (decode.copy_shared); the HTTP front: the field's shapes (text, parts →
            −1 apart, another shape / oversize / setting off → none), cut at prediction_max, never a 400
-  rfbg     response_format beside tools (TensorFold's rules: auto → the grammar's answer, required / named → 400), with
+  rfbg     response_format beside tools (OpenAI's: auto → a call block or the schema's answer — grammar.Either with
+           P808, the schema's answer without; required / named → the forced call, the schema not applied), with
            thinking the thinking free and the grammar from its end (think_open too), /v1/responses text.format + tools;
            background: true (queued → GET polls to the reply without it; cancel → cancelled; its 400s / 404),
            truncation auto a 400
@@ -4026,8 +4027,10 @@ def scene_toolstream():
 
 def scene_rfbg():
     """response_format beside tools and background responses, through the HTTP front (a stand-in guide, draft rounds) —
-    TensorFold's rules: response_format with tools and tool_choice auto is the grammar's answer (the calls' grammar not
-    armed), with required / named a 400; with thinking (a reply that opens its own blocks too) the thinking free and
+    OpenAI's meaning: response_format with tools and tool_choice auto is the grammar's answer without P808 (the calls'
+    grammar not armed); with P808 (a stand-in call guide) the reply a call block or the schema's answer (grammar.Either
+    of the two stand-in matchers: the fake draw takes the lower allowed id — a call, then the JSON); required / named:
+    the forced call, the schema not applied (200, no JSON matcher made); with thinking (a reply that opens its own blocks too) the thinking free and
     the grammar from its end; /v1/responses text.format beside tools (codex exec
     --output-schema) served. background: true — the response at once (queued), GET polls it to the same response the
     request gives without background; cancel → status cancelled (again: the same; not background: 400; ended: 400;
@@ -4074,11 +4077,38 @@ def scene_rfbg():
                       "response_format": {"type": "json_object"}})
             check(code(t) == 200 and t["choices"][0]["message"]["content"] == want and J.made[-1].done,
                   f"{tag}: tools + response_format (auto) → {code(t)} {msg(t) or t['choices'][0]['message']!r:.120}")
+            ch.force_ids, ch.call_end = (lambda named=None: list(CALL)), CALL_END
             for tc in ("required", {"type": "function", "function": {"name": "get"}}):
-                t = post({"messages": msgs, "tools": tools, "tool_choice": tc, "max_tokens": 20,
+                n = len(J.made)
+                t = post({"messages": msgs, "tools": tools, "tool_choice": tc, "max_tokens": 20, "temperature": 0,
                           "response_format": {"type": "json_object"}})
-                check(code(t) == 400 and "cannot be combined with tool_choice" in msg(t),
-                      f"{tag}: tools + response_format, tool_choice {tc!r:.40} → {code(t)} {msg(t)!r:.100}")
+                c_ = t["choices"][0]["message"]["content"] if code(t) == 200 else msg(t)
+                check(code(t) == 200 and c_.startswith(f"{CALL[0]} {CALL[1]} ") and len(J.made) == n,
+                      f"{tag}: tools + response_format, tool_choice {tc!r:.40} → {code(t)} the forced call {c_!r:.60}")
+            # with P808 (a stand-in call guide): a call block or the schema's answer (grammar.Either)
+            import grammar
+            big = fake_engine.VOCAB - 1 if seq[0] != fake_engine.VOCAB - 1 else fake_engine.VOCAB - 2
+            for cs, what in ((list(CALL) + text(3, 97), "a call"), ([big] + text(3, 98), "the JSON")):
+                made = []
+                G = types.SimpleNamespace(arm=lambda tl: None, calls=lambda tl, one, cs=cs: (
+                    lambda: (made.append(FakeGM(cs, EOS, [])), made[-1])[1]))
+
+                def either(schema, calls, trig=None, outside=False, J=J):
+                    J.schemas.append(schema)
+                    new = lambda: grammar.Either([J._new(), calls()])  # noqa: E731
+                    return new() if trig is None else types.SimpleNamespace(trig=trig, outside_thinking=outside,
+                                                                            new=new)
+                J.either = either
+                app2 = A.build(ch, R.s, "fake/model", 8192, guide=G, vocab=fake_engine.VOCAB, jguide=J)
+                t = asyncio.run(app2.routes["/v1/chat/completions"](_HttpReq(
+                    {"messages": msgs, "tools": tools, "max_tokens": 20, "temperature": 0,
+                     "response_format": {"type": "json_object"}})))
+                c_ = t["choices"][0]["message"]["content"] if code(t) == 200 else msg(t)
+                exp = "".join(f"{x} " for x in cs) if what == "a call" else want
+                check(code(t) == 200 and c_ == exp and (made[-1].done if what == "a call" else J.made[-1].done),
+                      f"{tag}: tools + response_format (auto, P808) → {what}: {code(t)} {c_!r:.80}")
+                del J.either
+            del ch.force_ids, ch.call_end
             # thinking on, a model whose reply opens its own blocks too (think_open): the thinking free, the grammar
             # armed at the thinking's end (TensorFold's `after`, vLLM's is_reasoning_end) — here the budget's </think>
             ch.prompt, ch.reasoning, ch.think_open = C, True, (THINK,)

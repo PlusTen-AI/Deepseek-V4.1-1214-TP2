@@ -297,16 +297,17 @@ __global__ void __launch_bounds__(kThreads) dec_k(Args a) {
         A[(kt * 32 + ln + 1) * 4 + reg] = h[1];
       }
     } else {
+      // (the operand's rows: op8's arrays, or a given operand packed by rows — Args::rb8, fitq_linear_n's FitqOp8 with
+      // dec: a8_row / s8_at, the same words and scales at rb8 0)
       const int wpr = nt * 4;  // operand words a row in the split (16 bytes a k tile)
       for (int u = threadIdx.x; u < kDecRows * wpr; u += kThreads) {
         const int r = u / wpr, w = u % wpr, ks2 = w >> 3, o = w & 7;
-        const uint32_t val =
-            r < R ? reinterpret_cast<const uint32_t*>(a.a8 + size_t(m0 + r) * a.in + kt0 * 16)[w] : 0u;
+        const uint32_t val = r < R ? reinterpret_cast<const uint32_t*>(a8_row(a, m0 + r) + kt0 * 16)[w] : 0u;
         A[(ks2 * 32 + (r & 7) * 4 + (o & 3)) * 4 + (r >> 3) + 2 * (o >> 2)] = val;
       }
       for (int u = threadIdx.x; u < kDecRows * 8; u += kThreads) {
         const int r = u >> 3, b = u & 7;
-        sS[u] = (r < R && b < nt / 8) ? a.s8[size_t(m0 + r) * (a.in / 128) + kt0 / 8 + b] : 0.f;
+        sS[u] = (r < R && b < nt / 8) ? *s8_at(a, m0 + r, kt0 / 8 + b) : 0.f;
       }
     }
     __syncthreads();
@@ -4471,6 +4472,36 @@ bool pf_n(const FitqCall* c, int n, int M, cudaStream_t s, void* ws, const FitqO
   return true;
 }
 
+// FitqOp8::dec (a model's call; nothing passes it by default): one linear's A8 prompt-kind call of ≤ 64 rows on a given
+// operand — run()'s decode-kernel form of that call (dec_k A8: the K1024 splits' partials + fin_k, or P1444 ch1's serial
+// chain) with the operand read from the given rows (Args::rb8) instead of op8's quant_k pass: the same bits as
+// fitq_linear on the x those rows were made from. Every condition checked before anything is launched (false: nothing
+// launched — another form would take the call: a8d's gemm8d, a kcut linear, a forced kernel, no workspace, fp32 out)
+bool dec_op8(const FitqCall* c, int n, int M, cudaStream_t s, void* ws, const FitqOp8& op) {
+  if (n != 1 || !ws || M <= 0 || M > kDecMaxM || !a8_for(1) || g_force != 0 || !c[0].w || !c[0].y || c[0].yf) return false;
+  const FitqLin& w = *c[0].w;
+  if (w.kcut || !op.base || op.row_bytes % 16 || op.row_bytes < w.in + 4 * (w.in / 128) + 4) return false;
+  check(w);
+  const FitqModel fm = fitq_model();
+  if (fm.a8d && !fm.ch1 && fdk::a8d_takes(w, M)) return false;  // (run(): gemm8d's form)
+  const int ldy = c[0].ldy ? c[0].ldy : w.out;
+  if (ldy < w.out || ldy % 4) qlog::fail("fitq", "ldy %d for %d outputs", ldy, w.out);
+  init_once();
+  Args a = args_of(w, M, c[0].ldx, c[0].y, ldy, kBF16, c[0].x);
+  a.ch1 = fm.ch1;  // (P1444: the prompt kind's one chain — dec_k serial)
+  a.a8 = static_cast<const int8_t*>(op.base), a.rb8 = op.row_bytes;
+  a.z = a.S > 1 && !a.ch1 ? static_cast<float*>(ws) : nullptr;
+  const int nbk = cdiv(w.out, 128);
+  const dim3 grid(a.z ? nbk * a.S : nbk, cdiv(M, kDecRows));
+  by_code(w.code, [&](auto cc) {
+    constexpr int C = decltype(cc)::value;
+    a.c8 = c8<C>();
+    launch(dec_k<C, bf16, true>, grid, dim3(kThreads), kDecSmem, s, a);
+  });
+  if (a.z) launch(fin_k, dim3(nbk, cdiv(M, 4)), dim3(128), 0, s, a);
+  return true;
+}
+
 // P1412 (fitq_dense.h fitq_glu_n): pf_n's pair through P1410's cache and gemm8r_k<true> — every condition checked
 // before anything is launched (false: nothing launched)
 bool glu_n(const FitqCall* c, int M, bf16* y, int ldy, cudaStream_t s, void* ws, const FitqOp8* op8in) {
@@ -4595,6 +4626,7 @@ void fitq_linear_acc(const FitqLin& w, int kind, const float* x, int M, int ldx,
   run(w, kind, x, M, ldx, y, ldy, kAcc, s, ws);
 }
 bool fitq_linear_n(const FitqCall* c, int n, int kind, int M, cudaStream_t s, void* ws, const FitqOp8* op) {
+  if (kind == 1 && op && op->dec && M <= kDecMaxM) return dec_op8(c, n, M, s, ws, *op);  // (FitqOp8::dec)
   if (kind == 1) return pf_n(c, n, M, s, ws, op);  // prompt chunks: one operand for members sharing x and σ_in (fitqp)
   if (op) return false;  // (a given operand: prompt chunks only)
   const FitqModel m = fitq_model();

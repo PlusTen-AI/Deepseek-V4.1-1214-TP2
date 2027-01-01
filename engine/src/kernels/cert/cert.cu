@@ -160,7 +160,11 @@ __global__ void __launch_bounds__(1024) k_compact(const uint32_t* bm, int words,
   }
   __syncthreads();
   const int base = inc - pc + ((i >> 5) ? ws[(i >> 5) - 1] : 0), total = ws[31];
-  const bool fall = st[1] || st[6] || total == 0 || total > cap;
+  // (no kept tile: a part of TP's vocabulary without a token that can matter — M came from another part, every v here
+  // has ŷ_v + E_v < L: all −inf already, nothing to compute. At W 1 the maximising v of ŷ − E is always kept. Before
+  // 2027-01-01 such a part fell back to its whole head, and its peer waited for it at the logits' gather: TP2 1-row
+  // verifies took the full head's time on top of the screen — Nano b5, head.lm coll 2.52 ms)
+  const bool fall = st[1] || st[6] || total > cap;
   if (!fall) {
     int o = base;
     for (uint32_t m = b; m; m &= m - 1) tl[o++] = i * 32 + (__ffs(m) - 1);

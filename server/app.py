@@ -13,8 +13,9 @@ before): `stop_token_ids` (each ends the reply as an end token: not in the text,
 tokens and stop_token_ids masked out until the reply has that many — an engine with spec_mask); `logit_bias` ({token id:
 bias}, clamped to ±100 as vLLM — an engine with the optional logit_bias call); `response_format` json_object /
 json_schema (the answer under the schema's grammar, xgrammar — an engine with spec_mask, a chat with grammar_vocab and
-xgrammar in the image: grammar.JsonGuide; thinking: from the token after it; beside tools as TensorFold does: with
-tool_choice auto the schema's grammar holds the answer in the calls' place, with required / named a 400); the reply's log-probabilities — chat `logprobs` + `top_logprobs` (choices[0].logprobs.content,
+xgrammar in the image: grammar.JsonGuide; thinking: from the token after it; beside tools as OpenAI's: with
+tool_choice auto and P808 the answer a call block or the schema's JSON (grammar.Either; without P808 the schema's),
+with required / named the forced call, the schema not applied); the reply's log-probabilities — chat `logprobs` + `top_logprobs` (choices[0].logprobs.content,
 each streamed chunk its tokens'), /v1/completions `logprobs` (choices[0].logprobs {tokens, token_logprobs, top_logprobs,
 text_offset}, streamed too; with `echo` the prompt's from prompt_lp, then the reply's, any max_tokens) — an engine with
 the optional tok_lp / tok_lp_out (docs/iface.md §1.2): vLLM's raw_logprobs (the model's logits before penalties, bias,
@@ -817,10 +818,6 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0, guide=None, v
             tl = None  # (the tools neither rendered nor parsed)
         kw = chat.template_kwargs(b)  # chat_template_kwargs + the model's options from other fields (chat_model)
         one_call = bool(tl) and tc != "none" and (tc == "named" or b.get("parallel_tool_calls") is False)
-        if tl and tc in ("required", "named") and b.get("response_format") not in (None, {"type": "text"}):
-            # TensorFold's grammar.zig refusal 160-166 (below: with tool_choice auto the schema's grammar is served)
-            raise BadRequest("response_format cannot be combined with tool_choice \"required\" or a named function: "
-                             "send one", "response_format")
         rd = await off(chat.render, normalize_messages(b["messages"]), tl, thinking, level, kw)
         thinking = rd.reasoning  # the reply starts inside <think> (not when continuing a raw last assistant turn)
         th.append(time.time())
@@ -892,17 +889,23 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0, guide=None, v
             extra["stop_tok"] = chat.call_end  # one tool block, then the reply ends
             extra["one_call"] = True  # (header mode — chat.think_open a sequence: the forced call's message end)
         rf, api = rformat(b), []
-        if rf is not None:  # response_format: the answer under the schema's grammar (grammar.JsonGuide)
-            # beside tools: TensorFold's rule (server.zig checkFeatures 358-363, grammar.zig refusal 160-166; Mia's
-            # DSV4.1 runs it as it is) — with tool_choice required / named a 400 (send one), with auto the schema's
-            # grammar takes the reply's place of the calls' (P808's auto arm not set)
+        if rf is not None and not (tl and tc in ("required", "named")):
+            # response_format: the answer under the schema's grammar (grammar.JsonGuide). Beside tools, OpenAI's
+            # meaning (the Agents SDK's output_type + tools: calls in the turns, the schema the final answer's):
+            # tool_choice auto with P808 on — where the answer starts the reply is a call block (the call grammar of
+            # required, unconstrained by the schema) or the schema's JSON (grammar.Either; P808's auto arm not set);
+            # without P808 the schema's grammar takes the reply. required / named: the forced call as without
+            # response_format (above; the schema not applied to it — no 400)
             extra.pop("gm_arm", None)
+            calls = await off(guide.calls, tl, one_call) if guide is not None and tc == "auto" and tl else None
             if thinking:  # (vLLM: structured output after the reasoning — from the token after think_end; TF's
                 # `after`: the thinking is free; MODEL *opt* chat.json_after = (trigger, outside_thinking))
                 trig, outside = getattr(chat, "json_after", None) or (chat.think_end, False)
-                extra["gm_arm"] = await off(jguide.arm, rf, trig, outside)
+                extra["gm_arm"] = await off(jguide.arm, rf, trig, outside) if calls is None else \
+                    await off(jguide.either, rf, calls, trig, outside)
             else:
-                extra["gm"] = await off(jguide.matcher, rf)
+                extra["gm"] = await off(jguide.matcher, rf) if calls is None else await off(jguide.either, rf, calls)
+        if rf is not None:
             api.append("response_format")
         glp, gf = chat_glp(b)
         api += gf
