@@ -142,6 +142,9 @@ __global__ void __launch_bounds__(NW * 32, 1) dturns_k(typename Pol::Args A) {
     }
     if (!found) break;
     const int slot = R.slot[r0], nrt = (kG * n + RT - 1) / RT;
+    int rs = r0, ps = p0;  // the sequence's key source in kvw (core.cuh chain_src; TREE: each chain's, in load)
+    if constexpr (!TREE) rs = chain_src(R, b), ps = R.pos[rs];
+    (void)rs, (void)ps;
     int c, g, rt;
     if (pv & 64) {
       g = rem % kKvH, rt = (rem / kKvH) % nrt, c = rem / kKvH / nrt;
@@ -244,7 +247,7 @@ __global__ void __launch_bounds__(NW * 32, 1) dturns_k(typename Pol::Args A) {
       // TREE: chain cA + kc's keys (kc ≥ 0) — from its first position pk at kvw row rk + j − pk, none past its last
       int rk = 0, pk = INT_MAX, hk = hi;
       if constexpr (TREE) {
-        if (kc >= 0) rk = R.seq[cA + kc], pk = R.pos[rk], hk = min(hi, R.pos[R.seq[cA + kc + 1] - 1]);
+        if (kc >= 0) rk = chain_src(R, cA + kc), pk = R.pos[rk], hk = min(hi, R.pos[R.seq[cA + kc + 1] - 1]);
       }
       (void)rk, (void)pk, (void)hk;
       uint8_t* base = raw(isv, i);
@@ -262,8 +265,8 @@ __global__ void __launch_bounds__(NW * 32, 1) dturns_k(typename Pol::Args A) {
       }
       auto rowp = [&](int key) {  // key j0 + key's row (in [lo, hi])
         const int j = j0 + key;
-        if (TREE ? j >= pk : A.kvw && j >= p0)
-          return TREE ? A.kvw + (long)(rk + j - pk) * RB : A.kvw + (long)(r0 + j - p0) * RB;
+        if (TREE ? j >= pk : A.kvw && j >= ps)
+          return TREE ? A.kvw + (long)(rk + j - pk) * RB : A.kvw + (long)(rs + j - ps) * RB;
         if (pa) {
           const int e = off0 + key;
           return e < prw ? pg0 + (long)e * RB : pg1 + (long)(e - prw) * RB;

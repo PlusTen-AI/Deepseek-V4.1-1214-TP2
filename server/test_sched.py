@@ -2490,6 +2490,18 @@ def scene_resend():
               f"resend {on}: hits {hit}, {lasts} LAST steps, {len(R.calls('last_load'))} last_load")
     check(got[False][0] == got[True][0], f"resend: tokens differ ({[diff(x, y) for x, y in zip(*[got[o][0] for o in (0, 1)])]})")
     check(got[False][1] == got[True][1], "resend: drafts differ")
+    # the reply's log-probabilities / logit_bias resent: on the resend checkpoint too (their settings on the slot before
+    # last_load) — the same tokens and records as the cold read, not a read of the last row from the point below
+    R = Run(slots=2, chunk=512, checkpoints=16, block=4, mtp=True, resend=True)
+    X = 7
+    cs = [R.ask(Q, 20, glp=2).wait(), R.ask(Q, 20, glp=2).wait(), R.ask(Q, 20).wait(),
+          R.ask(Q, 8, bias=([X], [100.0])).wait()]
+    R.stop()
+    rec = [c.r.glp_out for c in cs[:2]]
+    check([c.r.reuse == "resent" for c in cs] == [False, True, True, True] and cs[0].out == cs[1].out == cs[2].out and
+          rec[0] == rec[1] and cs[3].out == [X] * 8 and len(R.calls("last_load")) == 3,
+          f"resend glp / bias: reuse {[c.r.reuse for c in cs]}, tokens equal {cs[0].out == cs[1].out == cs[2].out}, "
+          f"records equal {rec[0] == rec[1]}, biased {cs[3].out}")
     # packed: two prompts read in one LAST step (prefill_pack, an idle burst), each resent alone
     got = {}
     for on in (False, True):

@@ -831,10 +831,12 @@ class Scheduler:
         """server.checkpoint_resend: a free slot whose history starts with all of r's prompt and holds the resend
         checkpoint at its end (the slot used last, if several) → restored there with the LAST step's logit row and held
         row (the engine's last_load; r.ex: _replay draws its first token next) → _place's answer; None: no such slot
-        (or the engine could not restore it — then the slot starts over and r is placed as any request). Not for a
-        request with logit_bias or the reply's log-probabilities (the slot's draw settings come after the restore)"""
+        (or the engine could not restore it — then the slot starts over and r is placed as any request). A request
+        with logit_bias or the reply's log-probabilities too: its draw settings are on the slot before the restore, so
+        last_load's logit row takes the tail the cold LAST step gave it (else it would read the prompt's last row again
+        from the prompt-end point below: a step of other bits than the cold read's — the same prompt, another reply)"""
         P, L = r.prompt, len(r.prompt)
-        if r.prompt0 is not None or getattr(P, "media", None) or r.glp is not None or r.bias is not None:
+        if r.prompt0 is not None or getattr(P, "media", None):
             return None
         best = k = None
         for s in free:
@@ -850,7 +852,9 @@ class Scheduler:
                 return ok
         r.cached = 0
         self._disk_touch(best.i, keep=L)
+        self._slot_on(r, best)  # (logit_bias / tok_lp for last_load's tail; _placed sets them again: the same)
         if self.eng.last_load(best.i, k) != L:  # (−1: nothing changed — the slot starts over, r placed as a cold read)
+            self._slot_off(r, best)
             ok = self._readmit(r, best)
             if not ok:
                 return ok
@@ -938,14 +942,15 @@ class Scheduler:
         if self.disk is not None:
             self.disk.touch(self, slot, k, keep)
 
-    def _slot_on(self, r):
-        """the request's per-slot draw settings, before its slot's first draw: the reply's log-probabilities (engine
-        tok_lp: every draw of the slot keeps its records) and logit_bias (engine logit_bias) — each only for a request
-        that asks"""
+    def _slot_on(self, r, s=None):
+        """the request's per-slot draw settings (on r's slot, or s), before its slot's first draw: the reply's
+        log-probabilities (engine tok_lp: every draw of the slot keeps its records) and logit_bias (engine logit_bias)
+        — each only for a request that asks"""
+        i = (r.slot if s is None else s).i
         if r.glp is not None:
-            self.eng.tok_lp(r.slot.i, r.glp)
+            self.eng.tok_lp(i, r.glp)
         if r.bias is not None:
-            self.eng.logit_bias(r.slot.i, list(r.bias[0]), list(r.bias[1]))
+            self.eng.logit_bias(i, list(r.bias[0]), list(r.bias[1]))
 
     def _slot_off(self, r, s):
         """_slot_on undone when r leaves slot s (finished, preempted): an idle slot draws as before"""

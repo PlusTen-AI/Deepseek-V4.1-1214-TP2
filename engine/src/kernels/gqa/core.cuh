@@ -60,6 +60,7 @@
 
 #include <climits>
 #include <type_traits>
+#include <utility>
 
 #include "core/cache.h"
 #include "core/common.h"
@@ -126,6 +127,25 @@ template <class P>
 struct tree_of<P, std::void_t<decltype(P::kDecTree)>> {
   static constexpr bool v = P::kDecTree;
 };
+// a sequence's key source (Rows::src, optional; null or absent: its own first row — every engine's form): the row
+// whose position its keys in Args::kvw start at (kvw row src + j − pos[src]; the cache below it) — Muse Glimmer's P2994
+// cuts a chain at a dec_tpc step into sequences whose later parts keep the chain's first row as their source, so each
+// row's chunks follow its own position and its keys the chain's bytes
+template <class Rows, class = void>
+struct src_of {
+  static constexpr bool v = false;
+};
+template <class Rows>
+struct src_of<Rows, std::void_t<decltype(std::declval<Rows>().src)>> {
+  static constexpr bool v = true;
+};
+template <class Rows>
+__device__ __forceinline__ int chain_src(const Rows& R, int c) {
+  if constexpr (src_of<Rows>::v) {
+    if (R.src) return R.src[c];
+  }
+  return R.seq[c];
+}
 // the chain (sequence of R) holding row r, from chain c on
 template <class Rows>
 __device__ __forceinline__ int chain_from(const Rows& R, int c, int r) {
@@ -144,14 +164,14 @@ __device__ __forceinline__ bool tree_find(const Rows& R, bool local, int& rem, i
       continue;
     }
     const int sl = R.slot[a];
-    int pe = R.pos[a + na - 1], pm = R.pos[a], e = b + 1;
+    int pe = R.pos[a + na - 1], pm = R.pos[chain_src(R, b)], e = b + 1;
     const int tp = dec_tpc<Pol>(local, pe);
     for (; e < R.B; ++e) {
       const int a2 = R.seq[e], n2 = R.seq[e + 1] - a2;
       if (n2 <= 0 || R.pos[a2] < 0 || R.slot[a2] != sl) break;
       const int pe2 = R.pos[a2 + n2 - 1];
       if (dec_tpc<Pol>(local, pe2) != tp) break;
-      pe = max(pe, pe2), pm = min(pm, R.pos[a2]);
+      pe = max(pe, pe2), pm = min(pm, R.pos[chain_src(R, e)]);
     }
     const int ng = R.seq[e] - a, cl = dec_clo<Pol>(local, pm, tp), nc = (pe / Pol::kTile) / tp - cl + 1;
     const int items = (Pol::kG * ng + RT - 1) / RT * Pol::kKvH * nc;
@@ -328,6 +348,9 @@ __global__ void __launch_bounds__(NW * 32, core_per_sm(NW, PF)) core_k(typename 
     }
     if (!found) break;
     const int slot = R.slot[r0];
+    int rs = r0, ps = p0;  // the sequence's key source in kvw (chain_src; TREE: each chain's, in load)
+    if constexpr (!TREE) rs = chain_src(R, b), ps = R.pos[rs];
+    (void)rs, (void)ps;
     int c = 0, g, rt;
     if (PF) {  // the longest row tiles (most keys) first
       g = rem % kKvH, rt = (kG * n + RT - 1) / RT - 1 - rem / kKvH;
@@ -410,7 +433,7 @@ __global__ void __launch_bounds__(NW * 32, core_per_sm(NW, PF)) core_k(typename 
       int rk = 0, pk = INT_MAX, hk = hi;
       if constexpr (TREE) {
         if (kc >= 0) {
-          rk = R.seq[cA + kc], pk = R.pos[rk], hk = min(hi, R.pos[R.seq[cA + kc + 1] - 1]);
+          rk = chain_src(R, cA + kc), pk = R.pos[rk], hk = min(hi, R.pos[R.seq[cA + kc + 1] - 1]);
         }
       }
       (void)rk, (void)pk, (void)hk;
@@ -433,7 +456,7 @@ __global__ void __launch_bounds__(NW * 32, core_per_sm(NW, PF)) core_k(typename 
         const uint8_t* src = reinterpret_cast<const uint8_t*>(A.q);
         if (ok) {
           const uint8_t* rp;
-          if (TREE ? j >= pk : A.kvw && j >= p0) rp = TREE ? A.kvw + (long)(rk + j - pk) * RB : A.kvw + (long)(r0 + j - p0) * RB;
+          if (TREE ? j >= pk : A.kvw && j >= ps) rp = TREE ? A.kvw + (long)(rk + j - pk) * RB : A.kvw + (long)(rs + j - ps) * RB;
           else if (pa) {
             const int e = off0 + key;
             rp = e < prw ? pg0 + (long)e * RB : pg1 + (long)(e - prw) * RB;
