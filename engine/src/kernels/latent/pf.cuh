@@ -390,6 +390,13 @@ __global__ void __launch_bounds__(pf::threads<Pol>(), 1) k_pf(typename Pol::Para
 // reason). Measured (test_dsa, rank 0, one GPU): 8192 rows from position 0 k_pf 9.05 ms (bulk) / 9.59 (cp.async) →
 // 5.58 (5.18 on P2971's own lists); 1024 rows at 130,048 1.39 / 1.59 → 1.18 (1.12). Tried and slower: expanding in
 // shared memory by 2–8 loader-expander warps (6.8 ms best), 3 buffers at 3 CTAs (6.8), the integer conversion (5.67).
+// LD (the fourth template argument; default 0 = the form above, the same code): 1 = the loader brings each key row by
+// one bulk copy with a .shared::cta destination (dev.cuh bulk_row_cta: the hardware copy UBLKCP, no driver routine, no
+// stack growth — P2034's reason does not hold for this form) — lanes 0 … n − 1 one row each, the tile's full mbarrier
+// (count 1) expecting n · 528 bytes from lane 0's arrival; rows n … 15 of the last tile zeroed by generic stores (then
+// fence.proxy.async) — the same bytes in the same slots before any consumer reads them: the same bits.
+// (PLUS_PFR_KO, timing probes only — never in an engine build: 8 / 10 the consumers only wait and release (LD 0 / 1's
+// loader alone), 9 the loader copies nothing (the consumers alone, on stale rows).)
 namespace pfr {
 constexpr int KT = 16, RB = 528, kFifo = 128;  // (the FIFO: < 16 codes + 64 a step)
 template <int NB>
@@ -417,9 +424,11 @@ struct Cv {
 };
 }  // namespace pfr
 
-template <class Pol, int NB, int MINB>
+template <class Pol, int NB, int MINB, int LD = 0>
 __global__ void __launch_bounds__(pfr::threads(), MINB) k_pfr(typename Pol::Params P) {
   using namespace pfr;
+  constexpr bool kBulk = LD == 1 || LD == 10, kNoCopy = LD == 9, kNoMath = LD == 8 || LD == 10;
+  static_assert(LD == 0 || LD == 1 || LD >= 8, "k_pfr: loader form");
   using E = typename Pol::Exp;
   using C = Cv;
   constexpr int NC = 4, NPC = RB / 16, NJ = 8, NJJ = 4;
@@ -433,7 +442,7 @@ __global__ void __launch_bounds__(pfr::threads(), MINB) k_pfr(typename Pol::Para
   const int r = blockIdx.x;
   if (tid == 0) {
 #pragma unroll
-    for (int b = 0; b < NB; b++) mb_init(&S.full[b], 32), mb_init(&S.empty[b], NC);
+    for (int b = 0; b < NB; b++) mb_init(&S.full[b], kBulk ? 1 : 32), mb_init(&S.empty[b], NC);
     mb_fence_init();
   }
   pdl_wait();
@@ -458,8 +467,27 @@ __global__ void __launch_bounds__(pfr::threads(), MINB) k_pfr(typename Pol::Para
       __syncwarp();
       const int b = ti % NB, n = min(KT, tail - head);
       if (ti >= NB) mb_wait(&S.empty[b], ((ti / NB) - 1) & 1);
+      if constexpr (kBulk) {  // LD 1: one bulk copy a row (lanes 0 … n − 1), rows n … 15 zero
+        if (n > 0 && n < KT) {
+          for (int i = lane; i < (KT - n) * NPC; i += 32)
+            *reinterpret_cast<uint4*>(&S.raw[b][n + i / NPC][16 * (i % NPC)]) = make_uint4(0u, 0u, 0u, 0u);
+          fence_async_smem();
+        }
+        __syncwarp();
+        if (lane == 0) {
+          S.n[b] = n;
+          mb_expect(&S.full[b], uint32_t(n) * RB);
+        }
+        __syncwarp();
+        if (lane < n)
+          bulk_row_cta<RB>(&S.raw[b][lane][0], Pol::key(P, rw, S.fifo[(head + lane) & (kFifo - 1)]), &S.full[b], pol);
+        head += n;
+        if (n == 0) return;
+        __syncwarp();
+        continue;
+      }
       if (lane == 0) S.n[b] = n;
-      if (n > 0)
+      if (n > 0 && !kNoCopy)
         for (int pc = lane; pc < KT * NPC; pc += 32) {
           const int kk = pc / NPC, q = pc % NPC;
           uint8_t* dst = &S.raw[b][kk][16 * q];
@@ -501,6 +529,11 @@ __global__ void __launch_bounds__(pfr::threads(), MINB) k_pfr(typename Pol::Para
     mb_wait(&S.full[b], (ti / NB) & 1);
     const int n = S.n[b];
     if (n == 0) break;
+    if constexpr (kNoMath) {  // (probe: the loader alone)
+      __syncwarp();
+      if (lane == 0) mb_arrive(&S.empty[b]);
+      continue;
+    }
     {  // Sᵀ partial (dims 64·kq …) — the K fragments from the raw rows g, g + 8
       const uint8_t* R0 = &S.raw[b][g][0];
       const uint8_t* R8 = &S.raw[b][g + 8][0];

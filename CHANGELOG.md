@@ -2,6 +2,10 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.0.42 — 2027-01-02
+- common: common-1.6.61 (additive prefill kernels, default off here)
+- image `dsv41-plus:7cf8afc4` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.0.41 — 2027-01-01
 - common: server: CONTINUE_ALIGN hook and FITQ wt_end switch (both default off: no change here)
 - image `dsv41-plus:7cf8afc4` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)

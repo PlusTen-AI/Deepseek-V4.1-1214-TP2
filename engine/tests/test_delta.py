@@ -349,7 +349,7 @@ def gdp_shape(m):
     print(f"[delta] gdp shape from the binding: {GH} heads, pre-conv {GQKV}, test row {GN}, log-decay bound {GLB}")
 
 
-def gdp(mods, gen, ck, drafts, pf_only=None, stamp=False, pf_var=False, pfc=False, l1p_only=False):
+def gdp(mods, gen, ck, drafts, pf_only=None, stamp=False, pf_var=False, pfc=False, l1p_only=False, pfc_ab=None):
     import torch.nn.functional as F
     torch.backends.cuda.matmul.allow_tf32 = False
     m, old = mods["new"], mods.get("old")
@@ -487,7 +487,7 @@ def gdp(mods, gen, ck, drafts, pf_only=None, stamp=False, pf_var=False, pfc=Fals
     if pfc:
         if not has_pfc:
             raise SystemExit("[delta] --pfc: this model has no gdp_pf_chunk patch")
-        return gdp_pfc(m, ys, emp, bl0, bS, bC, ref, ref_frost, ck, same, pfc_dflt, stamp, old)
+        return gdp_pfc(m, ys, emp, bl0, bS, bC, ref, ref_frost, ck, same, pfc_dflt, stamp, old, pfc_ab)
     if has_pfc:  # the checks below are the recurrent prefill's (delta_pf / delta_pfw): P2966 off for them
         m.set_patch("gdp_pf_chunk", False)
     if stamp:
@@ -633,7 +633,7 @@ def gdp(mods, gen, ck, drafts, pf_only=None, stamp=False, pf_var=False, pfc=Fals
         gdp_pfc(m, ys, emp, bl0, bS, bC, ref, ref_frost, ck, same, pfc_dflt)  # (restores its default)
 
 
-def gdp_pfc(m, ys, emp, bl0, bS, bC, ref, ref_frost, ck, same, dflt, stamp=False, old=None):
+def gdp_pfc(m, ys, emp, bl0, bS, bC, ref, ref_frost, ck, same, dflt, stamp=False, old=None, ab=None):
     """P2966 gdp_pf_chunk (delta_pfc.cuh: cuDNN Frost's chunked form on mma.sync) against the torch form of the same
     rounding points (frost_core), judged against the official form's own distance from exact arithmetic (frost_core vs
     the fp32 token recurrence, the same rows): one 64-token block from the same state (the kernel's own state before it,
@@ -647,8 +647,11 @@ def gdp_pfc(m, ys, emp, bl0, bS, bC, ref, ref_frost, ck, same, dflt, stamp=False
     way; µs at 8192 rows B 1 (one layer). stamp (the --stamp build): the phase clocks of one 8192-row call, its µs.
     old (--old: the module built with the reference revision's kernels first on the include path): every output of the
     cases below (B 3, B 4 with odd offsets, B 1 8192 rows, the grid splits with a restore) bitwise the reference's — a
-    speed change of delta_pfc.cuh keeps the bits."""
+    speed change of delta_pfc.cuh keeps the bits. ab (--pfc-ab PATCH): only that patch off vs on in this module — the
+    --old cases bitwise, then µs of both arms (interleaved, 20 calls each, twice)."""
     m.set_patch("gdp_pf_chunk", True)
+    if ab:
+        return gdp_pfc_ab(m, ys, emp, bl0, same, ab, dflt)
     if stamp:
         env = ext.nm.env("DSTAMP")
         T = 8192
@@ -795,6 +798,57 @@ def gdp_pfc(m, ys, emp, bl0, bS, bC, ref, ref_frost, ck, same, dflt, stamp=False
     m.set_patch("gdp_pf_chunk", dflt)
 
 
+def gdp_pfc_ab(m, ys, emp, bl0, same, P, dflt):
+    """--pfc-ab P: P2966's chunked prefill with patch P off vs on (the same module) — every --old case bitwise (B 3, B 4
+    with odd offsets, B 1 8192 rows, the grid splits with a restore: core, o, states), then µs at 8192 rows B 1 (one
+    layer): off, on, off, on (20 calls each)"""
+    def call(y, seqs, bl):
+        ss = [0]
+        for T, _, _ in seqs:
+            ss.append(ss[-1] + T)
+        c, o = emp(ss[-1]), emp(ss[-1])
+        m.run(1, y, bl, [sl for _, _, sl in seqs], ss, c, o, [p0 for _, p0, _ in seqs])
+        return c, o, bl
+    p_dflt = m.patch_on(P)
+    for name, seqs in (("B 3 300@0 | 37@100 | 5@0 (states, states, zero)", [(300, 0, 0), (37, 100, 1), (5, 0, 2)]),
+                       ("B 4 1@0 | 9@70 | 130@1 | 64@128", [(1, 0, 5), (9, 70, 6), (130, 1, 3), (64, 128, 7)]),
+                       ("B 1 8192@0", [(8192, 0, 4)])):
+        y = ys(sum(T for T, _, _ in seqs))
+        r = {}
+        for on in (False, True):
+            m.set_patch(P, on)
+            r[on] = call(y, seqs, bl0.clone())
+        for i, k in enumerate(("core", "o", "states")):
+            same(f"gdp_pf_chunk {P} on == off, {name}: {k}", r[True][i], r[False][i])
+    for p0, parts in ((0, [192, 64, 128]), (128, [64, 256, 64])):
+        T = sum(parts)
+        y = ys(T)
+        r = {}
+        for on in (False, True):
+            m.set_patch(P, on)
+            bls, cs_, os_, rr = bl0.clone(), emp(T), emp(T), 0
+            for q, n in enumerate(parts):
+                sl = 0 if q < len(parts) - 1 else 7
+                if sl == 7:
+                    bls[7].copy_(bls[0])
+                m.run(1, y[rr:rr + n], bls, [sl], [0, n], cs_[rr:rr + n], os_[rr:rr + n], [p0 + rr])
+                rr += n
+            r[on] = (cs_, os_, bls)
+        tag = f"{' | '.join(map(str, parts))} rows at {p0} (last in slot 7)"
+        for i, k in enumerate(("core", "o", "states")):
+            same(f"gdp_pf_chunk {P} on == off, split {tag}: {k}", r[True][i], r[False][i])
+    T = 8192
+    y = ys(T)
+    us = {False: [], True: []}
+    for on in (False, True, False, True):
+        m.set_patch(P, on)
+        us[on].append(m.bench(y, bl0.clone(), [0], [0, T], emp(T), 20))
+    print(f"[delta] gdp prefill µs, {T} rows B 1 (one layer, 20 calls, twice interleaved): gdp_pf_chunk {P} off "
+          f"{' / '.join(f'{u:.1f}' for u in us[False])} · on {' / '.join(f'{u:.1f}' for u in us[True])}")
+    m.set_patch(P, p_dflt)
+    m.set_patch("gdp_pf_chunk", dflt)
+
+
 def gdp_pf_wide(m, ys, cum, emp, bl0, same, yA, ssA, pats, rows, base_us):
     """each wide prefill patch in `pats` (None: every one the model has) on vs all off (delta_pf): bitwise on three B
     cases, then µs of one call at `rows` (the delta_pf arm too if base_us)"""
@@ -927,6 +981,8 @@ def main():
                     "wide prefill: bits vs delta_pf, µs of base and variant at 8192 rows")
     ap.add_argument("--pfc", action="store_true", help="gdp: only P2966 gdp_pf_chunk (cuDNN Frost's chunked form): "
                     "against its torch form, bitwise batch / grid-split / restore, µs at 8192 rows")
+    ap.add_argument("--pfc-ab", metavar="PATCH", help="gdp --pfc: only PATCH off vs on in the same module (a same-bits "
+                    "speed patch of the chunked prefill): the --old cases bitwise, µs of both arms")
     ap.add_argument("--l1p", action="store_true", help="gdp: the plain / verify / commit checks and the log-decay "
                     "bound's (P4868 gdp_dec_log1p both ways where the binding has it), no prefill-form sections")
     a = ap.parse_args()
@@ -952,7 +1008,7 @@ def main():
     gen.manual_seed(a.seed)
     ck = Check()
     if fam == "gdp":
-        gdp(mods, gen, ck, model.DRAFTS, a.pf_only, a.stamp, a.pf_var, a.pfc, a.l1p)
+        gdp(mods, gen, ck, model.DRAFTS, a.pf_only, a.stamp, a.pf_var, a.pfc or bool(a.pfc_ab), a.l1p, a.pfc_ab)
     else:
         {"gdn": gdn, "kda": kda}[fam](mods, gen, ck, model.DRAFTS)
     torch.cuda.synchronize()
